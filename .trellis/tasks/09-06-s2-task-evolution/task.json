@@ -34,9 +34,10 @@
     "src/agent_env_foundry/public_agent.py",
     "src/agent_env_foundry/episode_runtime_v2.py",
     "src/agent_env_foundry/episode_artifacts.py",
-    "scripts/run_s2_task_campaign.py"
+    "scripts/run_s2_task_campaign.py",
+    "src/agent_env_foundry/runtime_skills/environment-codegen/SKILL.md"
   ],
-  "notes": "Planning artifacts updated after feasibility, recruitment-evidence and paper-review audits. The current PRD/design/implementation plan and evaluation protocol supersede conflicting older planning requirements. W0-W7 are internal dependency checkpoints in one complete delivery, not staged product versions. No implementation, local task activation, worker dispatch or live validation occurred in this planning change. Historical research remains background, not another acceptance checklist.",
+  "notes": "Planning artifacts updated after feasibility, recruitment-evidence and paper-review audits. The current PRD/design/implementation plan and evaluation protocol supersede conflicting older planning requirements. W0-W7 are internal dependency checkpoints in one complete delivery, not staged product versions. No implementation, local task activation, worker dispatch or live validation occurred in this planning change. Historical research remains background, not another acceptance checklist. The mandatory prompt-feedback-spec.md now refines R03/R05/R07/R10: actual role prompts, input/output contracts, feedback delivery and final-provider-request tests must be implemented together with the surrounding code. Merely adding prompt files or logging feedback does not meet completion requirements.",
   "meta": {
     "delivery_mode": "single_complete_delivery",
     "scope_revision": "execution-feedback-quality-yield-2026-09-06",
@@ -51,6 +52,9 @@
     "evaluation_protocol": "research/evaluation-protocol.md",
     "code_audit": "research/implementation-code-audit.md",
     "strict_minimum_steps_certificate": false,
-    "s1_complexity_publication_gate": false
+    "s1_complexity_publication_gate": false,
+    "prompt_feedback_spec": "prompt-feedback-spec.md",
+    "prompt_feedback_reviewed_at_commit": "d7ad270df264f82113b4b067864119a77e9823c5",
+    "prompt_feedback_acceptance": "PF01-PF20 refine existing requirements; verify actual requests and feedback consumption, not source strings alone"
   }
 }
