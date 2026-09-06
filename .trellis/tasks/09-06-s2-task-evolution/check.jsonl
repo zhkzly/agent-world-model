@@ -7,3 +7,4 @@
 {"file":".trellis/spec/backend/s2-good-task-sampler.md","reason":"Check fixed start-goal pairing, full admission, semantic/source evidence and false complexity from route restrictions."}
 {"file":".trellis/spec/backend/s3-episode-runtime.md","reason":"Check reset propagation, shared verdict, prompt identity, no reset on reopen and portable cold-read evidence."}
 {"file":".trellis/tasks/09-06-s2-task-evolution/research/start-goal-code-audit.md","reason":"Verify code-grounded changes, avoid converting diagnostic steps into tasks, and do not label empirical horizon as a guaranteed lower bound."}
+{"file":".trellis/tasks/09-06-s2-task-evolution/research/scenario-goal-review.md","reason":"Check actual precondition enforcement rather than wrong-ID failures, keep legal shortcut tools, preserve matched controls, and limit causal/complexity claims to evidence."}

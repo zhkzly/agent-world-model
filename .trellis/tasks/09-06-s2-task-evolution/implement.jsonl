@@ -7,3 +7,4 @@
 {"file":".trellis/spec/backend/s2-good-task-sampler.md","reason":"Reuse draft, replay, provenance, 2-of-5 and TaskPack; explicitly bind the selected start instead of silently defaulting."}
 {"file":".trellis/spec/backend/s3-episode-runtime.md","reason":"Consume frozen reset payload and current TaskPack through real post-reopen and paired cold-read paths."}
 {"file":".trellis/tasks/09-06-s2-task-evolution/research/start-goal-code-audit.md","reason":"Pinned code findings, actual reset-input sources, missing campaign argument, schema-versus-effect distinction and proof limits."}
+{"file":".trellis/tasks/09-06-s2-task-evolution/research/scenario-goal-review.md","reason":"Verified EnvScaler/LOGIGEN/ScaleEnv/TaskCraft mechanisms, concrete native-guard counterexamples for existing tests, and same-Release factorial evaluation without widening scope."}

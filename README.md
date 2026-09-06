@@ -22,7 +22,10 @@ complete implementation on the working pipeline. Read its
 [design](.trellis/tasks/09-06-s2-task-evolution/design.md),
 [implementation and tests](.trellis/tasks/09-06-s2-task-evolution/implement.md),
 and [pinned code audit](.trellis/tasks/09-06-s2-task-evolution/research/start-goal-code-audit.md).
-The curated implement/check JSONL files include the relevant project contracts.
+The [paper-mechanism review](.trellis/tasks/09-06-s2-task-evolution/research/scenario-goal-review.md)
+maps verified research to concrete guard, scenario-effect and matched-evaluation
+checks within the existing scope. The curated implement/check JSONL files
+include both research notes and the relevant project contracts.
 
 The plan reuses the already implemented `reset_start` propagation instead of
 rebuilding Task/S3 initialization. It adds finite legal-start discovery,
