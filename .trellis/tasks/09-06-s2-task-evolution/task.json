@@ -1,8 +1,8 @@
 {
   "id": "s2-task-evolution",
   "name": "s2-task-evolution",
-  "title": "Implement scenario-goal joint task evolution on the working Foundry pipeline",
-  "description": "One complete delivery: inventory and check legal initial scenarios, jointly select a start and coherent task goal, perform prerequisite/discovery/related-outcome evolution, preserve execution-first admission and S3 consumption, and evaluate effective work with matched starts and efficient-solver feedback. Reuse reset_start throughout; make only evidence-triggered, bounded initialization repairs through S1 publication.",
+  "title": "Implement execution-feedback multi-step task synthesis and auditable corpus selection",
+  "description": "One complete delivery on the working Foundry branch: legal start-goal sampling, three expansion modes, fixed public intent, bounded route-verification repairs, independent efficient solving and completion-progress audits, explicit corpus selection, finite feedback search, official S3 consumption, cost-controlled comparisons and independent audit evidence. Task complexity does not gate S1 publication.",
   "status": "planning",
   "dev_type": "backend",
   "scope": "s2-task-evolution",
@@ -21,11 +21,11 @@
   "children": [],
   "parent": "08-26-foundry-paper-product",
   "relatedFiles": [
-    "src/agent_env_foundry/preparation_v3.py",
-    "src/agent_env_foundry/physical_runtime.py",
-    "src/agent_env_foundry/release_v3.py",
-    "src/agent_env_foundry/diagnostic_scenarios.py",
+    "src/agent_env_foundry/builder.py",
+    "src/agent_env_foundry/generation_v3.py",
     "src/agent_env_foundry/environment_conformance_v3.py",
+    "src/agent_env_foundry/preparation_v3.py",
+    "src/agent_env_foundry/diagnostic_scenarios.py",
     "src/agent_env_foundry/task_proposal.py",
     "src/agent_env_foundry/task_draft.py",
     "src/agent_env_foundry/task_candidate.py",
@@ -36,17 +36,21 @@
     "src/agent_env_foundry/episode_artifacts.py",
     "scripts/run_s2_task_campaign.py"
   ],
-  "notes": "Planning-only update grounded in ad3d993. Existing reset_start already binds sampling, Candidate identity, replay, admission and S3; the campaign currently omits it. The current PRD/design/implement files replace earlier scope versions. No task activation, algorithm implementation, native Release execution or complexity certification is claimed by this update.",
+  "notes": "Planning artifacts updated after feasibility, recruitment-evidence and paper-review audits. The current PRD/design/implementation plan and evaluation protocol supersede conflicting older planning requirements. W0-W7 are internal dependency checkpoints in one complete delivery, not staged product versions. No implementation, local task activation, worker dispatch or live validation occurred in this planning change. Historical research remains background, not another acceptance checklist.",
   "meta": {
     "delivery_mode": "single_complete_delivery",
-    "scope_revision": "scenario-goal-joint-sampling-2026-09-06",
-    "planning_source_commit": "ad3d993f30ec588507616216f06fe47fb64371c6",
-    "reviewed_code_baseline": "ad3d993f30ec588507616216f06fe47fb64371c6",
+    "scope_revision": "execution-feedback-quality-yield-2026-09-06",
+    "planning_source_commit": "e3610afb00f3383db14cbfac123da5c2edf8d72d",
+    "reviewed_code_baseline": "e3610afb00f3383db14cbfac123da5c2edf8d72d",
     "known_working_code_commit": "1a6d3421315fc1e1c07961b54f950814ea21d40c",
-    "superseded_design_blob": "a89a3e7325b313881ee8dbe9fa753a66744462db",
+    "historical_s3_report_source_commit": "c38e2a0d685e24a6bae7f515745c840017c9876a",
     "requested_worktree": "/home/kelong/pycodes/foundry-s3-sft-trajectories",
     "activation": "not_started",
-    "full_scope": "R01-R10 in the current prd.md",
-    "code_audit": "research/start-goal-code-audit.md"
+    "full_scope": "R01-R10 in current prd.md",
+    "execution_order": "W0-W7 in implement.md",
+    "evaluation_protocol": "research/evaluation-protocol.md",
+    "code_audit": "research/implementation-code-audit.md",
+    "strict_minimum_steps_certificate": false,
+    "s1_complexity_publication_gate": false
   }
 }

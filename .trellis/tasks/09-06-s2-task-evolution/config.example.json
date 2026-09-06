@@ -1,0 +1,79 @@
+{
+  "format": "s2-evolution-config/1",
+  "plan_only_template": true,
+  "baseline_commit": "e3610afb00f3383db14cbfac123da5c2edf8d72d",
+  "seed": 0,
+  "proposal_mode": "evolution",
+  "start_policy": "available",
+  "inputs": {
+    "s1_manifest": null,
+    "seed_corpus_or_verified_snapshot": null,
+    "release_ids": [],
+    "seed_task_ids": []
+  },
+  "output_root": null,
+  "generation_route": {
+    "model": null,
+    "base_url_env": "OPENAI_BASE_URL",
+    "max_provider_turns": 24
+  },
+  "solver_route": {
+    "model": null,
+    "base_url_env": "OPENAI_BASE_URL",
+    "max_provider_turns": 24
+  },
+  "heldout_model_route": null,
+  "starts": {
+    "sources": ["default", "seed_packs", "released_diagnostics", "explicit_allowlist"],
+    "explicit_allowlist": [],
+    "max_options_per_release": 12,
+    "max_public_reads_per_check": 8
+  },
+  "search": {
+    "max_roots": 12,
+    "max_rounds": 3,
+    "proposals_per_parent": 2,
+    "frontier_per_root": 1,
+    "max_proposals_per_mode": 72
+  },
+  "admission": {
+    "valid_runs": 5,
+    "minimum_passes": 2
+  },
+  "assessment": {
+    "efficient_runs": 2,
+    "max_successful_probe_replays_per_task": 2,
+    "selection": {
+      "policy": "empirical_multistep/1",
+      "min_calls": 5,
+      "minimum_efficient_successes": 1,
+      "minimum_verified_chain_nodes": 3
+    }
+  },
+  "execution": {
+    "release_workers": 1,
+    "infrastructure_retry_limit": 2,
+    "s3_rollouts_per_task": 2
+  },
+  "repairs": {
+    "requests": [],
+    "max_environments": 3,
+    "max_requests_per_environment": 2,
+    "builder_outer_turns_per_request": 4
+  },
+  "evaluation": {
+    "main_groups": ["C0", "C1", "C2", "C3"],
+    "paired_feedback_ablation": {
+      "enabled": true,
+      "groups": ["evolution", "evolution_no_feedback"],
+      "max_proposals_per_group": 24
+    },
+    "independent_standard_runs": 2,
+    "independent_efficient_runs": 2,
+    "max_audit_tasks_per_main_group": 6,
+    "max_matched_cases": 6,
+    "max_interventions_per_case": 3,
+    "quantile_method": "nearest_rank",
+    "inference_unit": "task_and_root_group"
+  }
+}

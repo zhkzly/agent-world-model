@@ -1,24 +1,22 @@
-# S2 scenario-goal task evolution — Trellis entry
+# S2 task evolution — maintained Trellis task
 
-The maintained plan is `.trellis/tasks/09-06-s2-task-evolution`:
+Use the existing task `.trellis/tasks/09-06-s2-task-evolution`:
 
-- [Requirements and acceptance](../../.trellis/tasks/09-06-s2-task-evolution/prd.md)
-- [Scenario-goal joint sampling design](../../.trellis/tasks/09-06-s2-task-evolution/design.md)
-- [Implementation and test plan](../../.trellis/tasks/09-06-s2-task-evolution/implement.md)
-- [Pinned start-handling code audit](../../.trellis/tasks/09-06-s2-task-evolution/research/start-goal-code-audit.md)
-- [Task metadata](../../.trellis/tasks/09-06-s2-task-evolution/task.json)
+- [PRD: full scope and acceptance](../../.trellis/tasks/09-06-s2-task-evolution/prd.md)
+- [Design: interfaces, algorithms and deterministic selection rules](../../.trellis/tasks/09-06-s2-task-evolution/design.md)
+- [Execution plan: W0–W7, code integration and T01–T48](../../.trellis/tasks/09-06-s2-task-evolution/implement.md)
+- [Evaluation and evidence protocol](../../.trellis/tasks/09-06-s2-task-evolution/research/evaluation-protocol.md)
+- [Pinned code integration audit](../../.trellis/tasks/09-06-s2-task-evolution/research/implementation-code-audit.md)
+- [Planning-only configuration template](../../.trellis/tasks/09-06-s2-task-evolution/config.example.json)
 
-The plan now explicitly reuses the existing reset_start chain, adds a finite
-inventory and actual-effect checks for legal initial scenarios, and jointly
-selects a start with the task goal. Three expansion operators, efficient-solver
-feedback, bounded recursion, official TaskPack/S3 integration and independent
-comparisons remain in the complete delivery.
+This is one complete implementation deliverable. Internal checkpoints are not
+separate product releases or repeated user approvals. The current files
+supersede conflicting older planning requirements; older research is background.
 
-No universal planner/state mapper or blanket format migration is required.
-Only demonstrated initialization gaps justify bounded S1 authoring repairs and
-new qualified Releases. A changed start or a longer witness is not a certified
-minimum-call guarantee.
+The plan improves start-goal sampling, observed-work measurement, explicit
+multi-step corpus selection and execution-feedback search on the existing
+pipeline. Complexity analysis is not an S1 publication gate. It does not claim
+a universal minimum-step certificate or demonstrated training improvement.
 
-This is a navigation stub, not a second specification. Earlier scopes survive
-only in Git history. The task remains planning; this update does not activate
-implementation, alter runtime code or claim native campaign results.
+Status remains `planning`: no implementation or live execution is performed
+by this documentation update. This file is navigation, not a second design.

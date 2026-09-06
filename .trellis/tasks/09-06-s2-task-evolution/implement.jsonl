@@ -1,10 +1,11 @@
-{"file":"AGENTS.md","reason":"Planning is not implementation activation; preserve the existing task, user work and project authority."}
-{"file":"PROJECT.md","reason":"Maintain reset-only public execution, immutable S1 releases, task-owned truth and S3 reward boundaries; synchronize only actual authorized contract changes."}
-{"file":"DECISIONS.md","reason":"Use current superseding decisions and shared runtime; do not resurrect old verifier or duplicated preparation systems."}
-{"file":".trellis/workflow.md","reason":"Load the complete current task and use implement/check workers with one final delivery."}
-{"file":".trellis/spec/backend/v3-preparation.md","reason":"Reuse verified Release and fresh instances; start metadata is Host-only and cannot alter released bytes."}
-{"file":".trellis/spec/backend/v3-conformance-publication.md","reason":"Conditional initialization repairs require real conformance, qualification and a new immutable Release, not hidden setup."}
-{"file":".trellis/spec/backend/s2-good-task-sampler.md","reason":"Reuse draft, replay, provenance, 2-of-5 and TaskPack; explicitly bind the selected start instead of silently defaulting."}
-{"file":".trellis/spec/backend/s3-episode-runtime.md","reason":"Consume frozen reset payload and current TaskPack through real post-reopen and paired cold-read paths."}
-{"file":".trellis/tasks/09-06-s2-task-evolution/research/start-goal-code-audit.md","reason":"Pinned code findings, actual reset-input sources, missing campaign argument, schema-versus-effect distinction and proof limits."}
-{"file":".trellis/tasks/09-06-s2-task-evolution/research/scenario-goal-review.md","reason":"Verified EnvScaler/LOGIGEN/ScaleEnv/TaskCraft mechanisms, concrete native-guard counterexamples for existing tests, and same-Release factorial evaluation without widening scope."}
+{"file":"AGENTS.md","reason":"Authorize only planning now; later start the existing task, preserve user changes and project ownership."}
+{"file":"PROJECT.md","reason":"Preserve public/protected execution, S1 environment-only publication, Task truth, five-run admission and S3 reward boundaries; reconcile actual contract changes explicitly."}
+{"file":"DECISIONS.md","reason":"Use current superseding decisions, retain no per-task challenge/checker path and no duplicated runtime."}
+{"file":".trellis/workflow.md","reason":"Use complete planning artifacts, channel implement/check and one final integrated delivery rather than staged product approvals."}
+{"file":".trellis/spec/backend/s1-coordinator.md","reason":"Task complexity and failed downstream proposals cannot become S1 release gates; reuse qualified publication for real bounded repairs."}
+{"file":".trellis/spec/backend/v3-preparation.md","reason":"Reuse locked native preparation, reset-only fresh instances, protected readback and immutable Release bytes."}
+{"file":".trellis/spec/backend/v3-conformance-publication.md","reason":"Preserve fixed environment qualification, factual diagnostic feedback and cold release evidence without extra task-pressure categories."}
+{"file":".trellis/spec/backend/s2-good-task-sampler.md","reason":"Adapt existing Draft, provenance, replay, admission and TaskPack code; separate corpus quality from task success."}
+{"file":".trellis/spec/backend/s3-episode-runtime.md","reason":"Official disk-loaded TaskPack consumption, prompt identity, consistent verdict, post-reopen and paired cold reads."}
+{"file":".trellis/tasks/09-06-s2-task-evolution/research/implementation-code-audit.md","reason":"Pinned concrete API gaps, empty-workspace repair issue, prompt pipeline, replay evidence and config template semantics."}
+{"file":".trellis/tasks/09-06-s2-task-evolution/research/evaluation-protocol.md","reason":"Mandatory same-filter/cost-controlled baselines, independent probes and blinded audit; avoid circular length claims and unsupported novelty/training statements."}

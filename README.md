@@ -15,35 +15,35 @@ constitutes a released environment or a completed live campaign. Product
 intent, stage boundaries, and working rules live in `PROJECT.md`,
 `DECISIONS.md`, and `AGENTS.md`.
 
-## S2 scenario-goal joint sampling: complete Trellis task
+## S2 execution-feedback task synthesis: complete Trellis plan
 
-The [existing task](.trellis/tasks/09-06-s2-task-evolution/prd.md) defines one
-complete implementation on the working pipeline. Read its
-[design](.trellis/tasks/09-06-s2-task-evolution/design.md),
-[implementation and tests](.trellis/tasks/09-06-s2-task-evolution/implement.md),
-and [pinned code audit](.trellis/tasks/09-06-s2-task-evolution/research/start-goal-code-audit.md).
-The [paper-mechanism review](.trellis/tasks/09-06-s2-task-evolution/research/scenario-goal-review.md)
-maps verified research to concrete guard, scenario-effect and matched-evaluation
-checks within the existing scope. The curated implement/check JSONL files
-include both research notes and the relevant project contracts.
+The [existing task PRD](.trellis/tasks/09-06-s2-task-evolution/prd.md),
+[technical design](.trellis/tasks/09-06-s2-task-evolution/design.md), and
+[detailed execution plan](.trellis/tasks/09-06-s2-task-evolution/implement.md)
+define one complete implementation deliverable on `s3-sft-trajectories`.
+The task includes explicit code integration steps, T01–T48 behavior tests,
+real TaskPack/S3 validation and completion evidence. W0–W7 are internal
+dependency checkpoints, not separate product releases.
 
-The plan reuses the already implemented `reset_start` propagation instead of
-rebuilding Task/S3 initialization. It adds finite legal-start discovery,
-reconstruction and actual-effect checks, joint start/goal selection, three
-business expansion operators, fixed-intent execution, necessary route repairs,
-efficient-solver feedback, bounded recursion, deduplication, real TaskPack/S3
-integration and matched-start/independent evaluation.
+The plan combines checked start-goal sampling, three bounded expansion modes,
+fixed-intent execution, necessary route-verification repairs, efficient-solver
+and completion-progress audits, explicit corpus selection, finite feedback
+search and the existing official S3/cold-read path. It preserves S1 publication:
+a task being short or a complexity audit being inconclusive cannot block
+Release or start an endless Builder repair loop.
 
-Evidence-triggered initialization repairs must use S1 authoring, qualification
-and new immutable Release IDs. No per-task hidden setup, universal state-mapping
-system, symbolic-planning platform or blanket artifact migration is required.
-The plan does not claim a certified minimum-call guarantee for arbitrary tools.
+The [evaluation protocol](.trellis/tasks/09-06-s2-task-evolution/research/evaluation-protocol.md)
+requires same-filter, cost-controlled strong baselines, independent probes,
+blinded audit records and honest recruitment/research evidence. The
+[code integration audit](.trellis/tasks/09-06-s2-task-evolution/research/implementation-code-audit.md)
+documents concrete API gaps. The
+[config template](.trellis/tasks/09-06-s2-task-evolution/config.example.json)
+is planning-only and intentionally not a runnable configuration until actual
+paths and routes are resolved.
 
-The task remains **planning**. This update changes only planning material and
-navigation, not runtime functionality or measured performance. The local
-implementing session should validate and start this task on an implementation
-instruction, then report code completion, live integration and effects
-separately. Earlier broader designs are superseded, not extra checklists.
-
-The former [plan URL](docs/plans/s2-task-evolution-implementation.md) remains
-only a navigation entry to the Trellis task.
+Status is **planning**, not implemented functionality or measured improvement.
+No task activation, worker dispatch, runtime contract change or live campaign
+is performed by this documentation commit. Current planning files supersede
+conflicting earlier designs; historical research is not another checklist.
+The [former plan path](docs/plans/s2-task-evolution-implementation.md) remains
+navigation only.
