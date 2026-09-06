@@ -1,11 +1,10 @@
-# S2 任务递进采样：完整实施与验收指令
+# 场景—目标联合采样：实施、测试与验收
 
-> 本任务只有一个最终交付。下面是内部依赖顺序，不是分期版本，不要求用户逐个批准。  
-> 当前为 planning；本次准备计划不启动 worker、不改算法、不运行付费实验。
+> 一个完整交付，非第一版/第二版。当前为 planning；准备材料不启动实现。
 
-## 1. 启动已有任务
+## 1. 启动与完整上下文
 
-获得实现指令后，在确认过的仓库根目录执行：
+获得用户实现指令后，在确认的工作目录验证/启动已有任务：
 
 ```bash
 TASK=.trellis/tasks/09-06-s2-task-evolution
@@ -14,97 +13,122 @@ python3 .trellis/scripts/task.py start "$TASK"
 python3 .trellis/scripts/task.py current --source
 ```
 
-先按 `AGENTS.md` 和 `.trellis/workflow.md` 读上下文，复用这个任务。不要重建同名任务；如果实际 CLI 行为与文档不同，查看当前 `--help`/源码并记录，不假装命令运行了。
+按 `implement.jsonl → prd.md → design.md → implement.md` 加载，读取 research 审查。遵循 AGENTS、PROJECT、DECISIONS 与当前 workflow 的 channel implement/check；主会话负责集成，worker done 不是总任务完成。当前 CLI 如有差异先读实际 --help，不宣称运行了不存在的命令。
 
-按 `implement.jsonl → prd.md → design.md → implement.md` 加载完整材料；不要因上下文截断只读前半篇。使用仓库 channel implement/check workflow；主会话负责集成，worker done 不是整个任务完成。当前文档替代旧版大范围规划，不能从 Git 历史再把删除项加回来。
+确认 `s3-sft-trajectories` HEAD、dirty paths 与 `ad3d993` 差异。用户路径 `/home/kelong/pycodes/foundry-s3-sft-trajectories` 必须本机存在，不能以本工具容器代替。保护旧代码/产物，不 reset --hard/clean，不在已发布包或缓存中 patch。
 
-## 2. 基线保护和真实输入
+## 2. 源码核对与真实输入清单
 
-确认 `s3-sft-trajectories` 当前 HEAD、dirty paths 与 `17a87ab` 的差异。用户本机目录为 `/home/kelong/pycodes/foundry-s3-sft-trajectories`，必须实际确认；保护所有未知修改和历史运行数据，不使用 reset --hard/clean 来获得干净工作区。
+先核对以下已知链路，不重复实现：
 
-读取实际 S1/S2 manifest 和发布包，核对 Release/TaskPack 身份。报告里的路径只是线索。使用现有 prepare/reader 验证依赖和文件，选一个真实旧任务经既有 S3 与冷读形成基线日志，不重新生成环境替代。
+```text
+_run_attempt 当前缺少 reset_start 参数
+sample_task_draft → actor.reset(reset_start)
+TaskSamplingEvidence → Candidate.reset_start（已参与身份）
+materialize_candidate → actor.reset(evidence.reset_start)
+_filter_attempt → actor.reset(candidate.reset_start)
+run_task_episode → actor.reset(candidate.reset_start)
+post-reopen → 同一实例，不调用 reset
+```
 
-在会改变 reader 的修改前保存所需根任务的公开 instruction、Host reset 配置、Release 引用和验证过的源 ID。此快照不含供提案器使用的隐藏答案/Goal/参考 trace。必要时保留只读基线 checkout 读取旧数据，不创建长期 legacy 运行平台。
+读取实际 S1/S2 manifest、Release/TaskPack，形成旧基线 S3/冷读日志。报告路径只作线索；缺文件/凭据/服务是外部阻塞，不新造相似环境或换模型掩盖。
 
-记录基线测试结果、模型路由、实际 system prompt/预算。凭据缺失、代理不可达、锁定运行时无法准备分别报告；不切换模型、不升级依赖、不用 fixture 补齐真实验收。
+在改 reader 前保留经过原 reader 核验的公开根任务与 Host reset payload、Release 引用。旧 hidden Goal/答案/轨迹不进入提案/执行者。只读旧基线用于原数据验证，不另造长期兼容平台。
 
-## 3. 一次交付中的实施顺序
+## 3. 内部执行顺序
 
-### A. 接上固定意图与原有流水线
+### A. 场景能力盘点与检查
 
-在当前函数上增加 fixed-intent 请求，保持采样执行后输出 TaskDraft/AnswerProjection。不要另写工具 loop、done 终止协议或 Extractor 子系统。独立执行上下文不含父信息，Host 比较实际题目与冻结题目。
+从已验证 Release 获取 start schema；从其 descriptor.actor_project 下的真实 `docs/conformance/scenarios.json` 提取 reset 输入。不能从 qualification report 的 reset observation 反构初始化参数。
 
-分开共同有效性校验与 coverage target 校验。fixed-intent 不伪造 target，也不强制使用未完成覆盖的查询接口。先用真实例子检查新 request → materialize → filter → seal → load → S3 → cold read；该内部回归不作为最终停止点。
+收集 null、旧种子 reset、诊断 reset 与有限 allowlist；保留 null/{} 区别。每 Release 记录全部候选数、预算内检查数、原世界不同阶段对象的公开证据，以及不适用/未知原因。
 
-### B. 完成明确的验证与策略适配
+完成两个 fresh reset + reopen 的观察/受保护初态检查，再核对配置是否产生预期业务事实。schema、确定性、生效、业务一致性与公开可发现性分列。公开预检读发生于丢弃实例，每步确认没有状态修改，不把预检结果注入正式 policy。
 
-实现 design 第 5 节：辅助读取不作为默认路线约束；纯结果修改用小的 FinalStateGoal 和原有完整终态/答案/source 检查；明确过程要求不能靠结果节点绕过。保留全部修改的审查与反例。
+对证实的初始化缺陷/缺早期情境按 PRD 的有限修补预算进入原 S1 author/conformance/qualification/publication；保留旧包和版本差异。冻结最终实验 Release 后再大批采样，禁止实验中途改变规则。
 
-将 source+Goal 的组合检查抽成共用函数，S2/probe/S3 一致，S3 增加的 post-reopen 检查不丢。默认/效率 prompt 通过 Host 注入并校验实际摘要，禁止删除摘要检查。
+### B. 固定起点与完整任务接入
 
-列出真正变化的持久化契约及消费者，只升级这些契约；绝不盲升全部格式，也不能静默让旧 ID 使用新判定。受影响的所有 reader、请求身份、批处理和 S3 adapter 必须接通后继续。
+实现 StartOption sidecar 与 fixed-intent 请求。Host 解析 start_id 到精确 reset_start，并在调用 sample_task_draft 时显式传递。请求与参数不一致必须拒绝；不能丢参回退 null。
 
-### C. 完整算法与运行入口
+首次模型请求前核对 fresh 实例初态与被选场景证据，后续 evidence/Candidate/replay/admission/probe/S3 全链路同 payload。沿用 TaskDraft/AnswerProjection 返回方式，执行者不看父摘要、预检读取、diagnostic steps、reset 配置全文、隐藏答案或长度。
 
-同一提案器实现 O1/O2/O3，串入已经接通的固定意图链路。实现两次效率探测、诊断反馈、精确去重/相似桶审查、根谱系、有限递进队列、固定日程与失败记账。
+提案和审查可以复用当前模型新会话；三个算子是同一个提案器的模式，不建多个长期子系统。任何改题/改起点都重新产生候选，禁止复用旧 expected answer/after。
 
-复用当前 Release-level 并发与原子写入。完成 job 跳过；正常模型失败不重试；中断未完成实例保留后从新实例恢复，不能恢复成伪 fresh。
+### C. 必要验证、效率策略、完整搜索
 
-实现 design 第 9 节的 run/resume、verify 和 compare 薄入口。run 包含输入检查，配置不含密钥，真实产物、输出和模式都绑定摘要。不要给用户留下只有库函数、不能完整运行的模块集合。
+实现最小 FinalStateGoal 及必要读/写路线修复，不取消完整状态/答案/source 检查。明确过程要求必须由原生规则/已有可验证过程支持，不能在纯终态节点中被忽略；语义歧义或合法终态差异明确隔离。
 
-### D. 全部真实验收与对照
+抽取共享 source+Goal 判定供 S2/probe/S3，保持 S3 post-reopen 和缺陷优先 null。Host 支持默认/高效实际提示并核对 digest，不删校验。按真正变更的契约完成版本、writer/reader/身份适配，不全部盲升。
 
-三个真实环境、固定根/轮次/提案预算运行，记录三种算子的每个结果。发布包磁盘重载后进入官方 S3，成功、失败、null 都保留，全部密封产物做本地/迁移冷读。
+完整实现 O1/O2/O3、场景与目标共同选择、短解原因反馈、去重谱系、有限轮次前沿、原子记账、Release-level 并发和恢复。恢复不能重新跑正常语义失败，也不能复用半修改实例。
 
-运行 direct_coverage、intent_direct、evolution、evolution_no_feedback。最后使用未参与选择的独立 probe。按 design 的固定样本规则做代表父子案例的局部干预，不建逐题自动世界生成平台。
+### D. 正式消费和独立实验
 
-发现自己引入的代码/格式错误就修复并重跑受影响测试；不要在一个算子、canary 或部分表格后停止。真实采样未达预设验收数时保留所有结果、分析原因，不无限追加采样或降低 Good Task 门槛。
+正式封包→磁盘重载→既有 S3 rollout→关闭重开→paired 冷读，并在独立新根检查声明依赖。生成场景清单不可访问时，密封任务应仍有完整 reset payload 可执行。
 
-## 4. 行为测试矩阵
+运行 design 的起点策略×生成方式比较、反馈子实验与代表匹配起点分析。所有组都用相同版本、同支持范围/验证、固定预算和独立最终 probe。不可通过不同配置复制旧标签制造 paired 数据。
 
-下列项应映射到真实测试函数，可合并文件，不需要为每条建立独立框架。现有全部回归保留；新协议内容不得只靠字符串包含测试证明。
+自身代码/契约错误修复后继续全部验收，不在一个 canary、单元测试或内部提交后结束。超出范围的业务系统缺口和外部阻塞如实列出，不能无限扩大。
+
+## 4. 行为测试矩阵（当前唯一清单）
+
+保留已有回归；以下每项映射到真实测试函数，可合并文件。fixture 仅作测试，不作算法实测成果。
 
 | ID | 必测行为 |
 |---|---|
-| T01 | 固定题目实际传入会话；返回缩题/改条件时拒绝，原 coverage 模式仍可运行 |
-| T02 | 执行者输入泄漏检测：父摘要、隐藏 ID、Scout trace、expected、长度目标均不得进入 |
-| T03 | 现有 Draft 终止协议可推导答案 schema，无独立 Extractor；schema 不含答案常量 |
-| T04 | 未完成需求/未解释修改/多加答案字段不能因 trace 非空就通过 |
-| T05 | 旧来源保护保留；未公开 ID、同值不同实体、未支持派生值有准确错误归因 |
-| T06 | list 和 inspect 等价取证后达到同一结果均通过；不能需要参考辅助查询 |
-| T07 | FinalStateGoal 在未变化、错误终态、错答案时失败；另一条公开写路径达到同一正确终点通过 |
-| T08 | 不能从不含全部修改/混有无关修改的 Draft 自动编译 FinalStateGoal |
-| T09 | 明确需要审批等过程但无可靠证据的候选不发布；已支持过程的绕过反例失败 |
-| T10 | 生成 ID/历史顺序不同的正确解触发表示/验证争议，不硬编码参考选择或掩码 |
-| T11 | S2/probe/S3 对同一健康 capture 的来源和任务判定一致；post-reopen 故障为 null |
-| T12 | 默认和高效 prompt 真实生效并各自绑定摘要；摘要不一致拒绝、driver 不复用 |
-| T13 | 原有 five valid runs/2 passes 边界；不提前停止、不加第六次，不把 provider 故障当语义失败 |
-| T14 | O1 可行前置扩展、前置已满足、缺合法起点和先破坏再恢复四种情况准确区分 |
-| T15 | O2 唯一定位、分页不完整、名称改写无增量和父信息泄漏的正反例 |
-| T16 | O3 合法关联结果、无关拼接、实际条件分支与未执行分支的边界 |
-| T17 | 公开 reset schema 校验和两次 reset 重建；所有 Witness/replay/filter/S3 独立实例 |
-| T18 | 参考 10 次、合法高效 4 次时按 4 分档且仍成功；无成功 probe 长度为 null |
-| T19 | 不同协议预算最小值不能混算；真实调用与 reset/Host 验证开销区分 |
-| T20 | 短解原因改变下一提案，不泄漏给 Acting；无增长任务不奖励为长任务 |
-| T21 | direct-ID 与 discovery 不被旧结构键硬合并；改写/换 ID 不增加独立家族数 |
-| T22 | 根/父关系闭合，后代分组继承；已识别跨根重复记录或隔离 |
-| T23 | 轮次、提案数、每根前沿有限；有效性不由长度阈值决定 |
-| T24 | 冻结调度与 worker 到达顺序无关；共享 prepared/state-events 不污染实例 |
-| T25 | 完成 job resume 不重复，模型失败不再跑；中断新实例恢复且旧证据保留 |
-| T26 | 改配置/验证版本不能继续写同一 campaign；原子写和失败后汇总重建可用 |
-| T27 | 去掉反馈的消融不偷用效率结果进行选择；所有模式共用判定与最终 probe |
-| T28 | 每个 TaskPack 落盘后重新加载，真实进入 S3；probe/admission 不冒充 S3 训练记录 |
-| T29 | 受影响格式严格 writer/reader/身份回归；未改变格式不盲升；旧产物不改标签 |
-| T30 | 全部新密封包本地/迁移 cold read，相同公开投影/reward，篡改与缺依赖能检测 |
-| T31 | 代表删步不得回填被删读才返回的 ID；审计失败不自动称必要步骤 |
-| T32 | 缺真实文件/凭据/服务明确失败，无 mock 成果；正常 policy failure 仍可完成记账 |
-| T33 | REPORT 从产物重算任务/根/算子/长度/成本；无完成条件时不得输出成功验收 |
+| T01 | 固定题目传入实际会话；改题、缩目标、增隐藏字段拒绝；coverage 模式回归 |
+| T02 | policy 输入无父摘要、预检 trace、reset 全配置、诊断步骤、hidden ID/answer/长度目标 |
+| T03 | 沿用 Draft 终止及公开 AnswerProjection；schema 无 expected 常量 |
+| T04 | 不完整目标、未解释修改、无关副作用不能因 trace 非空/LLM 同意而通过 |
+| T05 | 公开来源保护及同值不同实体、未支持计算的正确归因 |
+| T06 | list/inspect 等价发现后同终态均通过；无需参考辅助读 |
+| T07 | FinalStateGoal 拒绝不变/错状态/错答案，接受支持范围内公开替代写路径 |
+| T08 | 不能从混入无关修改的 Draft 编译终态目标；合法不同 ID/历史表示要记录争议 |
+| T09 | 必要过程绕过反例失败，无法验收的过程候选不发布 |
+| T10 | 同健康 capture 的 S2/probe/S3 source+Goal 一致；post-reopen 故障 reward=null |
+| T11 | 默认/效率 prompt 真实生效并绑定摘要；摘要不匹配和 driver 复用失败 |
+| T12 | 五次有效准入/2-of-5 边界，无第六次凑数、无把基础设施失败计模型错 |
+| T13 | O1 可行前置、已完成前置、缺合法起点、先破坏再修复分别归因 |
+| T14 | O2 唯一公开定位、未完整分页、只改名字、父知识泄漏正反例 |
+| T15 | O3 相关结果与无关拼接区分；单场景不谎称另一分支已验证 |
+| T16 | 参考10、高效4按4分档；无独立 probe 成功为null，不保证下界 |
+| T17 | 不同协议不能混算；预检/reset/Host/replay成本不计 policy length |
+| T18 | 短解原因改变下一提案，不进入新policy；无增长不当成长任务 |
+| T19 | 同目标不同reset、direct-ID/discovery不被粗结构键全部合并 |
+| T20 | reset/seed/ID/改写变体不新增独立根；已识别跨根重复记录/隔离 |
+| T21 | 前沿/轮数/提案及起点检查预算有上限；任务通过条件无长度阈值 |
+| T22 | 固定日程不受worker完成顺序影响；prepared/state_events不跨worker混用 |
+| T23 | 完成job恢复跳过、正常失败不重跑；中断新实例重建、保留旧证据 |
+| T24 | 改Release/配置/策略/验证版本开新campaign；原子写和汇总重建 |
+| T25 | no-feedback子实验不偷用效率结果选后代；独立评估不复用选题结果 |
+| T26 | 正式TaskPack磁盘重载进入S3，admission/probe不冒充SFT轨迹 |
+| T27 | 真正变更格式的严格读写/身份/消费者回归；旧包不原地重标 |
+| T28 | 本地/迁移cold read一致，篡改/缺依赖可检测；报告来源可追溯 |
+| T29 | 删步不得回填仅被删读才提供的ID；局部失败不宣称全局必要 |
+| T30 | 缺原产物/服务/凭据不使用mock替代，真实失败仍完整记账 |
+| T31 | 场景源来自已验证actor路径；report.reset不是reset payload，诊断steps不能进入任务 |
+| T32 | null与{}不合并；禁止truthiness归一化；无效schema拒绝且不回退默认 |
+| T33 | schema有效但reset忽略配置被生效检查发现；稳定错误不算checked |
+| T34 | 配置别名无观察差异不算新增场景难度；无关ID差异不算前置增长 |
+| T35 | 初态工单/占用/预约不一致有反例检测，未知语义不凭字段名判通过 |
+| T36 | 两次reset一致、reopen不reset；预检读有副作用则证据作废，正式实例fresh |
+| T37 | selected reset在request/argument/evidence/Candidate/replay/filter/probe/S3相等，mismatch拒绝 |
+| T38 | 改起点后task ID/证据重建，不复用旧gold；相同名字但不同Release不能alias |
+| T39 | 起点漂移在首次模型请求前停止；未知start_id不触发任意初始化 |
+| T40 | 场景菜单删除后已密封Task用自身reset执行，不按名字动态重新选起点 |
+| T41 | 同默认世界换对象与换reset分开统计；匹配实验检测目标/对象/规则混杂 |
+| T42 | readonly start accessor防御性复制，无private release/protected schema全量泄漏 |
+| T43 | 有限S1修补仅独立作者目录，新Release资格/发布完整；原包/cache不变 |
+| T44 | 起点修补保留默认与工具规则回归，原版/新版不混进同一S2效果对照 |
+| T45 | 四组起点×生成对照共享相同模型/工具/verifier/预算，预检成本不隐藏 |
+| T46 | 无合法匹配起点不直接SQL造对；报告unknown/差距而非伪阳性 |
+| T47 | 强下界标签无完整证据不得输出，参考/诊断长度和E1/E2不能冒充证书 |
+| T48 | REPORT逐项映射R01–R10，成本/失败/未检查数可从原记录重算 |
 
-模型输出 fixture 用于确定性单测，不能作为真实环境成果。对算法有效性需要新模型实际提案、实际工具、正式发布与独立求解。
+## 5. 实际命令与报告
 
-## 5. 实际运行命令与报告
-
-先记录当前配置下的原有检查：
+按实际 pyproject 执行并记录，不升级锁定依赖来避错：
 
 ```bash
 uv sync --frozen --group dev
@@ -114,35 +138,30 @@ uv run pytest
 python3 .trellis/scripts/task.py validate .trellis/tasks/09-06-s2-task-evolution
 ```
 
-命令以实际 pyproject 和当前 CLI 为准；原有质量问题单独记录，不用跳过检查掩盖新错误。真实运行通过新入口，最终报告写实测路径，不保留 CONFIG/ROOT 占位符冒充已执行。
+既有问题与新回归分开；不能改测试只为绿色。新CLI实现后使用确实存在的输入/输出替换 design 中 CONFIG/ROOT 占位符，保留完整命令和退出/测试结果。本次规划者没有在用户机器执行上述命令。
 
-交付的 REPORT.md 和机器可读报告至少包含：
+REPORT.md 与机器可读报告至少包含：
 
 ```text
-implementation_commit / baseline_commit
-input_release_ids / task_ids / corpus_id / episode_batch_ids
-actual_commands / test_results / changed_contracts
-R01..R10 -> code/test/live_evidence 映射
-all_stage_counts / rejection_causes / infrastructure_failures
-per_release/root/operator/round distribution
-L_best_all / independent L_best_probe / success counts / cost
-equivalent-route disputes / concrete growth examples
-local_and_relocated_read_results
-implementation_complete
-live_integration_passed
-evaluation_completed
-effect_status: improved | inconclusive | not_improved
-unresolved_defects / external_blockers
+implementation_commit, input_release/task/corpus/episode IDs
+actual_commands, tests, changed_contracts, R01..R10 traceability
+start_options_total/checked/ambiguous/rejected/unexamined
+per-start declared/observed facts, identity and source evidence
+start_change: none/entity_selection/reset_config
+stage_counts, policy_failures, infrastructure/representation/start issues
+root/operator/round counts, independent probe success and lengths
+matched-start cases and confounders, shortcut diagnoses
+preflight/generation/review/admission/probe/S3 costs
+initialization repairs, new release qualifications, version-separated results
+local_and_relocated_read_evidence
+implementation_complete, live_integration_passed, evaluation_completed
+effect_status, unresolved_defects, external_blockers
 ```
 
-具体版本变更报告可以是该 REPORT 的表，不要求再造格式管理产品。验收数与效果目标以 PRD 为准；纯脚本退出 0、mock 通过、一个人工样例都不等于真实完整交付。
+## 6. 独立审查与完成
 
-## 6. 独立检查与过度设计红线
+检查者重点检查实际 reset 来源/生效/传递，防止只新增字段没接到 actor；检查配置和目标不会泄漏预先答案；检查原先已有 S3 重开和冷读被复用而非旁路；核对比较实验是否把环境版本/对象变化混算。
 
-check worker 读取当前任务而非旧版设计，核查：真实固定意图输入、必要验证修复、共享判定、最小改动面、格式传播、真实 S3 消费和报告是否与产物一致。
+同时防止两端退化：不能恢复通用状态映射/全局规划/全套格式迁移，也不能只改Prompt、忽略配置有效性、删状态检查或省略算法算子/真实实验。
 
-下面情况必须纠正：为了采样算法新增通用实体映射/关系 DSL、七个长期 Agent 配置、全套版本升级、双版本生产体系、新数据库/服务；或者以精简为由只改 Prompt、关状态校验、放开隐藏参数、只做部分算子或省略真实验收。
-
-内部可以分多个 commit 和有边界 worker，主会话自行集成、测试、修复并完成全部 R01–R10，不在每个检查点要求用户批准下一版。遇到范围外的真实业务缺口，记录反例并明确结果，不擅自重做 S1。
-
-只有完整代码与所需真实验收均有证据，才依 Trellis 完成/归档。外部阻塞与效果不确定要诚实报告，不补假数据、不无限重试、不承诺未验证收益。
+内部多个commit/worker可用，主会话完成集成后按Trellis归档。未满足真实验收时明确差距，不能用“未来可以”或一条成功演示代替。完整实现也不预设效果改善或严格最少步数保证。

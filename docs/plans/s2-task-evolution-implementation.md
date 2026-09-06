@@ -1,21 +1,24 @@
-# S2 task evolution — Trellis task entry
+# S2 scenario-goal task evolution — Trellis entry
 
-The maintained plan is the existing Trellis task:
+The maintained plan is `.trellis/tasks/09-06-s2-task-evolution`:
 
-- [Requirements and complete acceptance](../../.trellis/tasks/09-06-s2-task-evolution/prd.md)
-- [Bounded algorithm and integration design](../../.trellis/tasks/09-06-s2-task-evolution/design.md)
-- [Implementation, tests and real validation](../../.trellis/tasks/09-06-s2-task-evolution/implement.md)
+- [Requirements and acceptance](../../.trellis/tasks/09-06-s2-task-evolution/prd.md)
+- [Scenario-goal joint sampling design](../../.trellis/tasks/09-06-s2-task-evolution/design.md)
+- [Implementation and test plan](../../.trellis/tasks/09-06-s2-task-evolution/implement.md)
+- [Pinned start-handling code audit](../../.trellis/tasks/09-06-s2-task-evolution/research/start-goal-code-audit.md)
 - [Task metadata](../../.trellis/tasks/09-06-s2-task-evolution/task.json)
 
-Task path: `.trellis/tasks/09-06-s2-task-evolution`.
+The plan now explicitly reuses the existing reset_start chain, adds a finite
+inventory and actual-effect checks for legal initial scenarios, and jointly
+selects a start with the task goal. Three expansion operators, efficient-solver
+feedback, bounded recursion, official TaskPack/S3 integration and independent
+comparisons remain in the complete delivery.
 
-The September 6 scope revision keeps the complete three-operator evolution,
-short-route feedback, finite recursion, real TaskPack/S3 integration and
-evaluation, while removing the previous universal state-mapping system,
-mandatory separate Extractor, blanket artifact migration and new runtime
-infrastructure. Required route-verification repairs and real tests remain.
+No universal planner/state mapper or blanket format migration is required.
+Only demonstrated initialization gaps justify bounded S1 authoring repairs and
+new qualified Releases. A changed start or a longer witness is not a certified
+minimum-call guarantee.
 
-The former broader specification is retained only in Git history; it is not
-an additional acceptance checklist. This entry does not duplicate the design.
-The task is `planning`: implementation, activation and live validation have
-not been performed by this planning update.
+This is a navigation stub, not a second specification. Earlier scopes survive
+only in Git history. The task remains planning; this update does not activate
+implementation, alter runtime code or claim native campaign results.

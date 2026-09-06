@@ -15,27 +15,32 @@ constitutes a released environment or a completed live campaign. Product
 intent, stage boundaries, and working rules live in `PROJECT.md`,
 `DECISIONS.md`, and `AGENTS.md`.
 
-## S2 task evolution: bounded complete Trellis task
+## S2 scenario-goal joint sampling: complete Trellis task
 
-The [S2 task evolution task](.trellis/tasks/09-06-s2-task-evolution/prd.md)
-defines one complete algorithm delivery on the working pipeline, not staged
-product versions. Read its [design](.trellis/tasks/09-06-s2-task-evolution/design.md)
-and [implementation plan](.trellis/tasks/09-06-s2-task-evolution/implement.md)
-with the curated `implement.jsonl` and `check.jsonl`.
+The [existing task](.trellis/tasks/09-06-s2-task-evolution/prd.md) defines one
+complete implementation on the working pipeline. Read its
+[design](.trellis/tasks/09-06-s2-task-evolution/design.md),
+[implementation and tests](.trellis/tasks/09-06-s2-task-evolution/implement.md),
+and [pinned code audit](.trellis/tasks/09-06-s2-task-evolution/research/start-goal-code-audit.md).
+The curated implement/check JSONL files include the relevant project contracts.
 
-The current scope includes prerequisite, discovery and related-outcome
-expansion, frozen-intent execution, necessary endpoint/route verification
-repairs, efficient-solver feedback, finite recursion, deduplication, official
-TaskPack/S3 integration, real cold reads and independent comparisons.
-It does not require a universal state-mapping system, a separate Extractor
-subsystem, blanket artifact-format migration or replacement runtime services.
-The earlier broader specification is superseded, not an extra hidden checklist.
+The plan reuses the already implemented `reset_start` propagation instead of
+rebuilding Task/S3 initialization. It adds finite legal-start discovery,
+reconstruction and actual-effect checks, joint start/goal selection, three
+business expansion operators, fixed-intent execution, necessary route repairs,
+efficient-solver feedback, bounded recursion, deduplication, real TaskPack/S3
+integration and matched-start/independent evaluation.
 
-The task is **planning**. Its algorithm, including the proposed minimal
-`FinalStateGoal` support, is not implemented functionality or evidence of
-improved performance. After an implementation instruction, the local session
-should validate and start this existing task, then report code completion,
-real integration and measured effects separately.
+Evidence-triggered initialization repairs must use S1 authoring, qualification
+and new immutable Release IDs. No per-task hidden setup, universal state-mapping
+system, symbolic-planning platform or blanket artifact migration is required.
+The plan does not claim a certified minimum-call guarantee for arbitrary tools.
 
-The former [plan URL](docs/plans/s2-task-evolution-implementation.md) is only a
-navigation entry to the Trellis task.
+The task remains **planning**. This update changes only planning material and
+navigation, not runtime functionality or measured performance. The local
+implementing session should validate and start this task on an implementation
+instruction, then report code completion, live integration and effects
+separately. Earlier broader designs are superseded, not extra checklists.
+
+The former [plan URL](docs/plans/s2-task-evolution-implementation.md) remains
+only a navigation entry to the Trellis task.

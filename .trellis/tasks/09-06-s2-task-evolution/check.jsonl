@@ -1,8 +1,9 @@
-{"file":"AGENTS.md","reason":"Review only authorized implementation; planning artifacts and worker checkpoints are not runtime completion."}
-{"file":"PROJECT.md","reason":"Check public solvability, deterministic evidence, supported route openness and S3 reward ownership without inventing new product stages."}
-{"file":"DECISIONS.md","reason":"Check scope containment, no universal state mapping, no per-task checker code, no duplicated runtime and no gratuitous blanket migration."}
-{"file":".trellis/workflow.md","reason":"Independent check and final main-session acceptance must use actual code, tests and retained evidence."}
-{"file":".trellis/spec/backend/v3-preparation.md","reason":"Audit real Release identity, fresh instances, preserved original artifacts and relocation."}
-{"file":".trellis/spec/backend/v3-conformance-publication.md","reason":"Reject hidden setup, substituted worlds and infrastructure defects presented as task difficulty."}
-{"file":".trellis/spec/backend/s2-good-task-sampler.md","reason":"Check fixed intent, full draft/replay/admission integration, alternative-route repairs, provenance and true growth rather than extra calls."}
-{"file":".trellis/spec/backend/s3-episode-runtime.md","reason":"Check source/verdict consistency, actual prompt identity, official S3 consumption and post-reopen/cold-read evidence."}
+{"file":"AGENTS.md","reason":"Do not confuse planning, intermediate worker completion or code output with complete authorized implementation."}
+{"file":"PROJECT.md","reason":"Check public solvability, reset-only starts, immutable truth and supported path openness without adding unneeded product stages."}
+{"file":"DECISIONS.md","reason":"Audit scope containment, no per-task checker, no universal state mapping, no duplicated runtime or blind format migration."}
+{"file":".trellis/workflow.md","reason":"Independent code/evidence check and final integration must use actual retained artifacts."}
+{"file":".trellis/spec/backend/v3-preparation.md","reason":"Check exact start payload, null/empty distinction, fresh resets, instance isolation and protected-read boundaries."}
+{"file":".trellis/spec/backend/v3-conformance-publication.md","reason":"Reject ineffective/contradictory reset claims and unqualified edits; distinguish original and repaired Release versions."}
+{"file":".trellis/spec/backend/s2-good-task-sampler.md","reason":"Check fixed start-goal pairing, full admission, semantic/source evidence and false complexity from route restrictions."}
+{"file":".trellis/spec/backend/s3-episode-runtime.md","reason":"Check reset propagation, shared verdict, prompt identity, no reset on reopen and portable cold-read evidence."}
+{"file":".trellis/tasks/09-06-s2-task-evolution/research/start-goal-code-audit.md","reason":"Verify code-grounded changes, avoid converting diagnostic steps into tasks, and do not label empirical horizon as a guaranteed lower bound."}
