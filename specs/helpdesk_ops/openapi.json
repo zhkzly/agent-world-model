@@ -1,0 +1,897 @@
+{
+  "openapi": "3.0.3",
+  "info": {
+    "title": "Dockside IT Service Desk API",
+    "version": "1.0.0",
+    "description": "Internal ticket triage, queue handoffs and resolution operations. See policy_faq.md for the operational rules."
+  },
+  "servers": [
+    {
+      "url": "https://helpdesk.example.internal/v1",
+      "description": "Internal gateway"
+    }
+  ],
+  "x-foundry-domain": {
+    "domain_id": "helpdesk_ops",
+    "clock_utc": "2026-05-19T16:00:00Z",
+    "units": {
+      "elapsed": "UTC hours",
+      "text_length": "Unicode code points"
+    },
+    "timeout_error_code": "helpdesk.timeout",
+    "timeout_error_message": "Helpdesk operation timed out. Read the ticket before retrying."
+  },
+  "x-entities": [
+    {
+      "req_id": "REQ-HD-01",
+      "table": "teams",
+      "primary_key": [
+        "team_id"
+      ],
+      "columns": [
+        "team_id",
+        "name",
+        "status"
+      ],
+      "description": "Support teams with statuses active and archived."
+    },
+    {
+      "req_id": "REQ-HD-02",
+      "table": "users",
+      "primary_key": [
+        "user_id"
+      ],
+      "columns": [
+        "user_id",
+        "team_id",
+        "display_name",
+        "role",
+        "status"
+      ],
+      "description": "Requesters and agents. team_id references teams and may be null for requesters. role is requester or agent. Status is active or disabled."
+    },
+    {
+      "req_id": "REQ-HD-03",
+      "table": "tickets",
+      "primary_key": [
+        "ticket_id"
+      ],
+      "columns": [
+        "ticket_id",
+        "requester_id",
+        "team_id",
+        "owner_id",
+        "title",
+        "priority",
+        "status",
+        "created_utc",
+        "resolved_utc",
+        "resolution_note"
+      ],
+      "description": "requester_id and nullable owner_id reference users. team_id references teams. Priority is P1/P2/P3 and status is open/in_progress/resolved."
+    },
+    {
+      "req_id": "REQ-HD-04",
+      "table": "comments",
+      "primary_key": [
+        "comment_id"
+      ],
+      "columns": [
+        "comment_id",
+        "ticket_id",
+        "author_id",
+        "visibility",
+        "body",
+        "created_utc"
+      ],
+      "description": "ticket_id references tickets and author_id references users. Visibility is public or internal."
+    },
+    {
+      "req_id": "REQ-HD-05",
+      "table": "approvals",
+      "primary_key": [
+        "approval_id"
+      ],
+      "columns": [
+        "approval_id",
+        "ticket_id",
+        "kind",
+        "status",
+        "assignee_id",
+        "expires_utc"
+      ],
+      "description": "ticket_id references tickets and assignee_id references users. Kind is handoff or resolution. Status is pending, approved or rejected."
+    },
+    {
+      "req_id": "REQ-HD-06",
+      "table": "ticket_events",
+      "primary_key": [
+        "event_id"
+      ],
+      "columns": [
+        "event_id",
+        "ticket_id",
+        "actor_id",
+        "kind",
+        "detail",
+        "created_utc"
+      ],
+      "description": "ticket_id references tickets and actor_id references users. Kind is assignment, comment, resolution or reopen. Detail holds the event summary."
+    }
+  ],
+  "paths": {
+    "/tickets": {
+      "get": {
+        "operationId": "find_tickets",
+        "summary": "Find tickets",
+        "description": "Filters combine with AND. Return newest first by created_utc, with ticket_id as the tiebreaker.",
+        "parameters": [
+          {
+            "name": "requester_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/ID"
+            }
+          },
+          {
+            "name": "team_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/ID"
+            }
+          },
+          {
+            "name": "priority",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/Priority"
+            }
+          },
+          {
+            "name": "status",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/Status"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful result.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TicketList"
+                }
+              }
+            }
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        }
+      }
+    },
+    "/tickets/{ticket_id}": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/TicketId"
+        }
+      ],
+      "get": {
+        "operationId": "get_ticket",
+        "summary": "Read one ticket",
+        "description": "Read by the stable business ticket ID.",
+        "responses": {
+          "200": {
+            "description": "Successful result.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Ticket"
+                }
+              }
+            }
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        }
+      }
+    },
+    "/tickets/{ticket_id}/activity": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/TicketId"
+        }
+      ],
+      "get": {
+        "operationId": "list_ticket_events",
+        "summary": "Read activity",
+        "description": "List newest events first with their actor and UTC timestamp.",
+        "responses": {
+          "200": {
+            "description": "Successful result.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EventList"
+                }
+              }
+            }
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        }
+      }
+    },
+    "/tickets/{ticket_id}/approvals": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/TicketId"
+        }
+      ],
+      "get": {
+        "operationId": "list_ticket_approvals",
+        "summary": "Read approvals",
+        "description": "List ticket-specific approval kind, status, assignee and expiry.",
+        "responses": {
+          "200": {
+            "description": "Successful result.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApprovalList"
+                }
+              }
+            }
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        }
+      }
+    },
+    "/tickets/{ticket_id}/comments": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/TicketId"
+        }
+      ],
+      "get": {
+        "operationId": "list_ticket_comments",
+        "summary": "Read discussion",
+        "description": "List comments by created_utc ascending. This internal staff operation includes public and internal comments.",
+        "responses": {
+          "200": {
+            "description": "Successful result.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CommentList"
+                }
+              }
+            }
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        }
+      },
+      "post": {
+        "operationId": "add_comment",
+        "summary": "Add a comment",
+        "description": "Store a trimmed comment and append an activity event under the comment rules.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "author_id",
+                  "visibility",
+                  "body"
+                ],
+                "properties": {
+                  "author_id": {
+                    "$ref": "#/components/schemas/ID"
+                  },
+                  "visibility": {
+                    "type": "string",
+                    "enum": [
+                      "public",
+                      "internal"
+                    ]
+                  },
+                  "body": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful result.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Comment"
+                }
+              }
+            }
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Blocked"
+          },
+          "504": {
+            "$ref": "#/components/responses/UnknownOutcome"
+          }
+        },
+        "x-mutates-tables": [
+          "comments",
+          "ticket_events"
+        ],
+        "x-policy-ids": [
+          "POL-HD-02",
+          "POL-HD-03"
+        ]
+      }
+    },
+    "/tickets/{ticket_id}/assignment": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/TicketId"
+        }
+      ],
+      "post": {
+        "operationId": "assign_ticket",
+        "summary": "Assign ticket",
+        "description": "Apply ownership/approval policy and record an actual ownership change.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "assignee_id"
+                ],
+                "properties": {
+                  "assignee_id": {
+                    "$ref": "#/components/schemas/ID"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful result.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AssignmentResult"
+                }
+              }
+            }
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Blocked"
+          },
+          "504": {
+            "$ref": "#/components/responses/UnknownOutcome"
+          }
+        },
+        "x-mutates-tables": [
+          "tickets",
+          "ticket_events"
+        ],
+        "x-policy-ids": [
+          "POL-HD-01"
+        ]
+      }
+    },
+    "/tickets/{ticket_id}/resolution": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/TicketId"
+        }
+      ],
+      "post": {
+        "operationId": "resolve_ticket",
+        "summary": "Resolve ticket",
+        "description": "Record a resolution by the assigned agent and close the work item.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "agent_id",
+                  "resolution_note"
+                ],
+                "properties": {
+                  "agent_id": {
+                    "$ref": "#/components/schemas/ID"
+                  },
+                  "resolution_note": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful result.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ResolutionResult"
+                }
+              }
+            }
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Blocked"
+          },
+          "504": {
+            "$ref": "#/components/responses/UnknownOutcome"
+          }
+        },
+        "x-mutates-tables": [
+          "tickets",
+          "ticket_events"
+        ],
+        "x-policy-ids": [
+          "POL-HD-04",
+          "POL-HD-05"
+        ]
+      }
+    },
+    "/tickets/{ticket_id}/reopen": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/TicketId"
+        }
+      ],
+      "post": {
+        "operationId": "reopen_ticket",
+        "summary": "Reopen ticket",
+        "description": "Reopen a resolved ticket on request from its original requester.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "requester_id"
+                ],
+                "properties": {
+                  "requester_id": {
+                    "$ref": "#/components/schemas/ID"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful result.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReopenResult"
+                }
+              }
+            }
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Blocked"
+          },
+          "504": {
+            "$ref": "#/components/responses/UnknownOutcome"
+          }
+        },
+        "x-mutates-tables": [
+          "tickets",
+          "ticket_events"
+        ],
+        "x-policy-ids": [
+          "POL-HD-06"
+        ]
+      }
+    }
+  },
+  "components": {
+    "parameters": {
+      "TicketId": {
+        "name": "ticket_id",
+        "in": "path",
+        "required": true,
+        "schema": {
+          "$ref": "#/components/schemas/ID"
+        }
+      }
+    },
+    "responses": {
+      "NotFound": {
+        "description": "No record for the supplied ID.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
+      "Blocked": {
+        "description": "The business policy does not allow this request.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
+      "UnknownOutcome": {
+        "description": "The caller should read the ticket state before retrying.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      }
+    },
+    "schemas": {
+      "ID": {
+        "type": "string",
+        "description": "Stable opaque identifier."
+      },
+      "UTC": {
+        "type": "string",
+        "format": "date-time"
+      },
+      "NullableUTC": {
+        "type": "string",
+        "format": "date-time",
+        "nullable": true
+      },
+      "NullableID": {
+        "type": "string",
+        "nullable": true
+      },
+      "Status": {
+        "type": "string",
+        "enum": [
+          "open",
+          "in_progress",
+          "resolved"
+        ]
+      },
+      "Priority": {
+        "type": "string",
+        "enum": [
+          "P1",
+          "P2",
+          "P3"
+        ]
+      },
+      "Error": {
+        "type": "object",
+        "required": [
+          "code",
+          "message"
+        ],
+        "properties": {
+          "code": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          }
+        }
+      },
+      "Ticket": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "ticket_id",
+          "requester_id",
+          "team_id",
+          "owner_id",
+          "title",
+          "priority",
+          "status",
+          "created_utc",
+          "resolved_utc",
+          "resolution_note"
+        ],
+        "properties": {
+          "ticket_id": {
+            "$ref": "#/components/schemas/ID"
+          },
+          "requester_id": {
+            "$ref": "#/components/schemas/ID"
+          },
+          "team_id": {
+            "$ref": "#/components/schemas/ID"
+          },
+          "owner_id": {
+            "$ref": "#/components/schemas/NullableID"
+          },
+          "title": {
+            "type": "string"
+          },
+          "priority": {
+            "$ref": "#/components/schemas/Priority"
+          },
+          "status": {
+            "$ref": "#/components/schemas/Status"
+          },
+          "created_utc": {
+            "$ref": "#/components/schemas/UTC"
+          },
+          "resolved_utc": {
+            "$ref": "#/components/schemas/NullableUTC"
+          },
+          "resolution_note": {
+            "type": "string",
+            "nullable": true
+          }
+        }
+      },
+      "Comment": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "comment_id",
+          "author_id",
+          "visibility",
+          "body",
+          "created_utc"
+        ],
+        "properties": {
+          "comment_id": {
+            "$ref": "#/components/schemas/ID"
+          },
+          "author_id": {
+            "$ref": "#/components/schemas/ID"
+          },
+          "visibility": {
+            "type": "string",
+            "enum": [
+              "public",
+              "internal"
+            ]
+          },
+          "body": {
+            "type": "string"
+          },
+          "created_utc": {
+            "$ref": "#/components/schemas/UTC"
+          }
+        }
+      },
+      "Approval": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "approval_id",
+          "kind",
+          "status",
+          "assignee_id",
+          "expires_utc"
+        ],
+        "properties": {
+          "approval_id": {
+            "$ref": "#/components/schemas/ID"
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "handoff",
+              "resolution"
+            ]
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "pending",
+              "approved",
+              "rejected"
+            ]
+          },
+          "assignee_id": {
+            "$ref": "#/components/schemas/ID"
+          },
+          "expires_utc": {
+            "$ref": "#/components/schemas/UTC"
+          }
+        }
+      },
+      "Event": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "event_id",
+          "actor_id",
+          "kind",
+          "detail",
+          "created_utc"
+        ],
+        "properties": {
+          "event_id": {
+            "$ref": "#/components/schemas/ID"
+          },
+          "actor_id": {
+            "$ref": "#/components/schemas/ID"
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "assignment",
+              "comment",
+              "resolution",
+              "reopen"
+            ]
+          },
+          "detail": {
+            "type": "string"
+          },
+          "created_utc": {
+            "$ref": "#/components/schemas/UTC"
+          }
+        }
+      },
+      "AssignmentResult": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "ticket_id",
+          "owner_id",
+          "status"
+        ],
+        "properties": {
+          "ticket_id": {
+            "$ref": "#/components/schemas/ID"
+          },
+          "owner_id": {
+            "$ref": "#/components/schemas/ID"
+          },
+          "status": {
+            "$ref": "#/components/schemas/Status"
+          }
+        }
+      },
+      "ResolutionResult": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "ticket_id",
+          "status",
+          "resolved_utc"
+        ],
+        "properties": {
+          "ticket_id": {
+            "$ref": "#/components/schemas/ID"
+          },
+          "status": {
+            "$ref": "#/components/schemas/Status"
+          },
+          "resolved_utc": {
+            "$ref": "#/components/schemas/UTC"
+          }
+        }
+      },
+      "ReopenResult": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "ticket_id",
+          "status"
+        ],
+        "properties": {
+          "ticket_id": {
+            "$ref": "#/components/schemas/ID"
+          },
+          "status": {
+            "$ref": "#/components/schemas/Status"
+          }
+        }
+      },
+      "TicketList": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "tickets"
+        ],
+        "properties": {
+          "tickets": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Ticket"
+            }
+          }
+        }
+      },
+      "CommentList": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "comments"
+        ],
+        "properties": {
+          "comments": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Comment"
+            }
+          }
+        }
+      },
+      "ApprovalList": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "approvals"
+        ],
+        "properties": {
+          "approvals": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Approval"
+            }
+          }
+        }
+      },
+      "EventList": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "events"
+        ],
+        "properties": {
+          "events": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Event"
+            }
+          }
+        }
+      }
+    }
+  }
+}

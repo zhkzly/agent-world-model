@@ -23,6 +23,7 @@ class PolicyClause:
     rule_text: str
     source_ref: str
     boundary_expression: str | None = None
+    source_quotes: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -32,6 +33,8 @@ class EntitySpec:
     primary_key: tuple[str, ...]
     description: str
     source_ref: str
+    columns: tuple[str, ...] = ()
+    source_quotes: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -56,6 +59,8 @@ class SpecPack:
     entities: tuple[EntitySpec, ...]
     policies: tuple[PolicyClause, ...]
     tools: tuple[ToolContract, ...]
+    timeout_error_code: str | None = None
+    timeout_error_message: str | None = None
 
     def __post_init__(self) -> None:
         if self.schema_version != SPEC_PACK_SCHEMA_VERSION:
@@ -88,6 +93,16 @@ class SpecPack:
             {**e, "primary_key": list(e["primary_key"])} for e in raw["entities"]
         ]
         raw["policies"] = list(raw["policies"])
+        for item in raw["entities"] + raw["policies"]:
+            for field in ("source_quotes", "columns"):
+                if field in item:
+                    if item[field] == ():
+                        del item[field]
+                    else:
+                        item[field] = list(item[field])
+        for field in ("timeout_error_code", "timeout_error_message"):
+            if raw[field] is None:
+                del raw[field]
         raw["tools"] = [
             {**t, "policy_ids": list(t["policy_ids"]), "mutates_tables": list(t["mutates_tables"])}
             for t in raw["tools"]
@@ -104,7 +119,16 @@ class SpecPack:
 
 
 def load_spec_pack(path: Path) -> SpecPack:
-    raw: dict[str, Any] = json.loads(path.read_text(encoding="utf-8"))
+    return parse_spec_pack(json.loads(path.read_text(encoding="utf-8")))
+
+
+def parse_spec_pack(raw: dict[str, Any]) -> SpecPack:
+    def strings(item: dict[str, Any], field: str) -> tuple[str, ...]:
+        values = item.get(field, ())
+        if not isinstance(values, (tuple, list)) or any(not isinstance(value, str) for value in values):
+            raise SpecPackError(f"{field} must be an array of strings")
+        return tuple(values)
+
     return SpecPack(
         schema_version=raw["schema_version"],
         domain_id=raw["domain_id"],
@@ -112,8 +136,14 @@ def load_spec_pack(path: Path) -> SpecPack:
         summary=raw["summary"],
         clock_utc=raw["clock_utc"],
         units=cast(JSONObject, raw["units"]),
-        entities=tuple(EntitySpec(e["req_id"], e["table"], tuple(e["primary_key"]), e["description"], e["source_ref"]) for e in raw["entities"]),
-        policies=tuple(PolicyClause(**p) for p in raw["policies"]),
+        entities=tuple(
+            EntitySpec(
+                e["req_id"], e["table"], tuple(e["primary_key"]), e["description"], e["source_ref"],
+                strings(e, "columns"), strings(e, "source_quotes"),
+            )
+            for e in raw["entities"]
+        ),
+        policies=tuple(PolicyClause(**{**p, "source_quotes": strings(p, "source_quotes")}) for p in raw["policies"]),
         tools=tuple(
             ToolContract(
                 t["name"], t["description"], cast(JSONObject, t["input_schema"]),
@@ -122,6 +152,8 @@ def load_spec_pack(path: Path) -> SpecPack:
             )
             for t in raw["tools"]
         ),
+        timeout_error_code=raw.get("timeout_error_code"),
+        timeout_error_message=raw.get("timeout_error_message"),
     )
 
 
