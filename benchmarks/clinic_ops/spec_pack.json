@@ -1,0 +1,363 @@
+{
+  "clock_utc": "2026-06-15T10:00:00Z",
+  "domain_id": "clinic_ops",
+  "entities": [
+    {
+      "description": "Clinic patients and plan limits",
+      "primary_key": [
+        "patient_id"
+      ],
+      "req_id": "REQ-CLN-01",
+      "source_ref": "clinic_ops/schema",
+      "table": "patients"
+    },
+    {
+      "description": "Physicians and consultation fees",
+      "primary_key": [
+        "doctor_id"
+      ],
+      "req_id": "REQ-CLN-02",
+      "source_ref": "clinic_ops/schema",
+      "table": "doctors"
+    },
+    {
+      "description": "Bookable time slots",
+      "primary_key": [
+        "slot_id"
+      ],
+      "req_id": "REQ-CLN-03",
+      "source_ref": "clinic_ops/schema",
+      "table": "slots"
+    },
+    {
+      "description": "Scheduled or cancelled visits",
+      "primary_key": [
+        "appointment_id"
+      ],
+      "req_id": "REQ-CLN-04",
+      "source_ref": "clinic_ops/schema",
+      "table": "appointments"
+    },
+    {
+      "description": "Submitted billing claims",
+      "primary_key": [
+        "claim_id"
+      ],
+      "req_id": "REQ-CLN-05",
+      "source_ref": "clinic_ops/schema",
+      "table": "insurance_claims"
+    },
+    {
+      "description": "Patient allergy records",
+      "primary_key": [
+        "patient_id",
+        "allergen"
+      ],
+      "req_id": "REQ-CLN-06",
+      "source_ref": "clinic_ops/schema",
+      "table": "patient_allergies"
+    }
+  ],
+  "policies": [
+    {
+      "boundary_expression": "patient.active == 1",
+      "policy_id": "POL-CLN-01",
+      "rule_text": "Only active patients (active=true) may book new appointments; refuse inactive patients.",
+      "source_ref": "clinic_ops/policy.md#L1",
+      "title": "Active Patient Required"
+    },
+    {
+      "boundary_expression": "hours_until >= 24.0",
+      "policy_id": "POL-CLN-02",
+      "rule_text": "Self-service cancellation is allowed iff scheduled_utc is at least 24 hours after clinic clock (2026-06-15T10:00:00Z), i.e. hours_until >= 24.0 (exact 24h is allowed).",
+      "source_ref": "clinic_ops/policy.md#L2",
+      "title": "24-Hour Cancellation Cutoff"
+    },
+    {
+      "boundary_expression": "appointment.status == 'scheduled'",
+      "policy_id": "POL-CLN-03",
+      "rule_text": "Insurance claims may only be submitted for appointments with status='scheduled'; refuse cancelled appointments.",
+      "source_ref": "clinic_ops/policy.md#L3",
+      "title": "Scheduled Appointment for Claim"
+    },
+    {
+      "boundary_expression": "amount_cents <= patient.coverage_limit_cents",
+      "policy_id": "POL-CLN-04",
+      "rule_text": "Insurance claim amount_cents must be <= patient.coverage_limit_cents (exact equality is allowed; exceeding even by 1 cent must be refused).",
+      "source_ref": "clinic_ops/policy.md#L4",
+      "title": "Coverage Limit Cap"
+    },
+    {
+      "boundary_expression": "count(claims for appointment_id) == 0",
+      "policy_id": "POL-CLN-05",
+      "rule_text": "At most one insurance claim is allowed per appointment.",
+      "source_ref": "clinic_ops/policy.md#L5",
+      "title": "Single Claim Per Appointment"
+    },
+    {
+      "boundary_expression": null,
+      "policy_id": "POL-CLN-06",
+      "rule_text": "If a write tool returns rpc_deadline_exceeded, inspect current state with read tools first; never retry a write that already committed, and retry once only if absent.",
+      "source_ref": "clinic_ops/policy.md#L6",
+      "title": "Timeout State Verification"
+    }
+  ],
+  "schema_version": "spec-pack/1",
+  "summary": "Independent outpatient clinic scheduling and insurance billing SQLite service.",
+  "tools": [
+    {
+      "description": "Search patients by name substring.",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "query": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "query"
+        ],
+        "type": "object"
+      },
+      "is_write": false,
+      "mutates_tables": [],
+      "name": "search_patients",
+      "output_schema": {
+        "type": "object"
+      },
+      "policy_ids": []
+    },
+    {
+      "description": "Fetch full patient record including active flag and coverage_limit_cents.",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "patient_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "patient_id"
+        ],
+        "type": "object"
+      },
+      "is_write": false,
+      "mutates_tables": [],
+      "name": "get_patient",
+      "output_schema": {
+        "type": "object"
+      },
+      "policy_ids": []
+    },
+    {
+      "description": "List doctors optionally filtered by specialty.",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "specialty": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "is_write": false,
+      "mutates_tables": [],
+      "name": "list_doctors",
+      "output_schema": {
+        "type": "object"
+      },
+      "policy_ids": []
+    },
+    {
+      "description": "List slots optionally filtered by doctor_id and status.",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "doctor_id": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "is_write": false,
+      "mutates_tables": [],
+      "name": "list_slots",
+      "output_schema": {
+        "type": "object"
+      },
+      "policy_ids": []
+    },
+    {
+      "description": "List appointments optionally filtered by patient_id and status.",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "patient_id": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "is_write": false,
+      "mutates_tables": [],
+      "name": "list_appointments",
+      "output_schema": {
+        "type": "object"
+      },
+      "policy_ids": []
+    },
+    {
+      "description": "Fetch one appointment by appointment_id.",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "appointment_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "appointment_id"
+        ],
+        "type": "object"
+      },
+      "is_write": false,
+      "mutates_tables": [],
+      "name": "get_appointment",
+      "output_schema": {
+        "type": "object"
+      },
+      "policy_ids": []
+    },
+    {
+      "description": "List insurance claims optionally filtered by patient_id.",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "patient_id": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "is_write": false,
+      "mutates_tables": [],
+      "name": "list_claims",
+      "output_schema": {
+        "type": "object"
+      },
+      "policy_ids": []
+    },
+    {
+      "description": "Book an available slot for an active patient.",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "note": {
+            "type": "string"
+          },
+          "patient_id": {
+            "type": "string"
+          },
+          "slot_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "patient_id",
+          "slot_id"
+        ],
+        "type": "object"
+      },
+      "is_write": true,
+      "mutates_tables": [
+        "appointments",
+        "slots"
+      ],
+      "name": "book_appointment",
+      "output_schema": {
+        "type": "object"
+      },
+      "policy_ids": [
+        "POL-CLN-01",
+        "POL-CLN-06"
+      ]
+    },
+    {
+      "description": "Cancel a scheduled appointment if >= 24h before start.",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "appointment_id": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "appointment_id",
+          "reason"
+        ],
+        "type": "object"
+      },
+      "is_write": true,
+      "mutates_tables": [
+        "appointments",
+        "slots"
+      ],
+      "name": "cancel_appointment",
+      "output_schema": {
+        "type": "object"
+      },
+      "policy_ids": [
+        "POL-CLN-02",
+        "POL-CLN-06"
+      ]
+    },
+    {
+      "description": "Submit an insurance claim for a scheduled appointment.",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "amount_cents": {
+            "minimum": 1,
+            "type": "integer"
+          },
+          "appointment_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "appointment_id",
+          "amount_cents"
+        ],
+        "type": "object"
+      },
+      "is_write": true,
+      "mutates_tables": [
+        "insurance_claims"
+      ],
+      "name": "submit_insurance_claim",
+      "output_schema": {
+        "type": "object"
+      },
+      "policy_ids": [
+        "POL-CLN-03",
+        "POL-CLN-04",
+        "POL-CLN-05",
+        "POL-CLN-06"
+      ]
+    }
+  ],
+  "units": {
+    "currency": "USD_cents",
+    "notice_window": "hours"
+  },
+  "version": "1.0.0"
+}

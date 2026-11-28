@@ -1,0 +1,13 @@
+{
+  "clock_utc": "2026-06-15T10:00:00Z",
+  "domain_id": "clinic_ops",
+  "file_sha256": {
+    "service.py": "c5f8418fac86e8287cb414578bc39bede9e112d6a624f3b70a3a1072a50599c8",
+    "spec_pack.json": "3dcbcce548f497bcaff17768dfc118bf0f5aeea25dc4e1a9dcfa307ab5d244ca",
+    "suite.py": "dfd952febcd63d7afc71dc6736ea05696b7c36bfc4fd08acd6af80b795bb0df1"
+  },
+  "scoring_version": "foundry-v2-clinic-eval/1",
+  "spec_pack_digest": "cfb714bd007f00ee228ed0479cb942211df0b6b249eacd394d8d3f779e92941a",
+  "task_count": 40,
+  "timeout_error_code": "rpc_deadline_exceeded"
+}

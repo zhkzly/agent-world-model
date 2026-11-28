@@ -1,0 +1,25 @@
+{
+  "host": "desktop",
+  "gpu": "NVIDIA GeForce RTX 3060 12GB",
+  "model": "Qwen/Qwen2.5-Coder-3B-Instruct",
+  "vllm_serve_cmd": [
+    "vllm", "serve", "Qwen/Qwen2.5-Coder-3B-Instruct",
+    "--host", "127.0.0.1",
+    "--port", "8000",
+    "--dtype", "bfloat16",
+    "--max-model-len", "4096",
+    "--gpu-memory-utilization", "0.85",
+    "--enable-auto-tool-choice",
+    "--tool-call-parser", "hermes"
+  ],
+  "eval_cmd": [
+    "uv", "run", "python", "scripts/eval_clinic.py",
+    "--model", "Qwen/Qwen2.5-Coder-3B-Instruct",
+    "--base-url", "http://127.0.0.1:8000/v1",
+    "--api-key", "EMPTY",
+    "--max-turns", "12",
+    "--max-tokens", "512",
+    "--output-dir", ".artifacts/m0_baseline_qwen25_3b"
+  ],
+  "notes": "Deferred until desktop RTX 3060 is free (currently running waveform-remote-gpu-impl). Never feed clinic_ops errors into M3 DeficitSpec."
+}
