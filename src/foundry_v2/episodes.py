@@ -28,6 +28,7 @@ class TurnCall:
     tool_name: str
     arguments: JSONObject
     observation: ToolObservation
+    raw_arguments: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -72,6 +73,7 @@ class EpisodeRecord:
     defect_code: str | None = None
     tool_parse_errors: int = 0
     max_tokens_seen: int = 0
+    unmetered: bool = False
 
     def __post_init__(self) -> None:
         if self.disposition == "verified_success" and self.reward != 1.0:
@@ -95,7 +97,8 @@ class EpisodeRecord:
             "policy": asdict(self.policy), "system_prompt": self.system_prompt,
             "instruction": self.instruction, "reset_observation": self.reset_observation,
             "tool_specs": [dict(t) for t in self.tool_specs],
-            "turns": [{"turn_index": t.turn_index, "calls": [asdict(c) for c in t.calls],
+            "turns": [{"turn_index": t.turn_index, "calls": [
+                {k: v for k, v in asdict(c).items() if k != "raw_arguments" or v is not None} for c in t.calls],
                        "raw_text": t.raw_text, "prompt_tokens": t.prompt_tokens,
                        "completion_tokens": t.completion_tokens} for t in self.turns],
             "final_text": self.final_text, "axes": axes_doc,

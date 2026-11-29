@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from time import perf_counter
 from typing import Protocol
 
-from openai import OpenAI
+from openai import OpenAI, omit
 
 from foundry_v2.types import JSONObject
 
@@ -24,6 +24,7 @@ class CodeGenResponse:
     completion_tokens: int = 0
     latency_s: float = 0.0
     model_id: str = ""
+    metered: bool = True
 
 
 class CodeGenBackend(Protocol):
@@ -36,11 +37,13 @@ class Usage:
     prompt_tokens: int = 0
     completion_tokens: int = 0
     latency_s: float = 0.0
+    unmetered: bool = False
 
     def add(self, response: CodeGenResponse) -> CodeGenResponse:
         self.prompt_tokens += response.prompt_tokens
         self.completion_tokens += response.completion_tokens
         self.latency_s += response.latency_s
+        self.unmetered |= not response.metered
         return response
 
     def tokens(self) -> dict[str, int]:
@@ -63,23 +66,26 @@ class OpenAIJSONBackend:
         self.usage = Usage()
         self._client = OpenAI(base_url=base_url, api_key=api_key)
 
-    def _complete(self, system: str, user: str, *, as_json: bool) -> CodeGenResponse:
+    def _complete(self, system: str, user: str, *, as_json: bool, max_completion_tokens: int | None = None) -> CodeGenResponse:
         start = perf_counter()
-        response = self._client.chat.completions.create(
+        client = self._client if max_completion_tokens is None else self._client.with_options(max_retries=0)
+        response = client.chat.completions.create(
             model=self.model,
             messages=[{"role": "system", "content": system}, {"role": "user", "content": user}],
             response_format={"type": "json_object"} if as_json else {"type": "text"},
+            max_tokens=max_completion_tokens if max_completion_tokens is not None else omit,
         )
-        content = response.choices[0].message.content or ""
+        content = (response.choices[0].message.content or "") if response.choices else ""
         usage = response.usage
+        prompt, completion = (None, None) if usage is None else (usage.prompt_tokens, usage.completion_tokens)
         return self.usage.add(CodeGenResponse(
             unwrap_fence(content, "json" if as_json else "python|py"),
-            usage.prompt_tokens if usage else 0, usage.completion_tokens if usage else 0,
-            perf_counter() - start, response.model or self.model,
+            prompt or 0, completion or 0, perf_counter() - start, response.model or self.model,
+            metered=prompt is not None and completion is not None,
         ))
 
-    def complete_json(self, system: str, user: str) -> CodeGenResponse:
-        return self._complete(system, user, as_json=True)
+    def complete_json(self, system: str, user: str, *, max_completion_tokens: int | None = None) -> CodeGenResponse:
+        return self._complete(system, user, as_json=True, max_completion_tokens=max_completion_tokens)
 
     def complete_code(self, system: str, user: str) -> CodeGenResponse:
         return self._complete(system, user, as_json=False)

@@ -1,0 +1,119 @@
+#!/usr/bin/env python3
+"""Train assistant-only verified SFT with 4-bit QLoRA on a single CUDA device."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from collections.abc import Sequence
+from importlib import import_module
+from math import ceil
+from pathlib import Path
+from typing import Any
+
+from foundry_v2.rsi.dataset import QWEN_MODEL, encode_chat
+from foundry_v2.rsi.diagnose import SEALED_OOD_DOMAINS
+
+MAX_SEQUENCE = 4096
+MICRO_BATCH = 1
+GRAD_ACCUM = 8
+
+
+def examples(source: Path, tokenizer: Any) -> list[dict[str, list[int]]]:
+    samples = []
+    with source.open(encoding="utf-8") as stream:
+        for line_number, line in enumerate(stream, 1):
+            if not line.strip():
+                continue
+            row = json.loads(line)
+            if row.get("domain_id") in SEALED_OOD_DOMAINS:
+                raise ValueError(f"{source}:{line_number}: sealed OOD domain {row['domain_id']}")
+            if row.get("split", "train") != "train":
+                raise ValueError(f"{source}:{line_number}: SFT requires the train split")
+            ids, labels = encode_chat(row["messages"], row.get("tools", []), tokenizer)
+            if not 0 < len(ids) <= MAX_SEQUENCE or all(label == -100 for label in labels):
+                raise ValueError(f"{source}:{line_number}: invalid sequence length or missing assistant labels")
+            samples.append({"input_ids": ids, "attention_mask": [1] * len(ids), "labels": labels})
+    if not samples:
+        raise ValueError(f"{source}: empty SFT dataset")
+    return samples
+
+
+training_examples = examples
+
+
+def train(args: argparse.Namespace) -> None:
+    os.environ["CUDA_VISIBLE_DEVICES"] = os.environ.get("CUDA_VISIBLE_DEVICES", "0").split(",", 1)[0]
+    torch = import_module("torch")
+    if not torch.cuda.is_available():
+        raise RuntimeError("CUDA is required for 4-bit QLoRA training")
+    transformers = import_module("transformers")
+    peft = import_module("peft")
+    import_module("bitsandbytes")
+    torch.cuda.set_device(0)
+    transformers.set_seed(args.seed)
+    tokenizer = transformers.AutoTokenizer.from_pretrained(args.base_model, use_fast=True)
+    if tokenizer.pad_token_id is None or tokenizer.pad_token_id == tokenizer.eos_token_id:
+        raise ValueError("tokenizer must have a padding token distinct from its EOS token")
+    samples = examples(args.train, tokenizer)
+    steps = ceil(len(samples) / (MICRO_BATCH * GRAD_ACCUM))
+    if args.vram_smoke_test:
+        samples = [max(samples, key=lambda sample: len(sample["input_ids"]))] * (MICRO_BATCH * GRAD_ACCUM)
+        steps = 1
+    bf16 = torch.cuda.is_bf16_supported()
+    dtype = torch.bfloat16 if bf16 else torch.float16
+    quantization = transformers.BitsAndBytesConfig(
+        load_in_4bit=True, bnb_4bit_quant_type="nf4", bnb_4bit_use_double_quant=True, bnb_4bit_compute_dtype=dtype,
+    )
+    torch.cuda.reset_peak_memory_stats()
+    model_options = dict(device_map={"": 0}, quantization_config=quantization)
+    try:
+        model = transformers.AutoModelForCausalLM.from_pretrained(args.base_model, dtype=dtype, **model_options)
+    except TypeError as exc:
+        if "unexpected keyword argument 'dtype'" not in str(exc):
+            raise
+        model = transformers.AutoModelForCausalLM.from_pretrained(args.base_model, torch_dtype=dtype, **model_options)
+    model.config.use_cache = False
+    checkpointing = {"use_reentrant": False}
+    model = peft.prepare_model_for_kbit_training(model, use_gradient_checkpointing=True,
+                                                gradient_checkpointing_kwargs=checkpointing)
+    if args.start_adapter:
+        model = peft.PeftModel.from_pretrained(model, str(args.start_adapter), is_trainable=True)
+    else:
+        model = peft.get_peft_model(model, peft.LoraConfig(
+            r=16, lora_alpha=32, target_modules="all-linear", bias="none", task_type="CAUSAL_LM",
+        ))
+    options = transformers.TrainingArguments(
+        output_dir=str(args.out), per_device_train_batch_size=MICRO_BATCH, gradient_accumulation_steps=GRAD_ACCUM,
+        optim="paged_adamw_8bit",
+        learning_rate=args.learning_rate, max_steps=steps, bf16=bf16, fp16=not bf16, seed=args.seed,
+        report_to=[], logging_steps=1, save_strategy="no",
+    )
+    trainer = transformers.Trainer(model=model, args=options, train_dataset=samples,
+                                   data_collator=transformers.default_data_collator)
+    trainer.train()
+    torch.cuda.synchronize()
+    if args.vram_smoke_test:
+        print(f"1 optimizer step at {len(samples[0]['input_ids'])} sequence tokens. "
+              f"Peak VRAM MB allocated: {torch.cuda.max_memory_allocated() / 1_000_000:.1f}")
+    else:
+        trainer.save_model()
+        tokenizer.save_pretrained(args.out)
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--train", "--train-file", type=Path, required=True, help="RSI arm train.jsonl")
+    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--base-model", default=QWEN_MODEL)
+    parser.add_argument("--start-adapter", type=Path, help="Optional common Round-0 LoRA adapter.")
+    parser.add_argument("--learning-rate", type=float, default=2e-4)
+    parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--vram-smoke-test", action="store_true", help="Run one optimizer step on the longest sequence.")
+    train(parser.parse_args(argv))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

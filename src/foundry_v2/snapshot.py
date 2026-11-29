@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import sqlite3
 from collections.abc import Mapping, Sequence
+from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -13,7 +14,8 @@ WriteOp = Literal["insert", "update", "delete"]
 
 class SnapshotError(RuntimeError): ...
 
-
+def ident(name: str) -> str:
+    return '"' + name.replace('"', '""') + '"'
 @dataclass(frozen=True, slots=True)
 class RowChange:
     table: str
@@ -43,18 +45,13 @@ def backup_sqlite(src: Path, dst: Path) -> None:
     dst.parent.mkdir(parents=True, exist_ok=True)
     if dst.exists():
         dst.unlink()
-    s_conn = sqlite3.connect(f"file:{src}?mode=ro", uri=True)
-    d_conn = sqlite3.connect(dst)
-    try:
+    with closing(open_readonly_sqlite(src)) as s_conn, closing(sqlite3.connect(dst)) as d_conn:
         s_conn.backup(d_conn)
         d_conn.commit()
-    finally:
-        d_conn.close()
-        s_conn.close()
 
 
 def open_readonly_sqlite(db_path: Path) -> sqlite3.Connection:
-    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    conn = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True)
     conn.row_factory = sqlite3.Row
     return conn
 
@@ -62,7 +59,7 @@ def open_readonly_sqlite(db_path: Path) -> sqlite3.Connection:
 def _read_table(conn: sqlite3.Connection, table: str, pk_cols: tuple[str, ...]) -> dict[tuple[Any, ...], dict[str, Any]]:
     if not pk_cols:
         raise SnapshotError(f"table {table!r} must declare non-empty primary key")
-    cur = conn.execute(f'SELECT * FROM "{table}"')
+    cur = conn.execute(f"SELECT * FROM {ident(table)}")
     cols = [d[0] for d in cur.description]
     if any(c not in cols for c in pk_cols):
         raise SnapshotError(f"table {table!r} missing primary key column in {pk_cols!r}")
@@ -77,8 +74,7 @@ def _read_table(conn: sqlite3.Connection, table: str, pk_cols: tuple[str, ...]) 
 
 
 def diff_sqlite(before: Path, after: Path, primary_keys: Mapping[str, tuple[str, ...]]) -> tuple[RowChange, ...]:
-    b_conn, a_conn = open_readonly_sqlite(before), open_readonly_sqlite(after)
-    try:
+    with closing(open_readonly_sqlite(before)) as b_conn, closing(open_readonly_sqlite(after)) as a_conn:
         q = "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
         tables = {str(r[0]) for r in b_conn.execute(q)} | {str(r[0]) for r in a_conn.execute(q)}
         if missing := tables - set(primary_keys):
@@ -96,9 +92,6 @@ def diff_sqlite(before: Path, after: Path, primary_keys: Mapping[str, tuple[str,
                     cols = frozenset(k for k in set(b) | set(a) if b.get(k) != a.get(k))
                     changes.append(RowChange(tbl, "update", pk, cols, b, a))
         return tuple(changes)
-    finally:
-        b_conn.close()
-        a_conn.close()
 
 
 def check_collateral(changes: Sequence[RowChange], allowlist: Sequence[WriteRule]) -> tuple[bool, tuple[str, ...]]:

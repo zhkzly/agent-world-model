@@ -20,7 +20,7 @@ from xml.etree import ElementTree
 
 from foundry_v2.env_gen.loader import LoadedEnvironment, _load_module, _mount, load_generated_env
 from foundry_v2.proxy import FaultMode, FaultProxy, FaultRule
-from foundry_v2.snapshot import SnapshotError, backup_sqlite, diff_sqlite, open_readonly_sqlite
+from foundry_v2.snapshot import SnapshotError, backup_sqlite, diff_sqlite, ident, open_readonly_sqlite
 from foundry_v2.spec_pack import SpecPack, ToolContract, parse_spec_pack
 from foundry_v2.types import (
     CONTRACT_INVALID_ARGUMENTS,
@@ -75,10 +75,6 @@ def _keys(spec: SpecPack) -> dict[str, tuple[str, ...]]:
     return {entity.table: entity.primary_key for entity in spec.entities}
 
 
-def _identifier(name: str) -> str:
-    return '"' + name.replace('"', '""') + '"'
-
-
 def _seed_stats(db: Path, spec: SpecPack, minimum: int) -> dict[str, int]:
     with closing(open_readonly_sqlite(db)) as conn:
         bad = [tuple(row) for row in conn.execute("PRAGMA foreign_key_check")]
@@ -95,9 +91,9 @@ def _seed_stats(db: Path, spec: SpecPack, minimum: int) -> dict[str, int]:
             _require(pk == entity.primary_key, f"{table}: primary key {pk!r}, expected {entity.primary_key!r}")
             missing = set(entity.columns) - {row[0] for row in metadata}
             _require(not missing, f"{table}: missing columns {sorted(missing)!r}")
-            nulls = " OR ".join(f"{_identifier(col)} IS NULL" for col in pk)
+            nulls = " OR ".join(f"{ident(col)} IS NULL" for col in pk)
             count, has_null = conn.execute(
-                f"SELECT count(*), coalesce(max({nulls}), 0) FROM {_identifier(table)}"
+                f"SELECT count(*), coalesce(max({nulls}), 0) FROM {ident(table)}"
             ).fetchone()
             _require(not has_null, f"{table}: NULL primary key")
             _require(count >= 3, f"{table}: only {count} rows, at least 3 required")
@@ -166,7 +162,7 @@ def _samples(tool: ToolContract, seed: Path, spec: SpecPack) -> list[JSONObject]
     with closing(open_readonly_sqlite(seed)) as conn:
         row_values: dict[str, Any] = {}
         for entity in spec.entities:
-            row_values.update(dict(conn.execute(f"SELECT * FROM {_identifier(entity.table)} LIMIT 1").fetchone()))
+            row_values.update(dict(conn.execute(f"SELECT * FROM {ident(entity.table)} LIMIT 1").fetchone()))
     guesses = {}
     for key in required:
         prop = fields.get(key, {})

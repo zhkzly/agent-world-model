@@ -13,7 +13,7 @@ from typing import Any, Protocol
 from openai import OpenAI
 
 from foundry_v2.episodes import DefectOwner, EpisodeRecord, PolicySpec, PolicyTurn, TurnCall
-from foundry_v2.proxy import FaultProxy, ProxyDefectError
+from foundry_v2.proxy import FaultProxy, LedgerEntry, ProxyDefectError
 from foundry_v2.snapshot import SnapshotError
 from foundry_v2.types import (
     Environment,
@@ -49,6 +49,8 @@ class DriverDecision:
     completion_tokens: int = 0
     defect_owner: DefectOwner | None = None
     defect_code: str | None = None
+    assistant_text: str | None = None
+    metered: bool = True
 
 
 class PolicyDriver(Protocol):
@@ -66,6 +68,10 @@ def build_system_prompt(policy_doc: str) -> str:
         "tool observations, never fabricate IDs or assume an unconfirmed write succeeded/failed. "
         f"When done, reply with ONLY a JSON object matching:\n{schema_txt}\n\n{policy_doc}"
     )
+
+def chat_tools(tools: Sequence[ToolSpec]) -> list[dict[str, Any]]:
+    return [{"type": "function", "function": {"name": t["name"], "description": t["description"],
+            "parameters": t["input_schema"]}} for t in tools]
 
 
 class ScriptedDriver:
@@ -115,10 +121,7 @@ class OpenAIChatDriver:
     def start(self, system_prompt: str, instruction: str, reset_obs: JSONValue, tools: tuple[ToolSpec, ...]) -> None:
         user_msg = f"{instruction}\n\nInitial context: {canonical_json_bytes(reset_obs).decode()}"
         self._messages = [{"role": "system", "content": system_prompt}, {"role": "user", "content": user_msg}]
-        self._tools = [
-            {"type": "function", "function": {"name": t["name"], "description": t["description"], "parameters": t["input_schema"]}}
-            for t in tools
-        ]
+        self._tools = chat_tools(tools)
 
     def next_decision(self, prior_results: tuple[TurnCall, ...]) -> DriverDecision:
         for res in prior_results:
@@ -129,12 +132,15 @@ class OpenAIChatDriver:
                 tool_choice="auto", temperature=self._temperature, max_tokens=self._max_tokens,
             )
         except Exception as exc:
-            return DriverDecision(defect_owner="provider", defect_code=type(exc).__name__)
+            return DriverDecision(defect_owner="provider", defect_code=type(exc).__name__, metered=False)
+        usage = resp.usage
+        prompt, completion = (None, None) if usage is None else (usage.prompt_tokens, usage.completion_tokens)
+        p_tok, c_tok = int(prompt or 0), int(completion or 0)
+        metered = prompt is not None and completion is not None
         if not resp.choices:
-            return DriverDecision(defect_owner="provider", defect_code="empty_choices")
-        msg, usage = resp.choices[0].message, resp.usage
-        p_tok = int(usage.prompt_tokens) if usage and usage.prompt_tokens else 0
-        c_tok = int(usage.completion_tokens) if usage and usage.completion_tokens else 0
+            return DriverDecision(prompt_tokens=p_tok, completion_tokens=c_tok, defect_owner="provider",
+                                  defect_code="empty_choices", metered=metered)
+        msg = resp.choices[0].message
         amsg: dict[str, Any] = {"role": "assistant", "content": msg.content or ""}
         calls: list[DriverCall] = []
         if msg.tool_calls:
@@ -142,30 +148,31 @@ class OpenAIChatDriver:
             for tc in msg.tool_calls:
                 fn = getattr(tc, "function", None)
                 if fn is None or not tc.id:
-                    return DriverDecision(defect_owner="adapter", defect_code="malformed_tool_call")
+                    return DriverDecision(prompt_tokens=p_tok, completion_tokens=c_tok, defect_owner="adapter",
+                                          defect_code="malformed_tool_call", metered=metered)
                 raw_tcs.append({"id": tc.id, "type": "function", "function": {"name": fn.name, "arguments": fn.arguments}})
                 calls.append(DriverCall(tc.id, fn.name, fn.arguments))
             amsg["tool_calls"] = raw_tcs
         self._messages.append(amsg)
-        return DriverDecision(tuple(calls), None if calls else (msg.content or ""), p_tok, c_tok)
+        return DriverDecision(tuple(calls), None if calls else (msg.content or ""), p_tok, c_tok,
+                              assistant_text=(msg.content or None) if calls else None, metered=metered)
 
     def close(self) -> None:
         self._client.close()
 
 
 def _parse_args(raw: str | JSONObject) -> JSONObject | None:
-    if isinstance(raw, str):
-        try:
-            obj = json.loads(raw)
-        except json.JSONDecodeError:
-            return None
-        return obj if is_json_object(obj) else None
-    return raw if is_json_object(raw) else None
+    try:
+        obj = json.loads(raw) if isinstance(raw, str) else raw
+    except json.JSONDecodeError:
+        return None
+    return obj if is_json_object(obj) else None
 
 
 def run_episode(
     *, env: Environment, write_tools: frozenset[str], task: TaskSpec, driver: PolicyDriver,
     seed_db: Path, final_db: Path, primary_keys: Mapping[str, tuple[str, ...]], policy_doc: str,
+    ledger_sink: list[LedgerEntry] | None = None,
 ) -> EpisodeRecord:
     sp = build_system_prompt(policy_doc)
     policy = PolicySpec(driver.policy_spec.model_id, driver.policy_spec.driver_id,
@@ -174,6 +181,7 @@ def run_episode(
     tools: tuple[ToolSpec, ...] = ()
     turns: list[PolicyTurn] = []
     parse_errs = max_tok = 0
+    unmetered = False
     final_text: str | None = None
     d_owner: DefectOwner | None = None
     d_code: str | None = None
@@ -182,14 +190,21 @@ def run_episode(
     try:
         proxy = FaultProxy(ValidatedEnvironment(env), write_tools=write_tools, rules=task.fault_rules)
         tools = proxy.tools()
-        reset_obs = proxy.reset(None)
+        reset_obs = proxy.reset(task.reset_start)
+        if (task.reset_start and "clock_utc" in task.reset_start and
+                (not isinstance(reset_obs, dict) or reset_obs.get("clock_utc") is None
+                 or reset_obs.get("clock_utc") != task.reset_start["clock_utc"])):
+            raise EnvironmentRuntimeError("reset clock_utc differs from requested clock")
         driver.start(sp, task.instruction, reset_obs, tools)
         prior: tuple[TurnCall, ...] = ()
         for tidx in range(1, policy.max_turns + 1):
             dec = driver.next_decision(prior)
+            unmetered |= not dec.metered
             max_tok = max(max_tok, dec.prompt_tokens + dec.completion_tokens)
             if dec.defect_owner is not None:
                 d_owner, d_code = dec.defect_owner, dec.defect_code
+                if dec.prompt_tokens or dec.completion_tokens:
+                    turns.append(PolicyTurn(tidx, (), None, dec.prompt_tokens, dec.completion_tokens))
                 break
             if not dec.calls:
                 final_text = dec.final_text
@@ -201,12 +216,15 @@ def run_episode(
                 args = _parse_args(call.raw_arguments)
                 if args is None:
                     parse_errs += 1
+                    if call.tool_name in write_tools:
+                        proxy.invoke(call.tool_name, None)
                     obs = failure_observation("contract.invalid_arguments", "malformed JSON arguments")
                     tcalls.append(TurnCall(call.call_id, call.tool_name, {}, obs))
                 else:
-                    tcalls.append(TurnCall(call.call_id, call.tool_name, args, proxy.invoke(call.tool_name, args)))
+                    raw = call.raw_arguments if isinstance(call.raw_arguments, str) else None
+                    tcalls.append(TurnCall(call.call_id, call.tool_name, args, proxy.invoke(call.tool_name, args), raw))
             prior = tuple(tcalls)
-            turns.append(PolicyTurn(tidx, prior, None, dec.prompt_tokens, dec.completion_tokens))
+            turns.append(PolicyTurn(tidx, prior, dec.assistant_text, dec.prompt_tokens, dec.completion_tokens))
     except ProxyDefectError as exc:
         d_owner, d_code = "proxy", str(exc)
     except EnvironmentRuntimeError as exc:
@@ -226,21 +244,23 @@ def run_episode(
                 if d_owner is None:
                     d_owner, d_code = "environment", f"close_failed:{exc}"
 
-    if d_owner is not None or proxy is None:
+    if proxy is not None and ledger_sink is not None:
+        ledger_sink.extend(proxy.ledger)
+    axes = None
+    if d_owner is None and proxy is not None:
+        try:
+            axes = verify_reopened_episode(task=task, seed_db=seed_db, final_db=final_db,
+                                           primary_keys=primary_keys, ledger=proxy.ledger, final_text=final_text)
+        except (VerifierDefectError, SnapshotError) as exc:
+            d_owner, d_code = "verifier", str(exc)
+    if axes is None:
         return EpisodeRecord(task.task_id, task.domain_id, task.bucket, policy, sp, task.instruction,
                              reset_obs, tools, tuple(turns), final_text, None, "abstain", None,
-                             d_owner or "infrastructure", d_code or "missing_proxy", parse_errs, max_tok)
-    try:
-        axes = verify_reopened_episode(task=task, seed_db=seed_db, final_db=final_db,
-                                       primary_keys=primary_keys, ledger=proxy.ledger, final_text=final_text)
-    except (VerifierDefectError, SnapshotError) as exc:
-        return EpisodeRecord(task.task_id, task.domain_id, task.bucket, policy, sp, task.instruction,
-                             reset_obs, tools, tuple(turns), final_text, None, "abstain", None,
-                             "verifier", str(exc), parse_errs, max_tok)
+                             d_owner or "infrastructure", d_code or "missing_proxy", parse_errs, max_tok, unmetered)
     return EpisodeRecord(task.task_id, task.domain_id, task.bucket, policy, sp, task.instruction,
                          reset_obs, tools, tuple(turns), final_text, axes,
                          "verified_success" if axes.passed else "verified_failure",
-                         1.0 if axes.passed else 0.0, None, None, parse_errs, max_tok)
+                         1.0 if axes.passed else 0.0, None, None, parse_errs, max_tok, unmetered)
 
 
 def summarize_episodes(records: Sequence[EpisodeRecord]) -> dict[str, Any]:

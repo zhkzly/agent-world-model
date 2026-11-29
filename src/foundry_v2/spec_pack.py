@@ -113,8 +113,8 @@ class SpecPack:
     def digest(self) -> str:
         return hashlib.sha256(canonical_json_bytes(self.to_dict())).hexdigest()
 
-    def policy_text(self) -> str:
-        hdr = f"# {self.domain_id} Policy (clock={self.clock_utc})"
+    def policy_text(self, clock_utc: str | None = None) -> str:
+        hdr = f"# {self.domain_id} Policy (clock={clock_utc or self.clock_utc})"
         return "\n".join([hdr, *(f"- [{p.policy_id}] {p.title}: {p.rule_text}" for p in self.policies)])
 
 

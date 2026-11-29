@@ -17,7 +17,6 @@ from foundry_v2.env_gen.qualify import (
     TEST_FILE,
     FrozenTestError,
     QualificationError,
-    _identifier,
     _keys,
     _qualify_seed,
     frozen_test_bytes,
@@ -25,7 +24,7 @@ from foundry_v2.env_gen.qualify import (
     qualify_stage2,
     qualify_stage3,
 )
-from foundry_v2.snapshot import diff_sqlite, open_readonly_sqlite
+from foundry_v2.snapshot import diff_sqlite, ident, open_readonly_sqlite
 from foundry_v2.spec_pack import SpecPack, save_spec_pack
 from foundry_v2.types import canonical_json_bytes
 
@@ -84,12 +83,12 @@ def _seed_summary(db: Path, spec: SpecPack) -> str:
     samples = {}
     with closing(open_readonly_sqlite(db)) as conn:
         for table, keys in _keys(spec).items():
-            name = _identifier(table)
-            order = ", ".join(map(_identifier, keys))
+            name = ident(table)
+            order = ", ".join(map(ident, keys))
             rows = [dict(row) for row in conn.execute(f"SELECT * FROM {name} ORDER BY {order} LIMIT 5")]
             limits = {}
             for column in rows[0]:
-                quoted = _identifier(column)
+                quoted = ident(column)
                 limits[column] = list(conn.execute(f"SELECT min({quoted}), max({quoted}) FROM {name}").fetchone())
             count = conn.execute(f"SELECT count(*) FROM {name}").fetchone()[0]
             samples[table] = {"count": count, "first_rows": rows, "min_max": limits}

@@ -9,6 +9,7 @@ import os
 import sys
 import tempfile
 from pathlib import Path
+from typing import cast
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(_REPO_ROOT) not in sys.path:
@@ -65,7 +66,7 @@ def verify_freeze_manifest(bench_dir: Path) -> dict[str, object]:
         raise ValueError("frozen spec_pack_digest mismatch")
     if manifest["task_count"] != len(build_clinic_suite()):
         raise ValueError("frozen task_count mismatch")
-    return manifest
+    return cast(dict[str, object], manifest)
 
 
 def main() -> None:

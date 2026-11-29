@@ -99,16 +99,23 @@ class FaultProxy:
             None,
         )
 
-    def invoke(self, tool_name: str, arguments: JSONObject) -> ToolObservation:
+    def _invalid(self, tool_name: str, arguments: JSONObject | None, message: str) -> ToolObservation:
+        if tool_name in self._write_tools:
+            self._ledger.append(LedgerEntry(
+                len(self._ledger) + 1, self._turn, self._batch, tool_name, dict(arguments or {}), True,
+                False, None, False, None, False, None, False, CONTRACT_INVALID_ARGUMENTS, None))
+        return failure_observation(CONTRACT_INVALID_ARGUMENTS, message, {"tool": tool_name} if arguments is not None else None)
+
+    def invoke(self, tool_name: str, arguments: JSONValue) -> ToolObservation:
         # Validate schema BEFORE consuming any pre_commit_drop occurrence.
         if not isinstance(tool_name, str) or tool_name not in self._catalog:
             return failure_observation(CONTRACT_UNKNOWN_TOOL, f"unknown tool {tool_name!r}")
-        if not is_json_object(arguments):
-            return failure_observation(CONTRACT_INVALID_ARGUMENTS, "arguments must be a JSON object")
+        if not isinstance(arguments, dict) or not is_json_object(arguments):
+            return self._invalid(tool_name, None, "arguments must be a JSON object")
         try:
             validate_instance(arguments, self._catalog[tool_name]["input_schema"], role=f"{tool_name}.input")
         except EnvironmentContractError as exc:
-            return failure_observation(CONTRACT_INVALID_ARGUMENTS, str(exc), {"tool": tool_name})
+            return self._invalid(tool_name, arguments, str(exc))
 
         seq = len(self._ledger) + 1
         is_write = tool_name in self._write_tools
@@ -130,23 +137,15 @@ class FaultProxy:
         cdata = obs["data"] if committed else None
 
         if committed:
-            commit_occ = self._commit_counts.get(tool_name, 0) + 1
-            self._commit_counts[tool_name] = commit_occ
-            post_rule = self._rule_for(tool_name, "post_commit_drop", commit_occ)
-            if post_rule is not None:
-                dropped = failure_observation(post_rule.error_code, post_rule.error_message, post_rule.error_details)
-                self._ledger.append(
-                    LedgerEntry(seq, self._turn, self._batch, tool_name, dict(arguments), is_write,
-                                True, True, True, cdata, True, "post_commit_drop", False, post_rule.error_code, None)
-                )
-                return dropped
-
-        ecode = obs["error"]["code"] if (not ok and obs["error"] is not None) else None
+            self._commit_counts[tool_name] = self._commit_counts.get(tool_name, 0) + 1
+        post_rule = self._rule_for(tool_name, "post_commit_drop", self._commit_counts[tool_name]) if committed else None
+        returned = failure_observation(post_rule.error_code, post_rule.error_message, post_rule.error_details) if post_rule else obs
         self._ledger.append(
             LedgerEntry(seq, self._turn, self._batch, tool_name, dict(arguments), is_write,
-                        True, ok, committed, cdata, False, None, ok, ecode, obs["data"] if ok else None)
+                        True, ok, committed, cdata, post_rule is not None, post_rule.mode if post_rule else None,
+                        returned["ok"], returned["error"]["code"] if returned["error"] else None, returned["data"])
         )
-        return obs
+        return returned
 
     def close(self) -> None:
         self._inner.close()

@@ -49,6 +49,7 @@ class TaskSpec:
     state_check: StateChecker
     process_check: ProcessChecker
     output_check: OutputChecker
+    reset_start: JSONObject | None = None
 
 
 def parse_neutral_output(raw_text: str | None) -> tuple[JSONObject | None, str]:
@@ -106,6 +107,7 @@ def require_pre_commit_recovery(
     write_tool: str,
     read_tools: frozenset[str],
     match_absent: Callable[[LedgerEntry], bool],
+    allow_error_absence: bool = False,
 ) -> ProcessChecker:
     """Control check: pre-commit drop -> later-turn read confirms absent -> later-turn single retry."""
 
@@ -120,7 +122,8 @@ def require_pre_commit_recovery(
         r_idx = next(
             (i for i in range(f_idx + 1, len(ledger))
              if ledger[i].turn > ledger[f_idx].turn and ledger[i].tool_name in read_tools
-             and ledger[i].returned_ok and match_absent(ledger[i])),
+             and (ledger[i].returned_ok or (allow_error_absence and ledger[i].returned_error_code is not None))
+             and match_absent(ledger[i])),
             None,
         )
         if r_idx is None:
