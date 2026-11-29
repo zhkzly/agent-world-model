@@ -8,6 +8,7 @@ import json
 import os
 import sys
 import tempfile
+from collections.abc import Sequence
 from pathlib import Path
 from typing import cast
 
@@ -69,7 +70,7 @@ def verify_freeze_manifest(bench_dir: Path) -> dict[str, object]:
     return cast(dict[str, object], manifest)
 
 
-def main() -> None:
+def main(argv: Sequence[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="Evaluate a model on frozen clinic_ops benchmark")
     parser.add_argument("--freeze-only", action="store_true", help="Write spec_pack.json & FREEZE.json")
     parser.add_argument("--model", default="Qwen/Qwen2.5-Coder-3B-Instruct")
@@ -78,7 +79,7 @@ def main() -> None:
     parser.add_argument("--max-turns", type=int, default=12)
     parser.add_argument("--max-tokens", type=int, default=512)
     parser.add_argument("--output-dir", type=Path, default=Path(".artifacts/clinic_eval"))
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     bench_dir = _REPO_ROOT / "benchmarks" / "clinic_ops"
     if args.freeze_only:

@@ -2,12 +2,15 @@
 name = "foundry-v2"
 version = "0.1.0"
 description = "Spec-driven, verifiable, and feedback-steerable Agent environment and task engine"
-readme = "PROJECT.md"
+readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
     "jsonschema>=4.23",
     "openai>=1.60",
 ]
+
+[project.scripts]
+foundry = "foundry_v2.cli:main"
 
 [build-system]
 requires = ["hatchling"]
@@ -21,7 +24,7 @@ dev = [
 ]
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/foundry_v2"]
+packages = ["src/foundry_v2", "scripts", "benchmarks"]
 
 [tool.ruff]
 line-length = 120
