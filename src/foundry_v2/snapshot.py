@@ -1,4 +1,4 @@
-"""Consistent SQLite snapshots and row/op/column Collateral Diff Guard."""
+"""Consistent SQLite and workspace snapshots with collateral checks."""
 
 from __future__ import annotations
 
@@ -6,7 +6,10 @@ import sqlite3
 from collections.abc import Mapping, Sequence
 from contextlib import closing
 from dataclasses import dataclass
-from pathlib import Path
+from hashlib import sha256
+from pathlib import Path, PurePosixPath
+from shutil import copytree
+from tempfile import TemporaryDirectory
 from typing import Any, Literal
 
 WriteOp = Literal["insert", "update", "delete"]
@@ -101,3 +104,69 @@ def check_collateral(changes: Sequence[RowChange], allowlist: Sequence[WriteRule
         if not any(r.matches(c) for r in allowlist)
     )
     return (len(bad) == 0, bad)
+
+
+@dataclass(frozen=True, slots=True)
+class WorkspaceChange:
+    path: str
+    op: WriteOp
+    before_sha256: str | None
+    after_sha256: str | None
+    before_text: str | None
+    after_text: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class WorkspaceRule:
+    path_prefix: str
+    ops: frozenset[WriteOp]
+
+
+def _workspace_files(root: Path) -> dict[str, Path]:
+    if ".." in root.parts or root.is_symlink() or (root.exists() and not root.is_dir()):
+        raise SnapshotError(f"invalid workspace directory: {root}")
+    entries = tuple(root.rglob("*"))
+    if bad := next((p for p in entries if p.is_symlink() or not (p.is_file() or p.is_dir())), None):
+        raise SnapshotError(f"invalid workspace entry: {bad}")
+    return {p.relative_to(root).as_posix(): p for p in entries if p.is_file()}
+
+
+def backup_workspace(src: Path, dst: Path) -> None:
+    _workspace_files(src)
+    if ".." in dst.parts or dst.is_symlink() or dst.resolve().is_relative_to(src.resolve()):
+        raise SnapshotError(f"invalid workspace backup destination: {dst}")
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=dst.parent) as directory:
+        if src.is_dir():
+            copytree(src, directory, symlinks=True, dirs_exist_ok=True)
+        Path(directory).rename(dst)
+
+
+def _workspace_state(path: Path | None) -> tuple[str | None, str | None]:
+    if path is None:
+        return None, None
+    data = path.read_bytes()
+    return sha256(data).hexdigest(), data.decode(errors="replace")
+
+
+def diff_workspace(before: Path, after: Path) -> tuple[WorkspaceChange, ...]:
+    before_files, after_files = _workspace_files(before), _workspace_files(after)
+    changes: list[WorkspaceChange] = []
+    for path in sorted(before_files.keys() | after_files.keys()):
+        before_sha, before_text = _workspace_state(before_files.get(path))
+        after_sha, after_text = _workspace_state(after_files.get(path))
+        if before_sha != after_sha:
+            op: WriteOp = "insert" if before_sha is None else "delete" if after_sha is None else "update"
+            changes.append(WorkspaceChange(path, op, before_sha, after_sha, before_text, after_text))
+    return tuple(changes)
+
+
+def check_workspace_collateral(changes: Sequence[WorkspaceChange], allowlist: Sequence[WorkspaceRule]) -> tuple[bool, tuple[str, ...]]:
+    rules = [(PurePosixPath(rule.path_prefix), rule.ops) for rule in allowlist]
+    paths = [(PurePosixPath(change.path), change.op) for change in changes]
+    for path, _ in rules + paths:
+        if path.is_absolute() or ".." in path.parts or "\\" in path.as_posix():
+            raise SnapshotError(f"invalid workspace path: {path}")
+    bad = tuple(f"unauthorized {op} on {path}" for path, op in paths
+                if not any(op in ops and path.is_relative_to(prefix) for prefix, ops in rules))
+    return not bad, bad

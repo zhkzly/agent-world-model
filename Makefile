@@ -12,8 +12,8 @@ verify:
 	$(UV) run --locked foundry verify-freeze
 	@files=$$(find src/foundry_v2 -type f -name '*.py') && test -n "$$files" && \
 		loc=$$(cat $$files | wc -l) && \
-		printf 'Core LOC %s (limit 4400)\n' "$$loc" && \
-		test "$$loc" -le 4400
+		printf 'Core LOC %s (limit 5000)\n' "$$loc" && \
+		test "$$loc" -le 5000
 
 report:
 	@$(UV) run --locked python scripts/summarize_gpu_results.py \

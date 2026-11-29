@@ -35,6 +35,7 @@ class EntitySpec:
     source_ref: str
     columns: tuple[str, ...] = ()
     source_quotes: tuple[str, ...] = ()
+    natural_keys: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -46,6 +47,7 @@ class ToolContract:
     is_write: bool
     policy_ids: tuple[str, ...] = ()
     mutates_tables: tuple[str, ...] = ()
+    mutates_workspace_paths: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -94,7 +96,7 @@ class SpecPack:
         ]
         raw["policies"] = list(raw["policies"])
         for item in raw["entities"] + raw["policies"]:
-            for field in ("source_quotes", "columns"):
+            for field in ("source_quotes", "columns", "natural_keys"):
                 if field in item:
                     if item[field] == ():
                         del item[field]
@@ -107,6 +109,9 @@ class SpecPack:
             {**t, "policy_ids": list(t["policy_ids"]), "mutates_tables": list(t["mutates_tables"])}
             for t in raw["tools"]
         ]
+        for tool in raw["tools"]:
+            if paths := tool.pop("mutates_workspace_paths"):
+                tool["mutates_workspace_paths"] = list(paths)
         return cast(JSONObject, raw)
 
     @property
@@ -139,7 +144,7 @@ def parse_spec_pack(raw: dict[str, Any]) -> SpecPack:
         entities=tuple(
             EntitySpec(
                 e["req_id"], e["table"], tuple(e["primary_key"]), e["description"], e["source_ref"],
-                strings(e, "columns"), strings(e, "source_quotes"),
+                strings(e, "columns"), strings(e, "source_quotes"), strings(e, "natural_keys"),
             )
             for e in raw["entities"]
         ),
@@ -149,6 +154,7 @@ def parse_spec_pack(raw: dict[str, Any]) -> SpecPack:
                 t["name"], t["description"], cast(JSONObject, t["input_schema"]),
                 cast(JSONObject, t["output_schema"]), bool(t["is_write"]),
                 tuple(t.get("policy_ids", ())), tuple(t.get("mutates_tables", ())),
+                strings(t, "mutates_workspace_paths"),
             )
             for t in raw["tools"]
         ),

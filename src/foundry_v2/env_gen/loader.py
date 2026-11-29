@@ -3,14 +3,20 @@
 from __future__ import annotations
 
 import sys
+from collections.abc import Sequence
 from dataclasses import dataclass
+from importlib.abc import MetaPathFinder
+from importlib.machinery import SOURCE_SUFFIXES, FileFinder, ModuleSpec, SourceFileLoader
+from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
-from types import ModuleType
+from types import CodeType, ModuleType
 from typing import Protocol
 from uuid import uuid4
 
 from foundry_v2.spec_pack import SpecPack, load_spec_pack
 from foundry_v2.types import Environment
+
+_GENERATED_PREFIX = "_foundry_generated_"
 
 
 class EnvironmentFactory(Protocol):
@@ -27,19 +33,56 @@ class LoadedEnvironment:
     timeout_code: str
     timeout_message: str
     env_factory: EnvironmentFactory
+    seed_workspace: Path | None = None
+
+
+class _FreshSourceLoader(SourceFileLoader):
+    def get_code(self, fullname: str) -> CodeType:
+        # Preserve the original loader's inherited future annotations.
+        return compile(self.get_data(self.path), self.path, "exec")
+
+
+class _BundleFinder(MetaPathFinder):
+    def find_spec(
+        self, fullname: str, path: Sequence[str] | None, target: ModuleType | None = None,
+    ) -> ModuleSpec | None:
+        if path is None or not fullname.startswith(_GENERATED_PREFIX):
+            return None
+        for directory in path:
+            finder = FileFinder(directory, (_FreshSourceLoader, SOURCE_SUFFIXES))
+            if spec := finder.find_spec(fullname):
+                return spec
+        raise ModuleNotFoundError(f"No module named {fullname!r}", name=fullname)
+
+
+sys.meta_path.insert(0, _BundleFinder())
 
 
 def _load_module(path: Path) -> ModuleType:
-    """Execute fresh source so a same-size repair cannot reuse stale bytecode."""
-    module = ModuleType(f"_foundry_generated_{uuid4().hex}")
-    module.__file__ = str(path)
+    """Load an entry point and its relative imports directly from source."""
+    pkg_name = f"{_GENERATED_PREFIX}{uuid4().hex}"
+    package = ModuleType(pkg_name)
+    package.__path__ = [str(path.parent)]
+    package.__package__ = pkg_name
+    source = _FreshSourceLoader(f"{pkg_name}.{path.stem}", str(path))
+    spec = spec_from_file_location(source.name, path, loader=source)
+    assert spec is not None
+    module = module_from_spec(spec)
+    sys.modules[pkg_name] = package
     sys.modules[module.__name__] = module
     try:
-        exec(compile(path.read_bytes(), str(path), "exec"), module.__dict__)
+        source.exec_module(module)
     except BaseException:
-        del sys.modules[module.__name__]
+        for name in tuple(sys.modules):
+            if name == pkg_name or name.startswith(f"{pkg_name}."):
+                sys.modules.pop(name, None)
         raise
+    setattr(package, path.stem, module)
     return module
+
+
+def episode_workspace(work_db: Path) -> Path:
+    return work_db.with_suffix(".workspace")
 
 
 def load_generated_env(bundle_dir: Path) -> LoadedEnvironment:
@@ -49,6 +92,7 @@ def load_generated_env(bundle_dir: Path) -> LoadedEnvironment:
 
 def _mount(bundle: Path, spec: SpecPack) -> LoadedEnvironment:
     seed = bundle / "seed.db"
+    seed_workspace = bundle / "seed_workspace"
     if not seed.is_file():
         raise FileNotFoundError(seed)
     build = _load_module(bundle / "service.py").build_environment
@@ -69,5 +113,5 @@ def _mount(bundle: Path, spec: SpecPack) -> LoadedEnvironment:
         frozenset(tool.name for tool in spec.tools if tool.is_write),
         spec.timeout_error_code if spec.timeout_error_code is not None else f"{spec.domain_id}.timeout",
         spec.timeout_error_message if spec.timeout_error_message is not None else "Tool call timed out",
-        env_factory,
+        env_factory, seed_workspace if seed_workspace.is_dir() else None,
     )
