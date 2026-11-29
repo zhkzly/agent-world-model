@@ -88,13 +88,18 @@ def train(args: argparse.Namespace) -> None:
         model = peft.get_peft_model(model, peft.LoraConfig(
             r=16, lora_alpha=32, target_modules="all-linear", bias="none", task_type="CAUSAL_LM",
         ))
-    options = transformers.TrainingArguments(
+    train_kwargs = dict(
         output_dir=str(args.out), per_device_train_batch_size=MICRO_BATCH, gradient_accumulation_steps=GRAD_ACCUM,
         optim="paged_adamw_8bit",
         learning_rate=args.learning_rate, max_steps=steps, bf16=bf16, fp16=not bf16, seed=args.seed,
-        lr_scheduler_type=lr_scheduler, warmup_ratio=warmup_ratio,
-        report_to=[], logging_steps=1, save_strategy="no",
+        lr_scheduler_type=lr_scheduler, report_to=[], logging_steps=1, save_strategy="no",
     )
+    try:
+        options = transformers.TrainingArguments(**train_kwargs, warmup_ratio=warmup_ratio)
+    except TypeError as exc:
+        if "unexpected keyword argument 'warmup_ratio'" not in str(exc):
+            raise
+        options = transformers.TrainingArguments(**train_kwargs, warmup_steps=round(steps * warmup_ratio))
     trainer = transformers.Trainer(model=model, args=options, train_dataset=samples,
                                    data_collator=transformers.default_data_collator)
     trainer.train()
