@@ -85,9 +85,20 @@ def train(args: argparse.Namespace) -> None:
     if args.start_adapter:
         model = peft.PeftModel.from_pretrained(model, str(args.start_adapter), is_trainable=True)
     else:
-        model = peft.get_peft_model(model, peft.LoraConfig(
-            r=16, lora_alpha=32, target_modules="all-linear", bias="none", task_type="CAUSAL_LM",
-        ))
+        special = [tid for tag in ("<tool_call>", "</tool_call>")
+                   if hasattr(tokenizer, "convert_tokens_to_ids")
+                   and isinstance((tid := tokenizer.convert_tokens_to_ids(tag)), int)
+                   and tid >= 0 and tid != getattr(tokenizer, "unk_token_id", None)]
+        lora_kwargs: dict[str, Any] = dict(r=16, lora_alpha=32, target_modules="all-linear", bias="none",
+                                           task_type="CAUSAL_LM")
+        if special:
+            lora_kwargs["trainable_token_indices"] = special
+        try:
+            lora_cfg = peft.LoraConfig(**lora_kwargs)
+        except TypeError:
+            lora_kwargs.pop("trainable_token_indices", None)
+            lora_cfg = peft.LoraConfig(**lora_kwargs)
+        model = peft.get_peft_model(model, lora_cfg)
     train_kwargs = dict(
         output_dir=str(args.out), per_device_train_batch_size=MICRO_BATCH, gradient_accumulation_steps=GRAD_ACCUM,
         optim="paged_adamw_8bit",
