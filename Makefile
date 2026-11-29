@@ -10,8 +10,9 @@ verify:
 	$(UV) run --locked mypy src benchmarks scripts
 	HF_HUB_OFFLINE=1 $(UV) run --locked pytest -v
 	$(UV) run --locked foundry verify-freeze
-	@loc=$$(find src/foundry_v2 -type f -name '*.py' -exec cat {} + | wc -l); \
-		printf 'Core LOC %s (limit 4400)\n' "$$loc"; \
+	@files=$$(find src/foundry_v2 -type f -name '*.py') && test -n "$$files" && \
+		loc=$$(cat $$files | wc -l) && \
+		printf 'Core LOC %s (limit 4400)\n' "$$loc" && \
 		test "$$loc" -le 4400
 
 report:

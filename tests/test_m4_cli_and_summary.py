@@ -153,3 +153,9 @@ def test_scorecard_rejects_present_adapter_metadata_without_sha256(evidence, cap
         main(summary_args(evidence))
     assert error.value.code == 1
     assert "eval_r0_dev/eval_metadata.json" in capsys.readouterr().err
+
+    metadata.unlink()
+    with pytest.raises(SystemExit) as missing_error:
+        main(summary_args(evidence))
+    assert missing_error.value.code == 1
+    assert "missing required eval_metadata.json" in capsys.readouterr().err

@@ -74,10 +74,14 @@ def _load_evaluation(directory: Path, *, adapted: bool = True, optional: bool = 
 
     metadata_path = directory / "eval_metadata.json"
     metadata = _optional_metadata(metadata_path)
-    if metadata is not None and (adapted or metadata.get("adapter") is not None or "adapter_sha256" in metadata):
+    if adapted:
+        if metadata is None:
+            raise ValueError(f"{metadata_path}: missing required eval_metadata.json for adapted run")
         digest = metadata.get("adapter_sha256")
         if not isinstance(digest, str) or re.fullmatch(r"[a-fA-F0-9]{64}", digest) is None:
             raise ValueError(f"{metadata_path}: expected a 64-digit hexadecimal adapter_sha256")
+    elif metadata is not None and (metadata.get("adapter") is not None or metadata.get("adapter_sha256") is not None):
+        raise ValueError(f"{metadata_path}: base run must not report a non-null adapter or adapter_sha256")
     return Evaluation(path, episodes, metadata)
 
 
@@ -97,7 +101,7 @@ def _clinic_family(task_id: str) -> str:
 def _dev_families(path: Path) -> dict[TaskKey, str]:
     families: dict[TaskKey, str] = {}
     for row in _read_rows(path):
-        if row.get("split", "dev_holdout") != "dev_holdout":
+        if row.get("split") != "dev_holdout":
             continue
         key, family = _task_key(row), row.get("scenario_family")
         if not isinstance(family, str) or not family or key in families:
