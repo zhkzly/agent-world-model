@@ -240,7 +240,7 @@ class CharTokenizer:
     eos_token_id = 0x110000
 
     def apply_chat_template(self, messages, *, tools, tokenize, add_generation_prompt, return_dict=False):
-        assert tokenize and not return_dict
+        assert not return_dict
         rendered = []
         for index, msg in enumerate(messages):
             body = msg["content"]
@@ -251,6 +251,10 @@ class CharTokenizer:
                 body += f'<tool_call>{json.dumps(call["function"])}</tool_call>'
             rendered.append(f'<|im_start|>{msg["role"]}\n{body}<|im_end|>\n')
         text = "".join(rendered) + ("<|im_start|>assistant\n" if add_generation_prompt else "")
+        return self.encode(text, add_special_tokens=False) if tokenize else text
+
+    def encode(self, text, *, add_special_tokens):
+        assert not add_special_tokens
         *turns, tail = text.split("<|im_end|>")
         return [token for turn in turns for token in (*map(ord, turn), self.eos_token_id)] + list(map(ord, tail))
 
@@ -273,7 +277,8 @@ def test_training_labels_only_assistant_text_calls_and_final(tmp_path):
     assert training_examples(path, CharTokenizer()) == [{"input_ids": ids, "labels": labels, "attention_mask": [1] * len(ids)}]
 
 
-def test_real_qwen_chat_supervises_leading_newlines_and_assistant_eos(tmp_path):
+@pytest.fixture(scope="module")
+def real_qwen_tokenizer():
     default_home = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "huggingface"
     hf_home = Path(os.environ.get("HF_HOME", default_home))
     hub = Path(next((os.environ[key] for key in ("HF_HUB_CACHE", "HUGGINGFACE_HUB_CACHE", "TRANSFORMERS_CACHE")
@@ -282,10 +287,14 @@ def test_real_qwen_chat_supervises_leading_newlines_and_assistant_eos(tmp_path):
     snapshots = sorted(path.parent for path in model_cache.glob("snapshots/*/tokenizer.json") if path.is_file())
     if not snapshots:
         pytest.skip(f"{QWEN_MODEL} tokenizer is not cached")
-    from transformers import AutoTokenizer
-
-    tokenizer = AutoTokenizer.from_pretrained(snapshots[-1], use_fast=True, local_files_only=True)
+    transformers = pytest.importorskip("transformers")
+    tokenizer = transformers.AutoTokenizer.from_pretrained(snapshots[-1], use_fast=True, local_files_only=True)
     assert tokenizer.is_fast
+    return tokenizer
+
+
+def test_real_qwen_chat_supervises_leading_newlines_and_assistant_eos(tmp_path, real_qwen_tokenizer):
+    tokenizer = real_qwen_tokenizer
     bundle = library_bundle(tmp_path / "library")
     _, (episode,) = witnessed(bundle, [renewal(2, lookup=True)])
     messages = episode_to_chat_messages(episode.to_public_view())
@@ -305,6 +314,68 @@ def test_real_qwen_chat_supervises_leading_newlines_and_assistant_eos(tmp_path):
     assert labels == expected
 
 
+@pytest.mark.parametrize("tokenizer_kind", ["char", "cached-qwen"])
+def test_local_qwen_prompt_matches_sft_on_turns_one_and_two(tmp_path, monkeypatch, request, tokenizer_kind):
+    from scripts.eval_local_qwen import LocalQwenDriver
+
+    tokenizer = CharTokenizer() if tokenizer_kind == "char" else request.getfixturevalue("real_qwen_tokenizer")
+    bundle = library_bundle(tmp_path / "library")
+    recipe = renewal(2, lookup=True)
+    _, (witness,) = witnessed(bundle, [recipe])
+    messages = episode_to_chat_messages(witness.to_public_view())
+    messages[2]["content"] = "I’ll look up the loan."
+    tools = chat_tools(witness.tool_specs)
+    prompts = []
+
+    responses = []
+    for index in (2, 4):
+        message = messages[index]
+        call, = message["tool_calls"]
+        function = call["function"]
+        payload = json.dumps(function | {"arguments": json.loads(function["arguments"])}, ensure_ascii=False)
+        responses.append(f'{message["content"]}\n<tool_call>\n{payload}\n</tool_call>')
+    replies = iter([*responses, witness.final_text])
+
+    def generate(prompt):
+        ids = tokenizer.encode(prompt, add_special_tokens=False)
+        prompts.append(ids)
+        return next(replies), len(ids), 12
+
+    driver = LocalQwenDriver(tokenizer, None)
+    monkeypatch.setattr(driver, "_generate", generate)
+    _, (episode,) = witnessed(bundle, [recipe], factory=lambda: driver)
+    assert episode.reward == 1.0
+    assert len(prompts) == 3
+    for prompt, assistant_index in zip(prompts[:2], (2, 4), strict=True):
+        prefix, _ = encode_chat(messages[:assistant_index], tools, tokenizer)
+        ids, labels = encode_chat(messages[:assistant_index + 1], tools, tokenizer)
+        assistant_start = next(i for i in range(len(prefix), len(ids)) if labels[i] != -100)
+        assert prompt == ids[:assistant_start]
+    assert prompts[0] and len(prompts[1]) > len(prompts[0])
+
+
+def test_local_qwen_parses_tool_blocks_with_whitespace_and_preamble():
+    from scripts.eval_local_qwen import parse_reply
+
+    text = (
+        "  Check both records.\n\n<tool_call>\n"
+        '  {"name": "lookup", "arguments": {"note": "literal </tool_call>"}} \n</tool_call>\n'
+        '<tool_call > { "name": "lookup", "arguments": {"ids": [1, 2]} } </tool_call > '
+    )
+    decision = parse_reply(text, turn=2, prompt_tokens=40, completion_tokens=20)
+    assert decision.assistant_text == "Check both records." and decision.final_text is None
+    assert len({call.call_id for call in decision.calls}) == 2
+    assert [call.tool_name for call in decision.calls] == ["lookup", "lookup"]
+    assert [json.loads(call.raw_arguments) for call in decision.calls] == [
+        {"note": "literal </tool_call>"}, {"ids": [1, 2]},
+    ]
+    assert (decision.prompt_tokens, decision.completion_tokens) == (40, 20)
+    final = '{"status": "completed"}'
+    assert parse_reply(f" {final}\n", turn=3).final_text == final
+    incomplete = text + "<tool_call>{"
+    assert not parse_reply(incomplete, turn=3).calls
+
+
 @pytest.mark.parametrize(("domain", "split", "message"), [
     ("clinic_ops", "dev_holdout", "sealed OOD"),
     ("clinic_ops", "train", "sealed OOD"),
@@ -318,13 +389,13 @@ def test_trainer_loader_rejects_out_of_distribution_and_non_train_rows(tmp_path,
         train_qlora_3060.examples(path, CharTokenizer())
 
 
-@pytest.mark.parametrize(("legacy", "pad"), [(False, 7), (True, 7), (False, None), (False, CharTokenizer.eos_token_id)])
-def test_qlora_config_validates_padding_loads_dtype_and_enables_checkpointing_once(tmp_path, monkeypatch, legacy, pad):
+def mock_qlora_runtime(monkeypatch, *, legacy=False, pad=7):
     calls, trainer_options, checkpointing = [], {}, []
     tokenizer = CharTokenizer()
     tokenizer.pad_token_id = pad
     tokenizer.save_pretrained = lambda _: None
     model = SimpleNamespace(config=SimpleNamespace(use_cache=True))
+    trainer = SimpleNamespace(train=lambda: None, save_model=lambda: None)
 
     def load_model(*_, **kwargs):
         calls.append(kwargs)
@@ -334,7 +405,7 @@ def test_qlora_config_validates_padding_loads_dtype_and_enables_checkpointing_on
 
     def make_trainer(**kwargs):
         trainer_options.update(kwargs)
-        return SimpleNamespace(train=lambda: None, save_model=lambda: None)
+        return trainer
 
     def prepare_model(loaded, **kwargs):
         checkpointing.append(kwargs)
@@ -349,11 +420,19 @@ def test_qlora_config_validates_padding_loads_dtype_and_enables_checkpointing_on
             AutoModelForCausalLM=SimpleNamespace(from_pretrained=load_model), BitsAndBytesConfig=SimpleNamespace,
             TrainingArguments=SimpleNamespace, Trainer=make_trainer, default_data_collator=object()),
         "peft": SimpleNamespace(prepare_model_for_kbit_training=prepare_model, LoraConfig=SimpleNamespace,
-                                get_peft_model=lambda loaded, _: loaded),
+                                get_peft_model=lambda loaded, _: loaded,
+                                PeftModel=SimpleNamespace(from_pretrained=lambda loaded, *_, **__: loaded)),
         "bitsandbytes": object(),
     }
     monkeypatch.setattr(train_qlora_3060, "import_module", modules.__getitem__)
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0")
+    return SimpleNamespace(tokenizer=tokenizer, model=model, trainer=trainer, options=trainer_options, cuda=cuda,
+                           calls=calls, checkpointing=checkpointing)
+
+
+@pytest.mark.parametrize(("legacy", "pad"), [(False, 7), (True, 7), (False, None), (False, CharTokenizer.eos_token_id)])
+def test_qlora_config_validates_padding_loads_dtype_and_enables_checkpointing_once(tmp_path, monkeypatch, legacy, pad):
+    runtime = mock_qlora_runtime(monkeypatch, legacy=legacy, pad=pad)
     path = tmp_path / "train.jsonl"
     rows = [{"domain_id": DOMAIN, "split": "train", "messages": [
         {"role": "user", "content": "Give the result."}, {"role": "assistant", "content": f"Result {i}"}]}
@@ -361,21 +440,62 @@ def test_qlora_config_validates_padding_loads_dtype_and_enables_checkpointing_on
     path.write_text("".join(json.dumps(row) + "\n" for row in rows))
     args = SimpleNamespace(base_model=QWEN_MODEL, seed=21, train=path, out=tmp_path, start_adapter=None,
                            learning_rate=2e-4, vram_smoke_test=False)
-    if pad in (None, tokenizer.eos_token_id):
+    if pad in (None, runtime.tokenizer.eos_token_id):
         with pytest.raises(ValueError, match="padding token"):
             train_qlora_3060.train(args)
-        assert not calls
+        assert not runtime.calls
         return
     train_qlora_3060.train(args)
-    assert calls[0]["dtype"] == "bf16"
-    assert len(calls) == (2 if legacy else 1)
+    assert runtime.calls[0]["dtype"] == "bf16"
+    assert len(runtime.calls) == (2 if legacy else 1)
     if legacy:
-        assert calls[1]["torch_dtype"] == "bf16" and "dtype" not in calls[1]
-    assert not model.config.use_cache
-    assert checkpointing == [{"use_gradient_checkpointing": True, "gradient_checkpointing_kwargs": {"use_reentrant": False}}]
-    assert not getattr(trainer_options["args"], "gradient_checkpointing", False)
-    assert trainer_options["args"].max_steps == 2
-    assert len(trainer_options["train_dataset"]) == 9
+        assert runtime.calls[1]["torch_dtype"] == "bf16" and "dtype" not in runtime.calls[1]
+    assert not runtime.model.config.use_cache
+    assert runtime.checkpointing == [
+        {"use_gradient_checkpointing": True, "gradient_checkpointing_kwargs": {"use_reentrant": False}},
+    ]
+    options = runtime.options["args"]
+    assert not getattr(options, "gradient_checkpointing", False)
+    assert options.max_steps == 2
+    assert len(runtime.options["train_dataset"]) == 9
+    assert (options.lr_scheduler_type, options.warmup_ratio) == ("cosine", 0.05)
+    metadata = json.loads((tmp_path / "train_metadata.json").read_text())
+    assert (metadata["max_steps"], metadata["global_step"], metadata["peak_vram_mb"]) == (2, 2, None)
+
+
+@pytest.mark.parametrize(("steps", "smoke", "expected"), [(None, False, 6), (5, False, 5), (5, True, 1)])
+def test_qlora_cli_honors_epochs_and_max_steps(tmp_path, monkeypatch, steps, smoke, expected):
+    runtime = mock_qlora_runtime(monkeypatch)
+    runtime.trainer.state = SimpleNamespace(global_step=expected - 1)
+    runtime.cuda.max_memory_allocated = lambda: 1_250_000_000
+    bundle = library_bundle(tmp_path / "library")
+    _, (episode,) = witnessed(bundle, [renewal(2, lookup=True)])
+    messages, tools = episode_to_chat_messages(episode.to_public_view()), chat_tools(episode.tool_specs)
+    row = {"domain_id": DOMAIN, "split": "train", "messages": messages, "tools": tools}
+    source = tmp_path / "train.jsonl"
+    source.write_text((json.dumps(row) + "\n") * 9)
+    adapter = tmp_path / "adapter"
+    flags = ["--max-steps", str(steps)] if steps is not None else []
+    if smoke:
+        flags.append("--vram-smoke-test")
+    assert train_qlora_3060.main([
+        "--train", str(source), "--out", str(tmp_path), "--epochs", "3", "--lr-scheduler", "linear",
+        "--warmup-ratio", "0.12", "--learning-rate", "0.0003", "--seed", "21", "--start-adapter", str(adapter), *flags,
+    ]) == 0
+    options = runtime.options["args"]
+    assert options.max_steps == expected
+    assert (options.lr_scheduler_type, options.warmup_ratio) == ("linear", 0.12)
+    metadata_path = tmp_path / "train_metadata.json"
+    if smoke:
+        assert not metadata_path.exists()
+        return
+    _, labels = encode_chat(messages, tools, runtime.tokenizer)
+    metadata = json.loads(metadata_path.read_text())
+    assert metadata == {
+        "base_model": QWEN_MODEL, "start_adapter": str(adapter), "seed": 21, "epochs": 3, "learning_rate": 0.0003,
+        "max_steps": expected, "global_step": expected - 1, "sample_count": 9,
+        "assistant_loss_tokens": 9 * sum(label != -100 for label in labels), "peak_vram_mb": 1250.0,
+    }
 
 
 def test_contrastive_dpo_excludes_unreliable_negatives(tmp_path):

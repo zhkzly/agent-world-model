@@ -306,7 +306,8 @@ def test_unseen_library_full_pipeline_and_replay(tmp_path: Path) -> None:
     loaded = library_bundle(tmp_path / "library")
     domain = loaded.spec_pack.domain_id
     recipes = library_recipes()
-    backend = FakeBackend([response([*recipes[:5], {"kind": "bogus", "rationale": "DECOY_RATIONALE"}]),
+    backend = FakeBackend([response(recipes[:3]),
+                           response([*recipes[3:5], {"kind": "bogus", "rationale": "DECOY_RATIONALE"}]),
                            response(recipes[5:], 21, 22)])
     auditor = BlindAuditor()
     request = SynthesisRequest(mode="targeted", domain_bundles={domain: str(loaded.bundle_dir)},
@@ -322,10 +323,10 @@ def test_unseen_library_full_pipeline_and_replay(tmp_path: Path) -> None:
     assert manifest["proposal_drafts"] == 9
     assert manifest["rejection_reasons"] == {"proposal:invalid_recipe": 1}
     assert manifest["llm_tokens"] == {
-        "proposal": {"prompt": 32, "completion": 34, "total": 66},
-        "spec_audit": {"prompt": 26, "completion": 34, "total": 60},
+        "proposal": {"prompt": 43, "completion": 46, "total": 89},
+        "spec_audit": {"prompt": 39, "completion": 51, "total": 90},
         "clarification": {"prompt": 0, "completion": 0, "total": 0},
-        "teacher": {"prompt": 70, "completion": 30, "total": 100}, "total": 226,
+        "teacher": {"prompt": 70, "completion": 30, "total": 100}, "total": 279,
     }
     _, prompt, _ = backend.calls[0]
     assert all(text in prompt for text in ("request.quotas_by_bucket", "m2_boundary_twin", "m1_fault_twin",

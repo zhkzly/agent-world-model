@@ -108,9 +108,10 @@ def _valid_recipe(raw: JSONValue) -> bool:
 
 def propose_recipes(
     context: dict[str, object], request: bp.SynthesisRequest, backend: CodeGenBackend, stats: SynthesisUsage, *,
-    remaining: Callable[[], int] | None = None, candidate_limit: int | None = None, batch_size: int = 8,
+    remaining: Callable[[], int] | None = None, candidate_limit: int | None = None, batch_size: int = 4,
 ) -> Iterator[list[ScenarioRecipe]]:
     stop = min(request.max_candidates, candidate_limit if candidate_limit is not None else request.max_candidates)
+    invalid_batches = 0
     while (limit := min(batch_size, stop - stats.candidates)) > 0:
         packet = {**context, "request": {k: getattr(request, k) for k in (
             "mode", "rng_seed", "target_mechanisms", "target_policies", "target_write_tools", "quotas_by_bucket",
@@ -120,7 +121,7 @@ def propose_recipes(
         try:
             drafts = complete_packet(backend, stats.proposal, PROPOSAL_PROMPT, packet,
                 remaining=remaining() if remaining else request.max_llm_tokens - stats.total_tokens,
-                maximum=850 * limit).get("recipes")
+                maximum=max(2400, 1400 * limit)).get("recipes")
         except TokenBudgetExhausted as exc:
             over_budget, drafts = True, exc.args[0].get("recipes", []) if exc.args else []
         except ValueError:
@@ -128,7 +129,11 @@ def propose_recipes(
         if not isinstance(drafts, list) or not drafts:
             if over_budget or not isinstance(drafts, list):
                 stats.rejected["proposal:token_budget" if over_budget else "proposal:invalid_batch"] += 1
+                invalid_batches += 1
+                if not over_budget and invalid_batches < 2:
+                    continue
             return
+        invalid_batches = 0
         accepted, start = [], stats.candidates
         for raw in drafts:
             size = 2 if isinstance(raw, dict) and raw.get("kind") in TWIN_KINDS else 1

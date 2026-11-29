@@ -25,7 +25,7 @@ from openai import APIError
 from foundry_v2.env_gen.backend import DEFAULT_MODEL, CodeGenBackend, OpenAIJSONBackend
 from foundry_v2.env_gen.loader import LoadedEnvironment, load_generated_env
 from foundry_v2.episodes import EpisodeRecord, TurnCall
-from foundry_v2.runner import DriverDecision, OpenAIChatDriver
+from foundry_v2.runner import DriverDecision, OpenAIChatDriver, PolicyDriver
 from foundry_v2.snapshot import SnapshotError
 from foundry_v2.task_gen.blueprint import (
     BUCKETS,
@@ -58,9 +58,9 @@ class TeacherMeter:
         self.reserved = 0
         self.lock = Lock()
 
-    def reserve(self, overhead: int, maximum: int) -> int:
+    def reserve(self, overhead: int, maximum: int, *, token_floor: int = 0) -> int:
         with self.lock:
-            ceiling = min(maximum, self.remaining() - self.reserved - overhead)
+            ceiling = min(maximum, self.remaining() - token_floor - self.reserved - overhead)
             if ceiling >= 1:
                 self.reserved += overhead + ceiling
             return ceiling
@@ -77,12 +77,13 @@ class BudgetTeacher(OpenAIChatDriver):
         super().__init__(max_turns=8, temperature=0.0, **options)
         self._client = self._client.with_options(max_retries=0)
         self.meter = meter
+        self.token_floor = 0
 
     def next_decision(self, prior_results: tuple[TurnCall, ...]) -> DriverDecision:
         pending = [asdict(call) for call in prior_results]
         overhead = len(json.dumps((self._messages, self._tools, pending), ensure_ascii=False).encode()) + 256
         previous = self._max_tokens
-        ceiling = self.meter.reserve(overhead, previous)
+        ceiling = self.meter.reserve(overhead, previous, token_floor=self.token_floor)
         if ceiling < 1:
             return DriverDecision(defect_owner="provider", defect_code="teacher_token_budget")
         decision = None
@@ -147,9 +148,19 @@ def synthesize(
     tasks: list[TaskBlueprint] = []
     episodes: list[EpisodeRecord] = []
     unmetered = False
+    domain_token_floor = 0
 
     def remaining() -> int:
         return request.max_llm_tokens - stats.total_tokens - sum(teacher_usage.values())
+
+    def remaining_in_domain() -> int:
+        return max(0, remaining() - domain_token_floor) if domain_token_floor else remaining()
+
+    def budgeted_teacher() -> PolicyDriver:
+        driver = driver_factory()
+        if isinstance(driver, BudgetTeacher):
+            driver.token_floor = domain_token_floor
+        return driver
 
     def room(group: list[TaskBlueprint]) -> bool:
         sizes = Counter(task.bucket for task in group)
@@ -174,7 +185,8 @@ def synthesize(
     def review(batch: list[tuple[ScenarioRecipe, list[GroundedRecipe]]]) -> list[tuple[ScenarioRecipe, list[GroundedRecipe]]]:
         if not batch:
             return []
-        verdicts = audit_spec_compliance([case for _, group in batch for case in group], auditor, stats, remaining=remaining())
+        verdicts = audit_spec_compliance([case for _, group in batch for case in group], auditor, stats,
+                                         remaining=remaining_in_domain())
         admitted = []
         for recipe, group in batch:
             failures = 0
@@ -200,10 +212,10 @@ def synthesize(
         nonlocal unmetered
         reports = []
         for task in group:
-            if remaining() <= 0:
+            if remaining_in_domain() <= 0:
                 reports.append(ScreenResult("teacher:token_budget"))
                 break
-            report = screen_task(task, bundle, driver_factory)
+            report = screen_task(task, bundle, budgeted_teacher if domain_token_floor else driver_factory)
             reports.append(report)
             if report.episode is not None:
                 if report.episode.unmetered:
@@ -222,7 +234,8 @@ def synthesize(
             return group, reports
         stats.rejected["clarification:ambiguity_trigger"] += 1
         instruction = last.episode.instruction
-        new = clarify_instruction(backend, stats, instruction, last.episode.final_text or "", remaining=remaining())
+        new = clarify_instruction(backend, stats, instruction, last.episode.final_text or "",
+                                  remaining=remaining_in_domain())
         if new is None:
             return group, reports
         revised = recipe.copy()
@@ -235,7 +248,7 @@ def synthesize(
         if [case.blueprint for case in cases] != expected:
             stats.rejected["clarification:changed_verifier"] += 1
             return group, reports
-        if review([(revised, cases)]) and remaining() > 0:
+        if review([(revised, cases)]) and remaining_in_domain() > 0:
             return expected, teach(bundle, expected)
         return group, reports
 
@@ -243,13 +256,18 @@ def synthesize(
     active = workers if metered_teacher is not None else 1
     with ThreadPoolExecutor(max_workers=active) as pool:
         for i, (domain, bundle) in enumerate(bundles.items()):
-            if quota_per_domain <= 0 or stats.candidates >= request.max_candidates or remaining() <= 0:
+            tokens_left = remaining()
+            if quota_per_domain <= 0 or stats.candidates >= request.max_candidates or tokens_left <= 0:
                 break
             seed = seeds[domain]
-            limit = stats.candidates + (request.max_candidates - stats.candidates) // (len(bundles) - i)
+            domains_left = len(bundles) - i
+            domain_token_floor = tokens_left - tokens_left // domains_left
+            limit = stats.candidates + (request.max_candidates - stats.candidates) // domains_left
             context = pack_world_context(bundle, seed)
             context["quota_per_domain"] = quota_per_domain
-            proposal_batches = propose_recipes(context, request, backend, stats, remaining=remaining, candidate_limit=limit)
+            proposal_batches = propose_recipes(
+                context, request, backend, stats, remaining=remaining_in_domain, candidate_limit=limit,
+            )
             try:
                 for drafts in proposal_batches:
                     batch = []
@@ -281,7 +299,7 @@ def synthesize(
                         scheduled = []
                         for recipe, cases in chunk:
                             group = [case.blueprint for case in cases]
-                            if not room(group) or remaining() <= 0:
+                            if not room(group) or remaining_in_domain() <= 0:
                                 stats.rejected["quota_signature_or_token_budget"] += len(group)
                                 continue
                             scheduled.append((recipe, group, pool.submit(teach, bundle, group)))
@@ -294,7 +312,7 @@ def synthesize(
                                 stats.rejected[reports[-1].rejection or "teacher:missing_episode"] += 1
                                 if len(group) > 1:
                                     stats.rejected["scenario_twin_failed"] += len(group) - 1
-                            elif room(group) and remaining() >= 0:
+                            elif room(group) and remaining() >= domain_token_floor:
                                 tasks.extend(group)
                                 episodes.extend(witnesses)
                                 by_domain.update(task.domain_id for task in group)
@@ -308,7 +326,7 @@ def synthesize(
                               file=sys.stderr, flush=True)
                     context["admitted_by_bucket"] = dict(by_bucket)
                     context["admitted_in_domain"] = by_domain[domain]
-                    if by_domain[domain] >= quota_per_domain or remaining() <= 0:
+                    if by_domain[domain] >= quota_per_domain or remaining_in_domain() <= 0:
                         break
             except APIError as exc:
                 unmetered = True

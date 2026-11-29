@@ -57,7 +57,11 @@ def train(args: argparse.Namespace) -> None:
     if tokenizer.pad_token_id is None or tokenizer.pad_token_id == tokenizer.eos_token_id:
         raise ValueError("tokenizer must have a padding token distinct from its EOS token")
     samples = examples(args.train, tokenizer)
-    steps = ceil(len(samples) / (MICRO_BATCH * GRAD_ACCUM))
+    epochs = getattr(args, "epochs", 1)
+    max_steps = getattr(args, "max_steps", None)
+    warmup_ratio = getattr(args, "warmup_ratio", 0.05)
+    lr_scheduler = getattr(args, "lr_scheduler", "cosine")
+    steps = max_steps if max_steps is not None else epochs * ceil(len(samples) / (MICRO_BATCH * GRAD_ACCUM))
     if args.vram_smoke_test:
         samples = [max(samples, key=lambda sample: len(sample["input_ids"]))] * (MICRO_BATCH * GRAD_ACCUM)
         steps = 1
@@ -88,6 +92,7 @@ def train(args: argparse.Namespace) -> None:
         output_dir=str(args.out), per_device_train_batch_size=MICRO_BATCH, gradient_accumulation_steps=GRAD_ACCUM,
         optim="paged_adamw_8bit",
         learning_rate=args.learning_rate, max_steps=steps, bf16=bf16, fp16=not bf16, seed=args.seed,
+        lr_scheduler_type=lr_scheduler, warmup_ratio=warmup_ratio,
         report_to=[], logging_steps=1, save_strategy="no",
     )
     trainer = transformers.Trainer(model=model, args=options, train_dataset=samples,
@@ -100,6 +105,20 @@ def train(args: argparse.Namespace) -> None:
     else:
         trainer.save_model()
         tokenizer.save_pretrained(args.out)
+        metadata = {
+            "base_model": args.base_model,
+            "start_adapter": str(args.start_adapter) if args.start_adapter is not None else None,
+            "seed": args.seed,
+            "epochs": epochs,
+            "learning_rate": args.learning_rate,
+            "max_steps": steps,
+            "global_step": getattr(trainer.state, "global_step", steps) if hasattr(trainer, "state") else steps,
+            "sample_count": len(samples),
+            "assistant_loss_tokens": sum(label != -100 for sample in samples for label in sample["labels"]),
+            "peak_vram_mb": (round(torch.cuda.max_memory_allocated() / 1_000_000, 1)
+                             if hasattr(torch.cuda, "max_memory_allocated") else None),
+        }
+        (args.out / "train_metadata.json").write_text(json.dumps(metadata, indent=2) + "\n", encoding="utf-8")
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -109,6 +128,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--base-model", default=QWEN_MODEL)
     parser.add_argument("--start-adapter", type=Path, help="Optional common Round-0 LoRA adapter.")
     parser.add_argument("--learning-rate", type=float, default=2e-4)
+    parser.add_argument("--epochs", type=int, default=1)
+    parser.add_argument("--max-steps", type=int, default=None, help="Override the epoch-derived optimizer steps.")
+    parser.add_argument("--warmup-ratio", type=float, default=0.05)
+    parser.add_argument("--lr-scheduler", default="cosine")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--vram-smoke-test", action="store_true", help="Run one optimizer step on the longest sequence.")
     train(parser.parse_args(argv))

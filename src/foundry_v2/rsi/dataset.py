@@ -30,11 +30,15 @@ def episode_to_chat_messages(episode: Row) -> list[Row]:
         messages.append({"role": "assistant", "content": episode["final_text"]})
     return messages
 
-def encode_chat(messages: list[Row], tools: list[Row], tokenizer: Any) -> tuple[list[int], list[int]]:
-    """Tokenize one full chat and supervise only assistant content, calls, and turn ends."""
-    messages = [msg | {"tool_calls": [
+def prepare_chat_messages(messages: list[Row]) -> list[Row]:
+    """Convert wire-format arguments to objects for the Qwen chat template."""
+    return [msg | {"tool_calls": [
         call | {"function": call["function"] | {"arguments": json.loads(call["function"]["arguments"])}}
         for call in msg["tool_calls"]]} if "tool_calls" in msg else msg for msg in messages]
+
+def encode_chat(messages: list[Row], tools: list[Row], tokenizer: Any) -> tuple[list[int], list[int]]:
+    """Tokenize one full chat and supervise only assistant content, calls, and turn ends."""
+    messages = prepare_chat_messages(messages)
     def encode(end: int, generation: bool = False) -> list[int]:
         return cast(list[int], tokenizer.apply_chat_template(messages[:end], tools=tools or None,
                                   tokenize=True, add_generation_prompt=generation, return_dict=False))
