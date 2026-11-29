@@ -60,6 +60,7 @@ def relevant_seed_rows(
                 include(table, {k: selector[k] for k in keys[table]})
         direct = {table: [*selectors, *relevant[table].values()] for table, selectors in anchors.items()}
         names = {table.casefold(): table for table in keys}
+        fks = []
         for child in keys:
             links: dict[int, list[Any]] = defaultdict(list)
             for fk in conn.execute(f"PRAGMA foreign_key_list({ident(child)})"):
@@ -67,10 +68,20 @@ def relevant_seed_rows(
             for link in links.values():
                 parent = names[link[0]["table"].casefold()]
                 pairs = [(fk["from"], fk["to"] or keys[parent][fk["seq"]]) for fk in link]
-                for source, target, columns in ((child, parent, pairs), (parent, child, [(p, c) for c, p in pairs])):
-                    for anchor in direct.get(source, ()):
-                        if all(anchor.get(src) is not None for src, _ in columns):
-                            include(target, {dst: anchor[src] for src, dst in columns})
+                fks.append((child, parent, pairs))
+        for child, parent, pairs in fks:
+            for source, target, columns in ((child, parent, pairs), (parent, child, [(p, c) for c, p in pairs])):
+                for anchor in direct.get(source, ()):
+                    if all(anchor.get(src) is not None for src, _ in columns):
+                        include(target, {dst: anchor[src] for src, dst in columns})
+        changed = True
+        while changed:
+            before = sum(map(len, relevant.values()))
+            for child, parent, pairs in fks:
+                for row in list(relevant[child].values()):
+                    if all(row.get(src) is not None for src, _ in pairs):
+                        include(parent, {dst: row[src] for src, dst in pairs})
+            changed = sum(map(len, relevant.values())) > before
     return {table: list(relevant[table].values()) for table in keys}
 
 def families(tasks: Iterable[TaskBlueprint]) -> list[list[TaskBlueprint]]:
