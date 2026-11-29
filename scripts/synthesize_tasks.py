@@ -96,13 +96,16 @@ class BudgetTeacher(OpenAIChatDriver):
             self.meter.release(ceiling + overhead, decision)
 
 
-def targeted(task: TaskBlueprint, request: SynthesisRequest) -> bool:
+def targeted(task: TaskBlueprint, request: SynthesisRequest, domain_policies: frozenset[str] = frozenset(),
+             domain_tools: frozenset[str] = frozenset()) -> bool:
     policies = set(task.policy_ids)
     if task.mechanism_tag in ("m2_must_refuse", "m2_just_inside"):
         policies = {task.signature_4d[3]}
+    req_policies = set(request.target_policies) & domain_policies if domain_policies else set(request.target_policies)
+    req_tools = set(request.target_write_tools) & domain_tools if domain_tools else set(request.target_write_tools)
     return request.mode == "random" or (
-        (not request.target_policies or bool(set(request.target_policies) & policies))
-        and (not request.target_write_tools or bool(set(request.target_write_tools) & set(task.process_spec.write_tools)))
+        (not req_policies or bool(req_policies & policies))
+        and (not req_tools or bool(req_tools & set(task.process_spec.write_tools)))
         and (not request.target_mechanisms or task.mechanism_tag in request.target_mechanisms)
     )
 
@@ -309,7 +312,9 @@ def synthesize(
                         reason = None
                         if family in seen:
                             reason = "duplicate_family"
-                        elif not any(targeted(task, request) for task in group):
+                        elif not any(targeted(task, request,
+                                              frozenset(p.policy_id for p in bundle.spec_pack.policies),
+                                              bundle.write_tools) for task in group):
                             reason = "target_filter"
                         elif any(task.task_id in excluded_ids or excluded_entities.intersection(task.primary_entities)
                                  or task.signature_4d in excluded_signatures for task in group):
