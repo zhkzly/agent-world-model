@@ -7,6 +7,8 @@ import re
 from collections import deque
 from collections.abc import Iterable
 from dataclasses import dataclass
+from pathlib import Path
+from subprocess import run
 from time import perf_counter
 from typing import Protocol
 
@@ -89,6 +91,23 @@ class OpenAIJSONBackend:
 
     def complete_code(self, system: str, user: str) -> CodeGenResponse:
         return self._complete(system, user, as_json=False)
+
+
+class CodexBuilderBackend:
+    def build(self, workspace: Path, prompt: str) -> None:
+        source = Path(__file__).resolve().parent
+        host = next((parent for parent in source.parents if (parent / "pyproject.toml").is_file()), source)
+        profile = f'{{":root"="read", ":workspace_roots"="write", {json.dumps(str(host))}="deny"}}'
+        result = run(
+            ["codex", "exec", "-m", "gpt-6.2-sol", "-c", 'model_reasoning_effort="max"',
+             "-c", 'service_tier="fast"', "--skip-git-repo-check", "-c", 'default_permissions="workspace-write"',
+             "-c", f"permissions.workspace-write.filesystem={profile}", "-c", "permissions.workspace-write.network.enabled=false",
+             "--enable", "skip_host_skill_discovery",
+             "--ignore-user-config", "--ignore-rules", "--ephemeral", "-c", 'shell_environment_policy.inherit="none"', "-"],
+            cwd=workspace, input=prompt, text=True, capture_output=True, timeout=1200, check=False,
+        )
+        if result.returncode:
+            raise RuntimeError(f"codex exec exited with {result.returncode}: {(result.stderr or result.stdout)[-3500:]}")
 
 
 class FakeBackend:

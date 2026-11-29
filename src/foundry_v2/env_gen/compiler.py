@@ -9,89 +9,33 @@ from collections.abc import Callable, Sequence
 from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Any
+from typing import Any, Literal, cast
 
-from foundry_v2.env_gen.backend import CodeGenBackend, CodeGenResponse, Usage, unwrap_fence
-from foundry_v2.env_gen.ingest import ingest_documents
-from foundry_v2.env_gen.qualify import (
-    TEST_FILE,
-    FrozenTestError,
-    QualificationError,
-    _keys,
-    _qualify_seed,
-    frozen_test_bytes,
-    qualify_stage1,
-    qualify_stage2,
-    qualify_stage3,
-)
-from foundry_v2.snapshot import diff_sqlite, ident, open_readonly_sqlite
+from foundry_v2.env_gen import qualify
+from foundry_v2.env_gen.backend import CodeGenBackend, CodeGenResponse, CodexBuilderBackend, Usage, unwrap_fence
+from foundry_v2.env_gen.ingest import _PROMPTS, ingest_documents
+from foundry_v2.env_gen.qualify import TEST_FILE, FrozenTestError, QualificationError, frozen_test_bytes
+from foundry_v2.snapshot import diff_sqlite, diff_workspace, ident, open_readonly_sqlite
 from foundry_v2.spec_pack import SpecPack, save_spec_pack
 from foundry_v2.types import canonical_json_bytes
 
 _SEED_FILES = ("schema.sql", "seeder.py")
-_BUNDLE_FILES = ("spec_pack.json", *_SEED_FILES, "seed.db", "service.py", TEST_FILE)
-
-_SEED = """Stage 1: Generate schema.sql and seeder.py as string-valued keys in one JSON object.
-Use exactly the declared entity tables, columns and primary keys, with realistic foreign keys and no
-auxiliary state tables. seed_db(db_path: Path) must create a new database at db_path by reading schema.sql
-next to __file__, enable and satisfy foreign keys, commit, and close all connections. No external data.
-Populate at least {minimum} deterministic rows in total and at least three per table. For every POL-* rule
-seed SQL-selectable positive and negative fixtures, including values at and on both sides of each threshold
-and each relevant state. Use stable keys, the fixed UTC clock and amounts in the specified units.
-Include records matching schema-valid tool examples. Preserve fixture relationships across tools."""
-
-_RUNTIME = """Implement build_environment(seed_db: Path, work_db: Path) returning the Foundry Environment
-protocol: reset(start: JSONObject | None = None) -> JSONValue, tools() -> tuple[ToolSpec, ...],
-invoke(tool_name: str, arguments: JSONObject) -> ToolObservation, and close() -> None.
-Import ToolSpec, success_observation(data), and failure_observation(code, message) from foundry_v2.types.
-Every ToolSpec dict has exactly name, description, input_schema and output_schema copied from the SpecPack.
-Successful data must match output_schema. Preserve tool names, domain error codes and policy boundaries.
-Use the passed paths. Construction initializes the default clock and preserves any existing work_db.
-reset always calls
-foundry_v2.snapshot.backup_sqlite(seed_db, work_db) and sets self.clock_utc to start["clock_utc"] if
-provided, else the spec clock. Use the effective clock for all comparisons. No datetime.now/utcnow or
-uuid4. Open/close SQLite connections per operation; writes use transactions with foreign keys enabled.
-Read tools never mutate state. Writes may only change declared mutates_tables and must commit before success.
-Rejected calls (ok=False) must leave zero DB changes; enforce required non-empty strings and caller role checks.
-Use only stdlib and foundry_v2. Return a single complete Python file."""
-
-_TESTS = """Stage 3: Write a standalone pytest file, test_business_flows.py, from the SpecPack,
-SQL schema and seed summary. Use only the public interface and read-only SQL to select fixtures.
-Import BusinessFlow from foundry_v2.env_gen.qualify and use
-with contextlib.closing(BusinessFlow(tmp_path / "work.db", clock_utc=optional_iso_utc)) as flow:
-    # flow.seed_db and flow.work_db are Paths. For read-only SQL, use
-    # contextlib.closing(foundry_v2.snapshot.open_readonly_sqlite(flow.seed_db)).
-    result = flow.invoke("tool_name", arguments)
-    flow.assert_paired_drop("write_tool", write_args, "public_read_tool", read_args)
-invoke returns a dict with ok, data, error and checks DB diff against mutates_tables (zero for reads).
-The paired-drop helper starts each branch from the seed, replays earlier flow.invoke calls, then
-attempts the indicated write. Use it before performing the target write and pass read arguments known
-before that write. It checks both drop responses, persisted state and public readback after reopening.
-Cover each declared write tool with at least one successful state-changing case and at least one paired
-drop across the suite. Include a cross-tool workflow and assert real business results and state changes.
-Every POL-* must have a passing positive and negative pytest case (e.g. test_pol_01_positive and
-test_pol_01_negative for POL-01; lowercase with nonalphanumeric runs replaced by underscores).
-Exercise inclusive/exclusive boundary values and clock overrides for time-based rules.
-Bind identifiers via SQL predicates, never hardcode seeded IDs. If a required predicate has no row,
-call pytest.fail("SEED_GAP: <table, predicate, expected boundary/state>"). A rejected business operation
-or malformed schema result is a test failure, not a SEED_GAP. Return only Python source."""
-
+_MODULES = ("tools_read.py", "tools_write.py")
+_CODEX_FILES = (TEST_FILE, *_SEED_FILES, *_MODULES, "service.py")
+_SEED, _WORKSPACE, _RUNTIME, _TESTS, _CODEX = (_PROMPTS[n].strip() for n in ("seed", "workspace", "runtime", "tests", "codex"))
 _SEED_GAP = re.compile(r"(?m)^(?:E\s+)?(?:Failed|AssertionError): SEED_GAP:")
 
 
 def _seed_summary(db: Path, spec: SpecPack) -> str:
     samples = {}
     with closing(open_readonly_sqlite(db)) as conn:
-        for table, keys in _keys(spec).items():
-            name = ident(table)
-            order = ", ".join(map(ident, keys))
+        for entity in spec.entities:
+            name, order = ident(entity.table), ", ".join(map(ident, entity.primary_key))
             rows = [dict(row) for row in conn.execute(f"SELECT * FROM {name} ORDER BY {order} LIMIT 5")]
-            limits = {}
-            for column in rows[0]:
-                quoted = ident(column)
-                limits[column] = list(conn.execute(f"SELECT min({quoted}), max({quoted}) FROM {name}").fetchone())
+            limits = {col: list(conn.execute(f"SELECT min({ident(col)}), max({ident(col)}) FROM {name}").fetchone())
+                      for col in rows[0]}
             count = conn.execute(f"SELECT count(*) FROM {name}").fetchone()[0]
-            samples[table] = {"count": count, "first_rows": rows, "min_max": limits}
+            samples[entity.table] = {"count": count, "first_rows": rows, "min_max": limits}
     return json.dumps(samples, ensure_ascii=False, default=str)
 
 
@@ -122,10 +66,9 @@ class _Compiler:
         (self.bundle / name).write_text(content.rstrip() + "\n", encoding="utf-8")
 
     def stage_result(self) -> dict[str, Any]:
-        result: dict[str, Any] = self.report["stage_results"].setdefault(
+        return cast(dict[str, Any], self.report["stage_results"].setdefault(
             self.stage, {"passed": False, "attempts": 0, "repair_rounds": 0, "errors": []},
-        )
-        return result
+        ))
 
     def code(self, system: str, user: str) -> str:
         response = self.complete_code(system, user)
@@ -134,13 +77,13 @@ class _Compiler:
             raise ValueError("backend returned empty Python source")
         return content
 
-    def seed_files(self, system: str, user: str, *, initial: bool) -> None:
+    def files(self, system: str, user: str, *, initial: bool, allowed: tuple[str, ...] = _SEED_FILES) -> None:
         response = self.complete_json(system, user)
         files = json.loads(unwrap_fence(response.content, "json"))
-        if (not isinstance(files, dict) or not files or set(files) - set(_SEED_FILES)
-                or (initial and set(files) != set(_SEED_FILES))
+        if (not isinstance(files, dict) or not files or set(files) - set(allowed)
+                or (initial and set(files) != set(allowed))
                 or any(not isinstance(code, str) or not code.strip() for code in files.values())):
-            raise ValueError("expected nonempty source strings keyed by schema.sql and/or seeder.py")
+            raise ValueError(f"expected nonempty source strings keyed by {allowed}")
         for name, content in files.items():
             self.write(name, content)
 
@@ -148,15 +91,21 @@ class _Compiler:
         text = "spec_pack.json\n" + self.text("spec_pack.json")
         return text + ("\nschema.sql\n" + self.text("schema.sql") if schema else "")
 
-    def gate(self, qualify: Callable[[], dict[str, Any]], repair: Callable[[str], None]) -> None:
+    def check(self, qualify: Callable[[], dict[str, Any]]) -> None:
         result = self.stage_result()
+        result.update(passed=False, attempts=result["attempts"] + 1)
+        metrics = qualify()
+        result.update(passed=True, metrics={key: value for key, value in metrics.items() if key != "discovery_graph"})
+        self.report.update(metrics)
+
+    def retry(self, perform: Callable[[], None], repair: Callable[[str], None]) -> None:
         for round_number in range(self.repairs + 1):
-            result["attempts"] += 1
             try:
-                metrics = qualify()
+                perform()
             except FrozenTestError:
                 raise
             except QualificationError as exc:
+                result = self.stage_result()
                 result["errors"].append(str(exc))
                 if round_number == self.repairs:
                     raise
@@ -164,18 +113,19 @@ class _Compiler:
                 self.report["repair_rounds"] += 1
                 repair(str(exc))
             else:
-                result.update(passed=True, metrics=metrics)
-                self.report.update(metrics)
                 return
 
-    def repair_seed(self, error: str) -> None:
-        self.seed_files(
-            _SEED.format(minimum=self.minimum) + "\nTarget the reported failure. Return only files that need changes.",
-            self.contract() + "\nseeder.py\n" + self.text("seeder.py") + "\nQualification failure:\n" + error,
-            initial=False,
-        )
+    def gate(self, check: Callable[[], dict[str, Any]], repair: Callable[[str], None]) -> None:
+        self.retry(lambda: self.check(check), repair)
 
     def repair_service(self, error: str) -> None:
+        if (self.bundle / _MODULES[0]).is_file():
+            allowed = ("service.py", *_MODULES)
+            sources = "\n".join(name + "\n" + self.text(name) for name in allowed)
+            self.files(_RUNTIME + "\n" + _WORKSPACE + f"\nReturn JSON with changed files from {allowed}.",
+                       self.contract() + "\n" + sources + "\nQualification failure:\n" + _repair_summary(self.stage, error),
+                       initial=False, allowed=allowed)
+            return
         fixed = self.code(
             f"{self.stage}: repair service.py only. Keep working behavior and fix the reported failure.\n" + _RUNTIME,
             self.contract() + "\nservice.py\n" + self.text("service.py") + "\nQualification failure:\n" + error,
@@ -195,10 +145,12 @@ class _Compiler:
             candidate = Path(scratch) / "candidate.db"
             self.write("seeder.py", fixed)
             try:
-                stats = _qualify_seed(self.bundle, spec, candidate, self.minimum)
-                changes = diff_sqlite(self.bundle / "seed.db", candidate, _keys(spec))
+                stats = qualify._qualify_seed(self.bundle, spec, candidate, self.minimum)
+                changes = diff_sqlite(self.bundle / "seed.db", candidate, qualify._keys(spec))
                 if not 1 <= len(changes) <= 12 or any(change.op != "insert" for change in changes):
                     raise QualificationError("seed supplement must add 1–12 rows without modifying existing rows")
+                if diff_workspace(self.bundle / "seed_workspace", candidate.with_name("seed_workspace")):
+                    raise QualificationError("seed supplement changed frozen workspace documents")
                 candidate.replace(self.bundle / "seed.db")
             except BaseException:
                 self.write("seeder.py", original)
@@ -215,49 +167,124 @@ class _Compiler:
         else:
             self.repair_service(error)
 
-    def build(self, sources: Sequence[Path]) -> None:
+    def build(self, sources: Sequence[Path], builder: Literal["api", "codex"]) -> None:
         spec, ingest_metrics = ingest_documents(sources, self)
         save_spec_pack(spec, self.bundle / "spec_pack.json")
         self.stage_result().update(passed=True, **ingest_metrics)
-        self.report.update(tool_count=len(spec.tools), table_count=len(spec.entities))
-
-        self.stage = "stage1"
-        self.seed_files(_SEED.format(minimum=self.minimum), self.contract(schema=False), initial=True)
-        self.gate(lambda: qualify_stage1(self.bundle, spec, min_seed_rows=self.minimum), self.repair_seed)
-
-        self.stage = "stage2"
-        contract = self.contract()
-        skeleton = self.code(
-            "Stage 2a: write shared skeleton and all read tools. Leave named write stubs.\n" + _RUNTIME, contract,
-        )
-        service = self.code(
-            "Stage 2b: implement all writes and dispatch in the supplied skeleton; preserve its read tools.\n" + _RUNTIME,
-            contract + "\nStage 2a skeleton:\n" + skeleton,
-        )
-        self.write("service.py", service)
-        self.gate(lambda: qualify_stage2(self.bundle, spec), self.repair_service)
-
-        self.stage = "stage3"
-        summary = _seed_summary(self.bundle / "seed.db", spec)
-        self.write(TEST_FILE, self.code(_TESTS, contract + "\nRead-only seed.db summary\n" + summary))
-        self.test_hash = hashlib.sha256((self.bundle / TEST_FILE).read_bytes()).hexdigest()
-        self.stage_result()["test_sha256"] = self.test_hash
-        self.gate(lambda: qualify_stage3(self.bundle, spec, self.test_hash), lambda error: self.repair_flows(spec, error))
-        if self.stage_result()["repair_rounds"]:
-            qualify_stage2(self.bundle, spec)
+        self.report.update(tool_count=len(spec.tools), table_count=len(spec.entities), builder=builder)
+        if builder == "codex":
+            self.build_codex(spec)
+        else:
+            self.build_api(spec)
         frozen_test_bytes(self.bundle, self.test_hash)
-        files = [*(self.bundle / name for name in _BUNDLE_FILES), *sources]
+        files = [*(self.bundle / name for name in ("spec_pack.json", *_SEED_FILES, "seed.db", "service.py", TEST_FILE)), *sources,
+                 *self.bundle.glob("tools_*.py"), *(p for p in (self.bundle / "seed_workspace").rglob("*") if p.is_file())]
         hashes = {p.relative_to(self.bundle).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest() for p in files}
         self.report.update(
             qualified=True,
             one_shot_passed=not self.report["repair_rounds"] and ingest_metrics["attempts"] == 1,
             bundle_digest=hashlib.sha256(canonical_json_bytes(hashes)).hexdigest(),
         )
+        if builder == "codex" or qualify._two_plane(spec):
+            self.report["gate_results"] = dict.fromkeys(("seed_and_runtime", "public_discovery", "hidden_sensitivity", "business_flows"), True)
 
+    def build_api(self, spec: SpecPack) -> None:
+        workspace = qualify._two_plane(spec)
+        self.stage = "stage1"
+        seed_prompt = ("Stage 1: Return JSON with schema.sql and seeder.py source strings.\n"
+                       + _SEED.format(minimum=self.minimum) + ("\n" + _WORKSPACE if workspace else ""))
+        self.files(seed_prompt, self.contract(schema=False), initial=True)
+        self.gate(lambda: qualify.qualify_stage1(self.bundle, spec, min_seed_rows=self.minimum),
+                  lambda error: self.files(seed_prompt + "\nReturn only files that need changes.",
+                                           self.contract() + "\n" + self.text("seeder.py") + "\n" + error, initial=False))
+
+        self.stage = "stage2"
+        contract = self.contract()
+        if workspace:
+            reads = self.code(_RUNTIME + "\nWrite tools_read.py with invoke(db, workspace, name, args).", contract)
+            self.write(_MODULES[0], reads)
+            self.files("\n".join((_RUNTIME, _WORKSPACE, _PROMPTS["api_write"])),
+                       contract + "\ntools_read.py\n" + reads, initial=True, allowed=("tools_write.py", "service.py"))
+        else:
+            skeleton = self.code("Stage 2a: write shared skeleton and all read tools. Leave named write stubs.\n" + _RUNTIME, contract)
+            self.write("service.py", self.code(
+                "Stage 2b: implement all writes and dispatch in the supplied skeleton; preserve its read tools.\n" + _RUNTIME,
+                contract + "\nStage 2a skeleton:\n" + skeleton,
+            ))
+        self.gate(lambda: qualify.qualify_stage2(self.bundle, spec), self.repair_service)
+        discovery = self.discovery_checks(spec) if workspace else ()
+        for self.stage, check in discovery:
+            self.gate(check, self.repair_service)
+
+        self.stage = "stage3"
+        summary = _seed_summary(self.bundle / "seed.db", spec)
+        self.write(TEST_FILE, self.code(_TESTS + "\nReturn only Python source.", contract + "\nRead-only seed.db summary\n" + summary))
+        self.test_hash = hashlib.sha256((self.bundle / TEST_FILE).read_bytes()).hexdigest()
+        self.stage_result()["test_sha256"] = self.test_hash
+        self.gate(lambda: qualify.qualify_stage3(self.bundle, spec, self.test_hash), lambda error: self.repair_flows(spec, error))
+        if workspace or self.stage_result()["repair_rounds"]:
+            qualify.qualify_stage2(self.bundle, spec)
+        for _, check in discovery:
+            self.report.update(check())
+
+    def discovery_checks(self, spec: SpecPack) -> tuple[tuple[str, Callable[[], dict[str, Any]]], ...]:
+        return (("public_discovery", lambda: qualify.qualify_public_discovery(self.bundle, spec)),
+                ("hidden_sensitivity", lambda: qualify.qualify_hidden_sensitivity(self.bundle, spec)))
+
+    def build_codex(self, spec: SpecPack) -> None:
+        pack = "spec_pack.json"
+        frozen = {pack: hashlib.sha256((self.bundle / pack).read_bytes()).hexdigest()}
+        gates = (("stage1", lambda: qualify.qualify_stage1(self.bundle, spec, min_seed_rows=self.minimum)),
+                 ("stage2", lambda: qualify.qualify_stage2(self.bundle, spec)), *self.discovery_checks(spec),
+                 ("stage3", lambda: qualify.qualify_stage3(self.bundle, spec, self.test_hash)))
+        self.report["spec_pack_sha256"] = frozen[pack]
+        with TemporaryDirectory(prefix="foundry-codex-", dir="/tmp") as scratch:
+            workspace = Path(scratch)
+            (workspace / pack).write_bytes((self.bundle / pack).read_bytes())
+
+            def generate(prompt: str) -> None:
+                try:
+                    CodexBuilderBackend().build(workspace, prompt)
+                finally:
+                    for name, digest in frozen.items():
+                        qualify._frozen_bytes(workspace / name, digest)
+                        qualify._frozen_bytes(self.bundle / name, digest)
+
+            def check_all() -> None:
+                self.stage = "builder"
+                for name in _CODEX_FILES:
+                    path = workspace / name
+                    if path.is_symlink() or not path.is_file() or not (data := path.read_bytes()).strip():
+                        raise QualificationError(f"{name} must be a nonempty regular source file")
+                    (self.bundle / name).write_bytes(data)
+                    if name == TEST_FILE:
+                        self.test_hash = frozen.setdefault(TEST_FILE, hashlib.sha256(data).hexdigest())
+                for stage, check in gates:
+                    self.stage = stage
+                    if stage == "stage3":
+                        self.stage_result()["test_sha256"] = self.test_hash
+                    self.check(check)
+                for name, digest in frozen.items():
+                    qualify._frozen_bytes(self.bundle / name, digest)
+
+            self.stage = "builder"
+            generate("\n\n".join((_CODEX, _SEED.format(minimum=self.minimum), _RUNTIME, _WORKSPACE, _TESTS, self.text(pack))))
+            self.retry(check_all, lambda error: generate(_repair_summary(self.stage, error)))
+
+
+def _repair_summary(stage: str, error: str) -> str:
+    messages = [line.strip() for line in error.splitlines() if line.startswith(("E ", "FAILED "))
+                or re.match(r"^[\w.]+(?:Error|Exception): ", line)]
+    detail = "\n".join(messages)[-3000:] if messages else error.splitlines()[-1]
+    if stage == "hidden_sensitivity":
+        stage, detail = "runtime", _PROMPTS["repair_private"].strip()
+    return json.dumps({"stage": stage, "error": detail,
+                       "task": "Repair the source files. Preserve spec_pack.json and test_business_flows.py byte for byte."})
 
 def compile_environment(
     doc_paths: Sequence[Path], out_dir: Path, backend: CodeGenBackend, *,
     max_repair_rounds: int = 3, min_seed_rows: int = 60, parent_bundle_digest: str | None = None,
+    builder: Literal["api", "codex"] = "api",
 ) -> dict[str, Any]:
     if max_repair_rounds < 0 or min_seed_rows < 0:
         raise ValueError("repair budget and minimum seed rows must be nonnegative")
@@ -272,7 +299,7 @@ def compile_environment(
         sources = [source_dir / path.name for path in doc_paths]
         for src, dst in zip(doc_paths, sources, strict=True):
             dst.write_bytes(src.read_bytes())
-        compiler.build(sources)
+        compiler.build(sources, builder)
     except Exception as exc:
         result = compiler.stage_result()
         message = str(exc)

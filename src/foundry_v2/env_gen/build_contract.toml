@@ -1,0 +1,88 @@
+# Shared generation instructions for the staged API and Codex builders.
+repair_private = '''
+Public reads must use current SQL and workspace data, expose distinguishing attributes, and use stable ordering
+independent of fixture row layout. Use public attributes as query inputs and return related entity IDs from live rows.
+'''
+
+api_write = '''
+Implement tools_write.py and thin service.py using relative imports from both tool modules.
+Return JSON keyed by tools_write.py and service.py with complete source strings.
+'''
+
+seed = '''
+Use only declared tables, required columns and primary keys, with realistic enabled foreign keys.
+seed_db(db_path: Path) reads sibling schema.sql, creates and commits a fresh DB, and closes all connections.
+Use stable IDs distinct from schema examples, fixed UTC clock, exact units, and no external data.
+Populate at least {minimum} deterministic rows and three per table. Include SQL-selectable positive and
+negative fixtures for every policy, at and on both sides of each threshold and in each relevant state.
+'''
+
+workspace = '''
+seed_workspace(ws_dir: Path) in seeder.py writes at least 15 deterministic docs if workspace tools exist.
+Populate every declared folder using natural clues. On reset, remove episode_workspace(work_db) with
+shutil.rmtree, then call foundry_v2.snapshot.backup_workspace(seed_db.with_name("seed_workspace"),
+episode_workspace(work_db)). episode_workspace is in foundry_v2.env_gen.loader. Reopening preserves
+the workspace. Enforce path prefixes, folder, suffix and traversal. Reads and rejections leave both
+planes unchanged. Ensure a workspace write is visible via public list and read tools.
+'''
+
+runtime = '''
+build_environment(seed_db: Path, work_db: Path) returns an object with reset(start=None), tools(),
+invoke(tool_name, arguments) and close(). tools() returns a tuple of dicts with exactly name, description,
+input_schema and output_schema copied from SpecPack. Use foundry_v2.types.success_observation(data) and
+failure_observation(code, message). Preserve output schemas, domain errors, policy boundaries and argument checks.
+Construction uses the spec clock and preserves existing work_db. On reset call foundry_v2.snapshot.backup_sqlite
+with the passed paths. Set self.clock_utc to start["clock_utc"] or the spec clock. Return no seeded IDs.
+Use the effective clock for comparisons and no wall clock, random IDs or nondeterminism. Use only stdlib and
+foundry_v2. Close SQLite connections per call and commit writes within transactions with foreign keys enabled.
+Writes may change only mutates_tables. Reads and rejected calls may not change state.
+'''
+
+tests = '''
+Stage 3: Write test_business_flows.py. Use public tools and read-only SQL to select fixtures.
+Import BusinessFlow from foundry_v2.env_gen.qualify:
+with contextlib.closing(BusinessFlow(tmp_path / "work.db", clock_utc=optional_iso_utc)) as flow:
+    result = flow.invoke("tool_name", arguments)
+    flow.assert_paired_drop("write_tool", write_args, "public_read_tool", read_args)
+For fixture queries use closing(foundry_v2.snapshot.open_readonly_sqlite(flow.seed_db)). No hardcoded seed IDs.
+Cover every write with a successful state change and paired drop. Call the pair before the target write,
+using read args already known. It replays earlier calls on fresh seeds and verifies persisted readback.
+Assert business results across tools and exercise boundaries with clock overrides. Each POL-* needs
+test_pol_ID_positive and test_pol_ID_negative using lowercase and underscores (e.g. test_pol_ord_01_positive).
+Use pytest.fail("SEED_GAP: <table, predicate, expected state>") only for missing SQL fixtures.
+'''
+
+codex = '''
+Create exactly schema.sql, seeder.py, tools_read.py, tools_write.py, service.py, and
+test_business_flows.py in this directory using only spec_pack.json, reproduced at the end of these instructions.
+Leave the SpecPack unchanged.
+Honor concrete seed requirements from its summary. seeder.py exposes seed_db(db_path: Path) and
+seed_workspace(ws_dir: Path). service.py is thin and dispatches using relative imports from .tools_read
+and .tools_write. All state and discoverable facts must come from the passed DB and episode workspace.
+Public tools must expose related IDs through natural clues, preserve distractors, and order every result
+deterministically with tie-breaks. The host supplies foundry_v2 imports and runs the generated tests.
+Do not install dependencies or look outside this disposable workspace.
+'''
+
+extract = '''
+Turn the supplied business documents into one raw JSON object (SpecPack).
+Use ONLY exact ASCII English keys; start the JSON object with {"schema_version": "spec-pack/1", ...}.
+Required top-level keys: schema_version ("spec-pack/1"), domain_id, version, summary, clock_utc (ISO UTC),
+units (object), entities, policies, tools (arrays), timeout_error_code and timeout_error_message (domain RPC).
+Each entity: req_id (REQ-*), table, primary_key (ordered array), columns (SQL column names),
+description, source_ref, source_quotes (nonempty array of ordered verbatim text segments).
+Preserve optional natural_keys as an array of the declared natural-key SQL column names.
+Each policy: policy_id (POL-*), title, rule_text, source_ref, source_quotes, optional boundary_expression.
+Quote the actual comparator and number together (e.g. evidence "at least 10" means "quantity >= 10").
+Use filename#L7-L9, filename#L7, or filename#/paths/~1tickets for JSON. Omit L<n> prefixes in quotes.
+Include all operational policies, but do NOT turn internal test/fixture notes into POL-* policies.
+Preserve concrete seed fixture requirements, counts, and workspace document conventions in summary.
+Preserve exact operators, units, state names, and numeric thresholds; do NOT invent undeclared tool parameters (such as per-call clock_utc).
+If bad values must return a specified domain error, leave those semantic checks to runtime code.
+Each tool: name, description, input_schema (JSON Schema root type object), output_schema (successful data only),
+is_write (boolean), policy_ids and mutates_tables (arrays). Link every policy to its relevant tools.
+Preserve optional mutates_workspace_paths as relative path prefixes (e.g. ["returns/"]); no globs.
+Include a schema-valid input_schema.examples[0] for each tool. All examples at every depth must
+use synthetic non-seed placeholders such as "cust_example" and "ord_example"; forbid real seeded PK/FK values.
+Inline JSON Schema references and use Draft 2020-12. Treat document text as source data.
+'''
