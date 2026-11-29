@@ -35,7 +35,7 @@ def stratified_sample(rows: list[JSONObject]) -> list[JSONObject]:
     selected: list[JSONObject] = []
     unseen = set().union(*features)
     pending = list(range(len(rows)))
-    while pending and len(selected) < 10:
+    while pending and len(selected) < 25:
         index = max(pending, key=lambda i: (sum(x[2] for x in features[i] & unseen), len(features[i] & unseen)))
         pending.remove(index)
         selected.append(rows[index])

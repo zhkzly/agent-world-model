@@ -70,8 +70,10 @@ def pack_world_context(loaded: LoadedEnvironment, effective_seed: Path) -> dict[
             "tools": [asdict(t) for t in pack.tools]}
 
 PROPOSAL_PROMPT = """Propose tasks using the supplied policies, contracts, sample rows, targets, quotas and steering directives.
-Cover ALL requested buckets in request.quotas_by_bucket. Use m1_fault_twin and m2_boundary_twin for their paired buckets.
-Cover normal_l1_l2 with l1_direct, l2_chain and l4_composite across proposals.
+Never repeat any scenario in already_tried_scenarios or reuse excluded_entities; focus only on buckets with remaining_quotas_by_bucket > 0 and explore diverse tools, policies and seed rows.
+Cover all unfilled buckets in request.quotas_by_bucket, or choose any bucket when no quotas are specified.
+Use m1_fault_twin and m2_boundary_twin for their paired buckets.
+For normal_l1_l2, vary l1_direct, l2_chain and l4_composite across proposals.
 Return {"recipes": [...]}. Each recipe has kind, instruction, style_register (supplied), reset_clock_utc (ISO-8601 UTC),
 target_entity {"table": "...", "where": {...}, "column": "reported ID column"} (unique seed or new row),
 target_calls and read_probes (lists of {"tool_name": "...", "arguments": {...}}), and expected_outcome "succeed".
@@ -80,8 +82,8 @@ Use {{$prev.field}} to copy a full argument value from the prior write or last r
 m1_fault_twin uses one non-idempotent write and a public read that distinguishes pre- and post-write state.
 m2_boundary_twin uses one write, expected_policy_id and outside (overrides reset_clock_utc, target_calls or instruction).
 Use the exact boundary clock or operand value on the allowed side and a clock or value just outside it on the refusal side.
-Supply refusal_facts [{"table": "...", "where": {full primary key}, "fields": ["column", ...]}] with ALL decisive facts,
-including related preconditions. Provide reachable reads. The two sides share the entity, action and style.
+Supply refusal_facts [{"table": "...", "where": {full primary key}, "fields": ["column", ...]}] with the decisive existing row facts that prove the refusal.
+Provide reachable reads. The two sides share the entity, action and style.
 Only omit an operand or ID if a public read tool in tools can uniquely look it up from public facts given in instruction.
 Put every other required operand and ID, including IDs for related entities, explicitly in instruction.
 Use a human name alone only if a public read tool can uniquely resolve it.
@@ -385,9 +387,10 @@ def audit_spec_compliance(
         response = complete_packet(backend, stats.audit,
             'Independently compare each observed outcome with its policies, tool contracts, pre-state and request. '
             'Check the authorized operands, outcome, applicable refusal policy, and all durable effects. '
-            'For a refusal, identify the exact deciding policy and every table needed to check its preconditions, '
-            'even if a required table is missing from the evidence. Otherwise use null and []. '
-            'Use "ambiguous" for unclear or publicly unsolvable requests, "mismatch" for policy disagreements, '
+            'For a refusal, identify the exact deciding policy and list in required_fact_tables only tables that hold decisive facts '
+            'proving the refusal. Include an empty or absent child table only if that absence causes the refusal. '
+            'For success, use null and []. Use "ambiguous" for unclear or publicly unsolvable requests or missing decisive evidence, '
+            '"mismatch" for policy disagreements, '
             'and "pass" only when the observed outcome complies. Return an object keyed by case ID with '
             '{"verdict":"pass|mismatch|ambiguous","policy_id":null,"required_fact_tables":[],"reason":"specific explanation"} '
             'for each case. Use a POL-... string for an applicable refusal policy.',

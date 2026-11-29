@@ -14,7 +14,7 @@ from collections import Counter, defaultdict
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, replace
-from itertools import batched
+from itertools import batched, chain
 from pathlib import Path
 from threading import Lock
 from time import perf_counter
@@ -156,6 +156,18 @@ def synthesize(
     def remaining_in_domain() -> int:
         return max(0, remaining() - domain_token_floor) if domain_token_floor else remaining()
 
+    def remaining_quotas_by_bucket() -> dict[str, int]:
+        return {bucket: max(0, quota - by_bucket[bucket]) for bucket, quota in request.quotas_by_bucket.items()}
+
+    def proposal_feedback(tried_scenarios: list[dict[str, object]]) -> dict[str, object]:
+        admitted_entities = (entity for task in reversed(tasks) for entity in task.primary_entities)
+        entities = dict.fromkeys(chain(request.exclude_entities, admitted_entities))
+        return {
+            "remaining_quotas_by_bucket": remaining_quotas_by_bucket(),
+            "already_tried_scenarios": tried_scenarios[-40:],
+            "excluded_entities": list(entities)[:80],
+        }
+
     def budgeted_teacher() -> PolicyDriver:
         driver = driver_factory()
         if isinstance(driver, BudgetTeacher):
@@ -168,19 +180,21 @@ def synthesize(
                 and all(by_bucket[b] + n <= request.quotas_by_bucket.get(b, request.max_candidates)
                         for b, n in sizes.items()) and signature_fits(group, counts))
 
-    def prepare(bundle: LoadedEnvironment, seed: Path, recipe: ScenarioRecipe) -> list[GroundedRecipe]:
+    def prepare(bundle: LoadedEnvironment, seed: Path, recipe: ScenarioRecipe) -> tuple[list[GroundedRecipe], bool]:
+        """Return grounded cases and whether they pass static screening."""
+        cases: list[GroundedRecipe] = []
         try:
             cases = ground_recipe(bundle, recipe, seed_override=seed)
             for case in cases:
                 if reason := check_static(case.blueprint, bundle, seed):
                     raise GroundingError(f"static:{reason}")
-            return cases
+            return cases, True
         except (EnvironmentRuntimeError, EnvironmentContractError, SnapshotError, OSError, sqlite3.Error,
                 KeyError, ValueError, TypeError) as exc:
             if isinstance(exc, GroundingError) and exc.unobservable_policy:
                 unobservable[bundle.spec_pack.domain_id].add(exc.unobservable_policy)
             stats.rejected[f"ground:{exc}"] += 2 if recipe["kind"] in TWIN_KINDS else 1
-            return []
+            return cases, False
 
     def review(batch: list[tuple[ScenarioRecipe, list[GroundedRecipe]]]) -> list[tuple[ScenarioRecipe, list[GroundedRecipe]]]:
         if not batch:
@@ -243,9 +257,9 @@ def synthesize(
             revised["instruction"] = new
         if revised.get("outside", {}).get("instruction") == instruction:
             revised["outside"] = {**recipe["outside"], "instruction": new}
-        cases = prepare(bundle, seed, revised)
+        cases, passed_static = prepare(bundle, seed, revised)
         expected = [replace(task, instruction=new) if task.instruction == instruction else task for task in group]
-        if [case.blueprint for case in cases] != expected:
+        if not passed_static or [case.blueprint for case in cases] != expected:
             stats.rejected["clarification:changed_verifier"] += 1
             return group, reports
         if review([(revised, cases)]) and remaining_in_domain() > 0:
@@ -265,14 +279,28 @@ def synthesize(
             limit = stats.candidates + (request.max_candidates - stats.candidates) // domains_left
             context = pack_world_context(bundle, seed)
             context["quota_per_domain"] = quota_per_domain
+            tried_scenarios: list[dict[str, object]] = []
+            context.update(proposal_feedback(tried_scenarios))
             proposal_batches = propose_recipes(
                 context, request, backend, stats, remaining=remaining_in_domain, candidate_limit=limit,
             )
             try:
                 for drafts in proposal_batches:
                     batch = []
+                    summaries_by_family: dict[str, dict[str, object]] = {}
                     for recipe in drafts:
-                        if not (cases := prepare(bundle, seed, recipe)):
+                        cases, passed_static = prepare(bundle, seed, recipe)
+                        if not cases:
+                            continue
+                        summary: dict[str, object] = {
+                            "kind": recipe["kind"],
+                            "write_tools": [call["tool_name"] for call in recipe["target_calls"]],
+                            "target_table": recipe["target_entity"]["table"],
+                            "target_where": recipe["target_entity"]["where"],
+                            "status": "rejected",
+                        }
+                        tried_scenarios.append(summary)
+                        if not passed_static:
                             continue
                         group = [case.blueprint for case in cases]
                         grounded_buckets.update(task.bucket for task in group)
@@ -293,6 +321,7 @@ def synthesize(
                         else:
                             seen.add(family)
                             batch.append((recipe, cases))
+                            summaries_by_family[family] = summary
                     batch = review(batch)
                     rng.shuffle(batch)
                     for chunk in batched(batch, active):
@@ -318,6 +347,7 @@ def synthesize(
                                 by_domain.update(task.domain_id for task in group)
                                 by_bucket.update(task.bucket for task in group)
                                 counts.update(task.signature_4d for task in group)
+                                summaries_by_family[group[0].scenario_family]["status"] = "admitted"
                             else:
                                 stats.rejected["quota_signature_or_token_budget"] += len(group)
                     if progress:
@@ -326,6 +356,7 @@ def synthesize(
                               file=sys.stderr, flush=True)
                     context["admitted_by_bucket"] = dict(by_bucket)
                     context["admitted_in_domain"] = by_domain[domain]
+                    context.update(proposal_feedback(tried_scenarios))
                     if by_domain[domain] >= quota_per_domain or remaining_in_domain() <= 0:
                         break
             except APIError as exc:
@@ -342,7 +373,7 @@ def synthesize(
         "unique_4d_signatures": len(counts), "synthesis_candidates": stats.candidates,
         "proposal_drafts": stats.drafts, "proposed_candidates": stats.proposed,
         "shortfalls": {
-            "by_bucket": {b: max(0, q - by_bucket[b]) for b, q in request.quotas_by_bucket.items()},
+            "by_bucket": remaining_quotas_by_bucket(),
             "by_domain": {d: quota_per_domain - by_domain[d] for d in bundles},
         },
         "rejection_reasons": dict(stats.rejected),

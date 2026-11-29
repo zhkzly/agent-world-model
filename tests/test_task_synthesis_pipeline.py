@@ -331,7 +331,9 @@ def test_unseen_library_full_pipeline_and_replay(tmp_path: Path) -> None:
     _, prompt, _ = backend.calls[0]
     assert all(text in prompt for text in ("request.quotas_by_bucket", "m2_boundary_twin", "m1_fault_twin",
         "l2_chain", "l4_composite", "exact boundary", "uniquely", "public read tool",
-        "explicitly in instruction", "entity_id"))
+        "explicitly in instruction", "entity_id", "the decisive existing row facts that prove the refusal",
+        "Never repeat any scenario in already_tried_scenarios or reuse excluded_entities",
+        "focus only on buckets with remaining_quotas_by_bucket > 0"))
     packet = json.loads(backend.calls[0][2])
     assert packet["request"]["rng_seed"] == 2 and packet["request"]["mode"] == "targeted"
     assert packet["request"]["target_write_tools"] == list(request.target_write_tools)
@@ -339,7 +341,7 @@ def test_unseen_library_full_pipeline_and_replay(tmp_path: Path) -> None:
     assert manifest["unmetered"] is False
     assert packet["style_registers"] == list(REGISTERS)
     assert packet["tables"]["books"]["row_count"] == 12
-    assert len(packet["tables"]["books"]["sample_rows"]) == 10
+    assert len(packet["tables"]["books"]["sample_rows"]) == 12
     assert {1, 12} <= {row["copies"] for row in packet["tables"]["books"]["sample_rows"]}
     assert {"archive", "circulating"} <= {row["material"] for row in packet["tables"]["books"]["sample_rows"]}
     assert {"2026-04-01T09:30:00Z", "2026-04-03T09:30:00Z"} <= {
@@ -365,7 +367,11 @@ def test_unseen_library_full_pipeline_and_replay(tmp_path: Path) -> None:
     assert post.reset_start == pre.reset_start and post.process_spec.expected_retry_args == pre.process_spec.expected_retry_args
     denied = next(case for _, _, payload in auditor.calls for case in json.loads(payload).values() if "error_code" in case)
     assert set(denied["pre_state"]) >= {"members", "books"}
+    assert denied["pre_state"]["holds"] == []
     assert denied["error_code"] == "library.probation"
+    audit_prompt = auditor.calls[1][1]
+    assert "only tables that hold decisive facts" in audit_prompt
+    assert "only if that absence causes the refusal" in audit_prompt
     composite = tagged["l4_composite"]
     report = screen_task(composite, loaded, LibraryTeacher)
     assert report.rejection is None and report.mutations["state.skipped_subgoal.1"] and report.mutations["state.skipped_subgoal.2"]
@@ -378,6 +384,40 @@ def test_unseen_library_full_pipeline_and_replay(tmp_path: Path) -> None:
     blind = blind_case(tagged["m2_must_refuse"], loaded)
     assert set(blind) == {"policy_doc", "instruction", "reset_obs", "seed_db_rows"}
     assert set(blind["seed_db_rows"]) >= {"books", "members"}
+
+
+def test_proposal_feedback_tracks_final_outcomes_and_caps_context(tmp_path: Path) -> None:
+    loaded = library_bundle(tmp_path / "lib")
+    domain = loaded.spec_pack.domain_id
+    admitted, excluded, static_failure, teacher_failure = [renewal(i) for i in (1, 2, 6, 7)]
+    static_failure["instruction"] += ' {"loan_ref": "LOAN-06"}'
+    teacher_failure["instruction"] = renewal(8)["instruction"]
+    later_admission = renewal(8, lookup=True)
+    drafts = [admitted, excluded, static_failure, teacher_failure]
+    backend = FakeBackend([response(drafts), response([later_admission]),
+                           *[response([later_admission] * 4)] * 10, response([])])
+    request = SynthesisRequest(domain_bundles={domain: str(loaded.bundle_dir)}, max_candidates=46,
+                               quotas_by_bucket={"normal_l1_l2": 2, "m2_must_refuse": 1},
+                               exclude_entities=(f"{domain}/loans/['LOAN-02']",
+                                                 *(f"{domain}/loans/['EXCLUDED-{i}']" for i in range(78))))
+    manifest = synthesize(request, tmp_path / "out", backend=backend, auditor_backend=BlindAuditor(),
+                          driver_factory=LibraryTeacher, quota_per_domain=3)
+
+    first, second, third, *_, last = [json.loads(payload) for _, _, payload in backend.calls]
+    assert first["already_tried_scenarios"] == []
+    assert first["remaining_quotas_by_bucket"] == request.quotas_by_bucket
+    assert first["excluded_entities"] == list(request.exclude_entities)
+    assert second["already_tried_scenarios"] == [
+        {"kind": recipe["kind"], "write_tools": ["renew_copy"], "target_table": "loans",
+         "target_where": recipe["target_entity"]["where"], "status": status}
+        for recipe, status in zip(drafts, ("admitted", "rejected", "rejected", "rejected"), strict=True)
+    ]
+    assert second["remaining_quotas_by_bucket"] == {"normal_l1_l2": 1, "m2_must_refuse": 1}
+    assert second["excluded_entities"] == [*request.exclude_entities, f"{domain}/loans/['LOAN-01']"]
+    assert third["remaining_quotas_by_bucket"] == {"normal_l1_l2": 0, "m2_must_refuse": 1}
+    assert third["excluded_entities"] == [*request.exclude_entities, f"{domain}/loans/['LOAN-08']"]
+    assert last["already_tried_scenarios"] == [third["already_tried_scenarios"][-1] | {"status": "rejected"}] * 40
+    assert manifest["rejection_reasons"]["duplicate_family"] == 40
 
 
 def test_refusal_requires_both_fact_groups_and_accepts_alternative_readers(tmp_path: Path) -> None:
@@ -485,8 +525,15 @@ def test_effective_seed_is_used_by_proposal_grounding_and_verifier(tmp_path: Pat
     backup_sqlite(loaded.seed_db, seed)
     with closing(sqlite3.connect(seed)) as conn, conn:
         conn.execute("UPDATE loans SET term_days=55 WHERE loan_ref='LOAN-01'")
+        conn.executemany("INSERT INTO books VALUES (?,?,?,?)", [
+            (f"BK-{i:02}", f"Book {i:02}", "circulating", i) for i in range(13, 38)
+        ])
     context = pack_world_context(loaded, seed)
     assert 55 in {row["term_days"] for row in context["tables"]["loans"]["sample_rows"]}
+    books = context["tables"]["books"]
+    assert books["row_count"] == 37
+    assert len({row["accession"] for row in books["sample_rows"]}) == 25
+    assert {1, 37} <= {row["copies"] for row in books["sample_rows"]}
     grounded, = ground_recipe(loaded, renewal(1), seed_override=seed)
     assert grounded.blueprint.seed_digest == digest(seed) and grounded.blueprint.seed_override_path == str(seed)
     assert grounded.audit_case["observed_diff"][0]["after"]["term_days"] == 62
