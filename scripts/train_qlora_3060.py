@@ -99,6 +99,7 @@ def train(args: argparse.Namespace) -> None:
             lora_kwargs.pop("trainable_token_indices", None)
             lora_cfg = peft.LoraConfig(**lora_kwargs)
         model = peft.get_peft_model(model, lora_cfg)
+    options = None
     train_kwargs = dict(
         output_dir=str(args.out), per_device_train_batch_size=MICRO_BATCH, gradient_accumulation_steps=GRAD_ACCUM,
         optim="paged_adamw_8bit",
@@ -111,8 +112,30 @@ def train(args: argparse.Namespace) -> None:
         if "unexpected keyword argument 'warmup_ratio'" not in str(exc):
             raise
         options = transformers.TrainingArguments(**train_kwargs, warmup_steps=round(steps * warmup_ratio))
-    trainer = transformers.Trainer(model=model, args=options, train_dataset=samples,
-                                   data_collator=transformers.default_data_collator)
+    token_lr = getattr(args, "token_lr", None)
+    trainer_cls = transformers.Trainer
+    if token_lr is not None and isinstance(trainer_cls, type):
+        class TokenLRTrainer(trainer_cls):  # type: ignore[misc,valid-type]
+            def create_optimizer(self) -> Any:
+                opt: Any = getattr(self, "optimizer", None)
+                if opt is None:
+                    bnb = import_module("bitsandbytes")
+                    tok_params: list[Any] = []
+                    rest: list[Any] = []
+                    for name, param in self.model.named_parameters():
+                        if param.requires_grad:
+                            (tok_params if "trainable_tokens_delta" in name else rest).append(param)
+                    groups = [{"params": rest, "lr": self.args.learning_rate}]
+                    if tok_params:
+                        groups.append({"params": tok_params, "lr": token_lr})
+                    opt = bnb.optim.PagedAdamW8bit(groups, lr=self.args.learning_rate)
+                    self.optimizer = opt
+                return opt
+        trainer = TokenLRTrainer(model=model, args=options, train_dataset=samples,
+                                 data_collator=transformers.default_data_collator)
+    else:
+        trainer = trainer_cls(model=model, args=options, train_dataset=samples,
+                              data_collator=transformers.default_data_collator)
     trainer.train()
     torch.cuda.synchronize()
     if args.vram_smoke_test:
@@ -144,6 +167,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--base-model", default=QWEN_MODEL)
     parser.add_argument("--start-adapter", type=Path, help="Optional common Round-0 LoRA adapter.")
     parser.add_argument("--learning-rate", type=float, default=2e-4)
+    parser.add_argument("--token-lr", type=float, default=None,
+                        help="Optional higher LR for unfrozen <tool_call> token embeddings.")
     parser.add_argument("--epochs", type=int, default=1)
     parser.add_argument("--max-steps", type=int, default=None, help="Override the epoch-derived optimizer steps.")
     parser.add_argument("--warmup-ratio", type=float, default=0.05)
