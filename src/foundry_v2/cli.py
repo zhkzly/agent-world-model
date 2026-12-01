@@ -22,11 +22,15 @@ COMMANDS = {
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="foundry", description=__doc__)
-    parser.add_argument("command", choices=("verify-freeze", *COMMANDS))
+    parser.add_argument("command", choices=("verify-freeze", "serve-mcp", *COMMANDS))
     parser.add_argument("args", nargs=argparse.REMAINDER, help="Arguments for the selected command")
     args = parser.parse_args(argv)
     if args.command == "verify-freeze":
         return _verify_freeze(args.args)
+    if args.command == "serve-mcp":
+        from foundry_v2.mcp.server import main as serve_mcp
+
+        return serve_mcp(args.args)
 
     script_main: Callable[[Sequence[str]], int | None] = import_module(f"scripts.{COMMANDS[args.command]}").main
     return script_main(args.args) or 0
