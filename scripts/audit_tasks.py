@@ -20,21 +20,23 @@ from typing import Any
 from foundry_v2.env_gen.loader import LoadedEnvironment, load_generated_env
 from foundry_v2.proxy import FaultRule
 from foundry_v2.runner import DriverCall, DriverDecision, ScriptedDriver
-from foundry_v2.snapshot import WriteRule
+from foundry_v2.snapshot import WorkspaceRule, WriteRule, diff_workspace
 from foundry_v2.task_gen.blueprint import (
     BUCKETS,
     AggregateCheck,
+    OutcomeSpec,
     OutputSpec,
     ProcessSpec,
     RowMatch,
     TaskBlueprint,
+    WorkspaceMatch,
     effective_seed_path,
 )
 from foundry_v2.task_gen.diversity import (
     load_seed_rows,
     relevant_seed_rows,
 )
-from foundry_v2.task_gen.screen import screen_task
+from foundry_v2.task_gen.screen import COMPACT_CONTEXT_PROMPT, screen_task
 from foundry_v2.types import JSONObject
 
 
@@ -53,8 +55,15 @@ def read_blueprint(raw: dict[str, Any]) -> TaskBlueprint:
     process = raw["process_spec"]
     raw["process_spec"] = ProcessSpec(**{**process, **{key: tuple(process.get(key, ()))
                                          for key in ("write_tools", "read_tools", "absent_error_codes",
-                                                     "required_fact_groups", "required_fact_keys")}})
-    raw["output_spec"] = OutputSpec(**raw["output_spec"])
+                                                     "required_fact_groups", "required_fact_keys", "forbidden_writes")}})
+    output = dict(raw["output_spec"])
+    output["expected_outcomes"] = tuple(OutcomeSpec(**item) for item in output.get("expected_outcomes", ()))
+    raw["output_spec"] = OutputSpec(**output)
+    raw["allowed_workspace_writes"] = tuple(
+        WorkspaceRule(r["path_prefix"], frozenset(r["ops"])) for r in raw.get("allowed_workspace_writes", ()))
+    raw["workspace_assertions"] = tuple(
+        WorkspaceMatch(item["path"], item.get("exists", True), tuple(item.get("contains", ())))
+        for item in raw.get("workspace_assertions", ()))
     for field in ("policy_ids", "primary_entities", "tool_subgraph", "read_write_pattern"):
         raw[field] = tuple(raw[field])
     tools, pattern, mechanism, tier = raw["signature_4d"]
@@ -74,6 +83,26 @@ def replay_driver(witness: dict[str, Any]) -> ScriptedDriver:
     return ScriptedDriver(decisions, max_turns=witness["policy"]["max_turns"])
 
 
+BRIEF_SYSTEM_PREFIX = "Follow these operational policies. Ground every ID in prior tool observations."
+
+
+def brief_system_prompt(task: TaskBlueprint, bundle: LoadedEnvironment) -> str:
+    pack = bundle.spec_pack
+    clock = (task.reset_start or {}).get("clock_utc") or pack.clock_utc
+    format_text = ('Return only JSON with status ("completed" or "refused"), entity_id and policy_id '
+                   '(strings or null), and a nonempty summary. An optional summary_facts value is an object.')
+    if task.output_spec.expected_outcomes:
+        format_text += (" Include an outcomes array of objects with status, entity_id, policy_id, "
+                        "and optional item_key (string or null).")
+    return "\n".join((
+        BRIEF_SYSTEM_PREFIX,
+        "Check the state of any unconfirmed write before retrying. Reuse observations. "
+        "For a single sought record use precise filters and the smallest suitable result limit. Keep the report brief.",
+        format_text, f"{pack.domain_id} policy (clock={clock})",
+        *(f"{p.policy_id} {p.rule_text}" for p in pack.policies),
+    ))
+
+
 def blind_case(task: TaskBlueprint, bundle: LoadedEnvironment) -> dict[str, Any]:
     seed = effective_seed_path(task, bundle)
     anchors: dict[str, list[JSONObject]] = defaultdict(list)
@@ -87,16 +116,25 @@ def blind_case(task: TaskBlueprint, bundle: LoadedEnvironment) -> dict[str, Any]
                    for v in keys.values()):
                 anchors[table].append(keys)
     relevant = relevant_seed_rows(seed, bundle.primary_keys, anchors)
-    with TemporaryDirectory(prefix="foundry-blind-") as tmp:
-        with closing(bundle.env_factory(Path(tmp) / "context.db", seed_override=seed)) as env:
-            reset_obs = env.reset(task.reset_start)
     clock = (task.reset_start or {}).get("clock_utc")
-    return {"policy_doc": bundle.spec_pack.policy_text(clock if isinstance(clock, str) else None),
-            "instruction": task.instruction, "reset_obs": reset_obs, "seed_db_rows": relevant}
+    packet: dict[str, Any] = {
+        "policy_doc": bundle.spec_pack.policy_text(clock if isinstance(clock, str) else None),
+        "instruction": task.instruction, "seed_db_rows": relevant,
+    }
+    workspace = seed.with_name("seed_workspace")
+    if not workspace.is_dir() and bundle.seed_workspace is not None:
+        workspace = bundle.seed_workspace
+    with TemporaryDirectory(prefix="foundry-blind-") as tmp, closing(bundle.env_factory(Path(tmp) / "context.db", seed_override=seed)) as env:
+        packet["reset_obs"] = env.reset(task.reset_start)
+        if workspace.is_dir():
+            packet["seed_workspace_documents"] = {
+                file.path: file.after_text for file in diff_workspace(Path(tmp) / "absent", workspace)}
+    return packet
 
 
 def automated_audit(
     tasks: list[TaskBlueprint], witnesses: dict[str, dict[str, Any]], bundles: dict[str, LoadedEnvironment],
+    *, strict_public_closure: bool = False,
 ) -> dict[str, Any]:
     summary: dict[str, Counter[str]] = defaultdict(Counter)
     failures = []
@@ -107,7 +145,12 @@ def automated_audit(
         if witness is None:
             failures.append({"task_id": task.task_id, "reason": "missing_witness"})
             continue
-        result = screen_task(task, bundles[task.domain_id], partial(replay_driver, witness))
+        bundle = bundles[task.domain_id]
+        prompt = str(witness.get("system_prompt", ""))
+        result = screen_task(task, bundle, partial(replay_driver, witness),
+                             strict_public_closure=strict_public_closure,
+                             compact_context=COMPACT_CONTEXT_PROMPT in prompt,
+                             system_prompt=brief_system_prompt(task, bundle) if prompt.startswith(BRIEF_SYSTEM_PREFIX) else None)
         report["mutations"] += len(result.mutations)
         report["killed"] += sum(result.mutations.values())
         public = result.episode.to_public_view() if result.episode else {}
@@ -158,7 +201,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--rng-seed", type=int, default=0)
     parser.add_argument("--automated-only", action="store_true")
     args = parser.parse_args(argv)
-    manifest = json.loads((args.input / "synthesis_manifest.json").read_text())
+    v3 = (args.input / "v3_manifest.json").is_file()
+    manifest = json.loads((args.input / ("v3_manifest.json" if v3 else "synthesis_manifest.json")).read_text())
     bundles = {domain: load_generated_env(Path(path)) for domain, path in manifest["request"]["domain_bundles"].items()}
     for path in args.bundle or ():
         bundle = load_generated_env(path)
@@ -166,11 +210,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     tasks = [read_blueprint(doc) for doc in read_jsonl(args.input / "tasks.jsonl")]
     witnesses = {doc["task_id"]: doc for doc in read_jsonl(args.input / "teacher_episodes.jsonl")}
     args.out.mkdir(parents=True, exist_ok=True)
-    automated = automated_audit(tasks, witnesses, bundles)
+    automated = automated_audit(tasks, witnesses, bundles, strict_public_closure=v3)
     (args.out / "automated_summary.json").write_text(json.dumps(automated, indent=2) + "\n")
     if not args.automated_only:
         try:
-            sample = audit_sample(tasks, rng_seed=args.rng_seed)
+            sample = tasks if v3 else audit_sample(tasks, rng_seed=args.rng_seed)
         except ValueError as exc:
             parser.exit(2, f"{exc}\n")
         packets = [blind_case(task, bundles[task.domain_id]) for task in sample]
@@ -178,7 +222,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         (args.out / "audit_index.json").write_text(json.dumps({
             "private_answer_key": [{"line": i, "task_id": task.task_id, "bucket": task.bucket}
                                    for i, task in enumerate(sample, 1)],
-            "95_percent_interval_if_0_of_12": clopper_pearson(0, 12),
+            **({"95_percent_interval_if_0_failures": clopper_pearson(0, len(sample))} if v3 and sample else
+               {"95_percent_interval_if_0_of_12": clopper_pearson(0, 12)} if not v3 else {}),
         }, indent=2) + "\n")
     return 0 if tasks and automated["passed"] == len(tasks) else 1
 

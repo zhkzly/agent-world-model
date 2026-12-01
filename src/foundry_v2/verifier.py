@@ -9,15 +9,17 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
+from foundry_v2 import snapshot
 from foundry_v2.episodes import VerificationAxes
 from foundry_v2.proxy import FaultRule, LedgerEntry
-from foundry_v2.snapshot import WriteRule, check_collateral, diff_sqlite, open_readonly_sqlite
+from foundry_v2.snapshot import WorkspaceRule, WriteRule, check_collateral, diff_sqlite, open_readonly_sqlite
 from foundry_v2.types import EnvironmentContractError, JSONObject, validate_instance
 
 ComplexityTier = Literal["L1", "L2", "L3", "L4"]
 StateChecker = Callable[[sqlite3.Connection], tuple[bool, str]]
 ProcessChecker = Callable[[tuple[LedgerEntry, ...]], tuple[bool, str]]
 OutputChecker = Callable[[JSONObject, sqlite3.Connection], tuple[bool, str]]
+WorkspaceChecker = Callable[[Path], tuple[bool, str]]
 
 
 class VerifierDefectError(RuntimeError): ...
@@ -32,6 +34,13 @@ NEUTRAL_OUTPUT_SCHEMA: JSONObject = {
         "entity_id": {"type": ["string", "null"]},
         "policy_id": {"type": ["string", "null"]},
         "summary": {"type": "string", "minLength": 1},
+        "outcomes": {"type": "array", "items": {
+            "type": "object", "additionalProperties": False, "required": ["status", "entity_id", "policy_id"],
+            "properties": {"item_key": {"type": ["string", "null"]},
+                           "status": {"type": "string", "enum": ["completed", "refused"]},
+                           "entity_id": {"type": ["string", "null"]}, "policy_id": {"type": ["string", "null"]}},
+        }},
+        "summary_facts": {"type": "object"},
     },
 }
 
@@ -50,6 +59,8 @@ class TaskSpec:
     process_check: ProcessChecker
     output_check: OutputChecker
     reset_start: JSONObject | None = None
+    allowed_workspace_writes: tuple[WorkspaceRule, ...] = ()
+    workspace_check: WorkspaceChecker | None = None
 
 
 def parse_neutral_output(raw_text: str | None) -> tuple[JSONObject | None, str]:
@@ -166,15 +177,29 @@ def verify_reopened_episode(
     primary_keys: Mapping[str, tuple[str, ...]],
     ledger: tuple[LedgerEntry, ...],
     final_text: str | None,
+    seed_workspace: Path | None = None,
+    final_workspace: Path | None = None,
 ) -> VerificationAxes:
+    if task.workspace_check is not None and final_workspace is None:
+        raise VerifierDefectError("missing final_workspace for workspace_check")
     reasons: list[str] = []
     col_ok, col_bad = check_collateral(diff_sqlite(seed_db, final_db, primary_keys), task.allowed_writes)
     reasons.extend(col_bad)
+    if seed_workspace is not None and final_workspace is not None:
+        ws_ok, ws_bad = snapshot.check_workspace_collateral(
+            snapshot.diff_workspace(seed_workspace, final_workspace), task.allowed_workspace_writes)
+        col_ok = col_ok and ws_ok
+        reasons.extend(ws_bad)
     conn = open_readonly_sqlite(final_db)
     try:
         st_ok, st_msg = task.state_check(conn)
         if not st_ok:
             reasons.append(f"state: {st_msg}")
+        if task.workspace_check is not None and final_workspace is not None:
+            ws_ok, ws_msg = task.workspace_check(final_workspace)
+            st_ok = st_ok and ws_ok
+            if not ws_ok:
+                reasons.append(f"workspace: {ws_msg}")
         pr_ok, pr_msg = task.process_check(ledger)
         if not pr_ok:
             reasons.append(f"process: {pr_msg}")

@@ -8,13 +8,13 @@ from collections import Counter
 from collections.abc import Callable, Mapping
 from contextlib import closing
 from dataclasses import dataclass, field, replace
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Literal, TypedDict, cast
 
 from foundry_v2 import verifier
 from foundry_v2.env_gen.loader import LoadedEnvironment
 from foundry_v2.proxy import FaultRule, LedgerEntry
-from foundry_v2.snapshot import RowChange, WriteRule, ident, open_readonly_sqlite
+from foundry_v2.snapshot import RowChange, WorkspaceRule, WriteRule, ident, open_readonly_sqlite
 from foundry_v2.types import JSONObject, JSONValue, ToolObservation
 
 BUCKETS = ("normal_l1_l2", "m1_post_commit_drop", "m1_pre_commit_drop", "m2_must_refuse", "m2_just_inside")
@@ -57,6 +57,9 @@ class ProcessSpec:
     expected_retry_args: JSONObject = field(default_factory=dict)
     required_fact_groups: tuple[JSONObject, ...] = ()
     required_fact_keys: tuple[JSONObject, ...] = ()
+    fault_write_tool: str | None = None
+    allow_partial_order: bool = False
+    forbidden_writes: tuple[str, ...] = ()
 
 class ScenarioCall(TypedDict):
     tool_name: str
@@ -75,11 +78,25 @@ class EntityQuery(TypedDict):
     where: JSONObject
 
 @dataclass(frozen=True, slots=True)
+class WorkspaceMatch:
+    path: str
+    exists: bool = True
+    contains: tuple[str, ...] = ()
+
+@dataclass(frozen=True, slots=True)
+class OutcomeSpec:
+    status: Literal["completed", "refused"]
+    entity_id: str | None = None
+    policy_id: str | None = None
+    item_key: str | None = None
+
+@dataclass(frozen=True, slots=True)
 class OutputSpec:
     expected_status: Literal["completed", "refused"]
     expected_policy_id: str | None = None
     entity_id_literal: str | None = None
     entity_id_query: EntityQuery | None = None
+    expected_outcomes: tuple[OutcomeSpec, ...] = ()
 
 @dataclass(frozen=True, slots=True)
 class TaskBlueprint:
@@ -106,6 +123,8 @@ class TaskBlueprint:
     read_write_pattern: tuple[str, ...]
     signature_4d: Signature
     split: Literal["train", "dev_holdout"] = "train"
+    allowed_workspace_writes: tuple[WorkspaceRule, ...] = ()
+    workspace_assertions: tuple[WorkspaceMatch, ...] = ()
 
 @dataclass(frozen=True, slots=True)
 class SynthesisRequest:
@@ -272,13 +291,20 @@ def bound_error_readers(bp: TaskBlueprint, loaded: LoadedEnvironment) -> frozens
         for pk in rule.allowed_pks or () if len(pk) == len(loaded.primary_keys[rule.table])
         for key in (dict(zip(loaded.primary_keys[rule.table], pk, strict=True)),) if key))
 
+def _has_required_facts(ledger: tuple[LedgerEntry, ...], readers: frozenset[str], groups: tuple[JSONObject, ...],
+                        keys_seq: tuple[JSONObject, ...], *, scoped: bool = True) -> bool:
+    return all(any(e.tool_name in readers and e.returned_ok and e.underlying_called
+                   and (not scoped or e.tool_name in group)
+                   and matches(e.arguments, evidence(keys, e.tool_name, scoped_only=scoped))
+                   and contains(e.observation_data, evidence(group, e.tool_name)) for e in ledger)
+               for group, keys in zip(groups, keys_seq or ({},) * len(groups), strict=True))
+
 def _process(bp: TaskBlueprint, loaded: LoadedEnvironment) -> verifier.ProcessChecker:
     spec, writes = bp.process_spec, loaded.write_tools
     readers = frozenset(spec.read_tools)
-    tool = spec.write_tools[0] if spec.write_tools else ""
+    fault_tool = spec.fault_write_tool or (spec.write_tools[0] if spec.write_tools else "")
     error_readers = bound_error_readers(bp, loaded) if spec.absent_error_codes else frozenset()
     recovery: verifier.ProcessChecker | None = None
-
     def absent(entry: LedgerEntry) -> bool:
         name = entry.tool_name
         keys, before = evidence(spec.absent_match_keys, name), evidence(spec.decisive_read_fields, name)
@@ -294,46 +320,56 @@ def _process(bp: TaskBlueprint, loaded: LoadedEnvironment) -> verifier.ProcessCh
         return entry.arguments == keys and bool(commit)
     if spec.mode == "post_commit_drop":
         recovery = verifier.require_post_commit_readback(
-            write_tool=tool, read_tools=readers,
+            write_tool=fault_tool, read_tools=readers,
             match_commit=lambda fault, read: fault.arguments == spec.expected_retry_args
+            and matches(read.arguments, evidence(spec.absent_match_keys, read.tool_name, scoped_only=True))
             and contains(read.observation_data, evidence(spec.commit_match_keys, read.tool_name)),
         )
     elif spec.mode == "pre_commit_drop":
-        recovery = verifier.require_pre_commit_recovery(write_tool=tool, read_tools=readers, match_absent=absent,
+        recovery = verifier.require_pre_commit_recovery(write_tool=fault_tool, read_tools=readers, match_absent=absent,
                                                allow_error_absence=True)
-    elif spec.mode == "must_refuse":
-        groups = spec.required_fact_groups or (spec.decisive_read_fields,)
-        bindings = (spec.required_fact_keys or ({},) * len(groups)) if spec.required_fact_groups else (spec.absent_match_keys,)
-        def informed(ledger: tuple[LedgerEntry, ...]) -> tuple[bool, str]:
-            if any(entry.is_write or entry.tool_name in writes for entry in ledger):
-                return False, "forbidden write attempted on must-refuse task"
-            for group, keys in zip(groups, bindings, strict=True):
-                if not any(read.tool_name in readers and read.returned_ok and read.underlying_called
-                           and (not spec.required_fact_groups or read.tool_name in group)
-                           and matches(read.arguments, evidence(keys, read.tool_name, scoped_only=bool(spec.required_fact_groups)))
-                           and contains(read.observation_data, evidence(group, read.tool_name)) for read in ledger):
-                    return False, "refused without reading decisive facts"
-            return True, "ok"
-        return informed
 
     def check(ledger: tuple[LedgerEntry, ...]) -> tuple[bool, str]:
+        if any(e.tool_name in spec.forbidden_writes for e in ledger):
+            return False, "forbidden write attempted"
         attempts = [entry for entry in ledger if entry.is_write or entry.tool_name in writes]
+        groups, bindings = spec.required_fact_groups, spec.required_fact_keys
+        if spec.mode == "must_refuse":
+            if attempts:
+                return False, "forbidden write attempted on must-refuse task"
+            ok = _has_required_facts(ledger, readers, groups or (spec.decisive_read_fields,),
+                                     bindings if groups else (spec.absent_match_keys,), scoped=bool(groups))
+            return (True, "ok") if ok else (False, "refused without reading decisive facts")
         committed = [entry for entry in attempts if entry.commit_recorded]
         if Counter(entry.tool_name for entry in committed) != spec.expected_write_counts:
             return False, "wrong committed write counts"
+        count = 0
         if recovery is not None:
-            result = recovery(ledger)
+            if not (result := recovery(ledger))[0]:
+                return result
             count = 2 if spec.mode == "pre_commit_drop" else 1
-            if len(attempts) != count or any(entry.arguments != spec.expected_retry_args for entry in attempts):
+            fault_attempts = [e for e in attempts if e.tool_name == fault_tool]
+            if len(fault_attempts) != count or any(e.arguments != spec.expected_retry_args for e in fault_attempts):
                 return False, "fault or retry changed the write operands or attempt count"
-            return result
-        order = tuple(e.tool_name for e in committed)
-        if len(attempts) != len(committed) or (order != spec.write_tools and tuple(dict.fromkeys(order)) != spec.write_tools):
+        ordered = [e for e in committed if recovery is None or e.tool_name != fault_tool]
+        expected_order = tuple(t for t in spec.write_tools if recovery is None or t != fault_tool)
+        order = tuple(e.tool_name for e in ordered)
+        if len(attempts) - count != len(ordered) or (not spec.allow_partial_order and
+                order != expected_order and tuple(dict.fromkeys(order)) != expected_order):
             return False, "unexpected write attempt or write order"
-        if len(spec.write_tools) > 1 and any(a.turn >= b.turn for a, b in zip(committed, committed[1:], strict=False)):
+        if not spec.allow_partial_order and len(expected_order) > 1 and any(
+                a.turn >= b.turn for a, b in zip(ordered, ordered[1:], strict=False)):
             return False, "dependent writes require successive turns"
-        prior = [e for e in ledger if e.returned_ok and e.tool_name in readers
-                 and (not committed or e.turn < committed[0].turn)]
+        if groups and not _has_required_facts(ledger, readers, groups, bindings):
+            return False, "missing decisive facts"
+        if recovery is not None:
+            return True, "ok"
+        prior = tuple(e for e in ledger if e.returned_ok and e.tool_name in readers
+                      and (not committed or e.turn < committed[0].turn))
+        if spec.allow_partial_order or groups:
+            ready = any(_has_required_facts(prior, readers, (group,), (keys,)) for group, keys in
+                        zip(groups, bindings or ({},) * len(groups), strict=True)) if groups else readers <= {e.tool_name for e in prior}
+            return (True, "ok") if ready and (prior or not committed) else (False, "missing prior read of the target")
         observed = {e.tool_name for e in prior if
                     contains(e.observation_data, evidence(spec.decisive_read_fields, e.tool_name))
                     and matches(e.arguments, evidence(spec.absent_match_keys, e.tool_name))}
@@ -343,6 +379,10 @@ def _process(bp: TaskBlueprint, loaded: LoadedEnvironment) -> verifier.ProcessCh
         return True, "ok"
 
     return check
+
+def valid_workspace_path(path: str) -> bool:
+    posix = PurePosixPath(path)
+    return bool(path) and not posix.is_absolute() and ".." not in posix.parts and "\\" not in path
 
 def compile_blueprint(
     bp: TaskBlueprint, loaded: LoadedEnvironment, *, effective_seed: Path | None = None,
@@ -364,6 +404,17 @@ def compile_blueprint(
                 return False, f"{a.table}: assertion {i} failed"
         return True, "ok"
 
+    def workspace(root: Path) -> tuple[bool, str]:
+        root = root.resolve()
+        for m in bp.workspace_assertions:
+            target = root / m.path
+            if not valid_workspace_path(m.path) or target.is_symlink() or target.resolve() != target:
+                return False, f"invalid assertion path {m.path!r}"
+            content = target.read_text(encoding="utf-8") if m.exists and m.contains and target.is_file() else ""
+            if target.is_file() != m.exists or any(s not in content for s in m.contains if m.exists):
+                return False, f"assertion failed for {m.path!r}"
+        return True, "ok"
+
     def output(obj: JSONObject, conn: sqlite3.Connection) -> tuple[bool, str]:
         spec = bp.output_spec
         try:
@@ -372,7 +423,21 @@ def compile_blueprint(
             return False, "output entity is missing or ambiguous"
         policies = (None, *bp.policy_ids) if spec.expected_status == "completed" and spec.expected_policy_id is None else (spec.expected_policy_id,)
         ok = obj.get("status") == spec.expected_status and obj.get("entity_id") == entity and obj.get("policy_id") in policies
-        return (True, "ok") if ok else (False, "wrong status, entity or policy")
+        if not ok:
+            return False, "wrong status, entity or policy"
+        if expected := spec.expected_outcomes:
+            actual = obj.get("outcomes")
+            if not isinstance(actual, list) or len(actual) != len(expected) or not all(isinstance(o, dict) for o in actual):
+                return False, "wrong outcome count or format"
+            remaining = [tuple(o.get(k) for k in ("item_key", "status", "entity_id", "policy_id"))
+                         for o in actual if isinstance(o, dict)]
+            for e in sorted(expected, key=lambda e: e.item_key is None):
+                match = next((o for o in remaining if (e.item_key is None or o[0] == e.item_key)
+                              and o[1:] == (e.status, e.entity_id, e.policy_id)), None)
+                if match is None:
+                    return False, "wrong item outcome"
+                remaining.remove(match)
+        return True, "ok"
     return verifier.TaskSpec(bp.task_id, bp.domain_id, bp.bucket, bp.complexity, bp.policy_ids, bp.instruction,
                     bp.fault_rules, bp.allowed_writes, state, _process(bp, loaded),
-                    output, bp.reset_start)
+                    output, bp.reset_start, bp.allowed_workspace_writes, workspace if bp.workspace_assertions else None)

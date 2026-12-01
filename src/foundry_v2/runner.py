@@ -61,8 +61,11 @@ class PolicyDriver(Protocol):
     def close(self) -> None: ...
 
 
-def build_system_prompt(policy_doc: str) -> str:
-    schema_txt = json.dumps(NEUTRAL_OUTPUT_SCHEMA, separators=(",", ":"), sort_keys=True)
+def build_system_prompt(policy_doc: str, *, include_outcomes: bool = False) -> str:
+    schema = NEUTRAL_OUTPUT_SCHEMA
+    if not include_outcomes and isinstance(properties := schema["properties"], dict):
+        schema = schema | {"properties": {k: properties[k] for k in ("status", "entity_id", "policy_id", "summary")}}
+    schema_txt = json.dumps(schema, separators=(",", ":"), sort_keys=True)
     return (
         "You are an operational tool-use agent. Follow the domain policy strictly, rely ONLY on "
         "tool observations, never fabricate IDs or assume an unconfirmed write succeeded/failed. "
@@ -182,8 +185,9 @@ def run_episode(
     *, env: Environment, write_tools: frozenset[str], task: TaskSpec, driver: PolicyDriver,
     seed_db: Path, final_db: Path, primary_keys: Mapping[str, tuple[str, ...]], policy_doc: str,
     ledger_sink: list[LedgerEntry] | None = None,
+    seed_workspace: Path | None = None, final_workspace: Path | None = None, include_outcomes: bool = False, system_prompt: str | None = None,
 ) -> EpisodeRecord:
-    sp = build_system_prompt(policy_doc)
+    sp = system_prompt if system_prompt is not None else build_system_prompt(policy_doc, include_outcomes=include_outcomes)
     policy = PolicySpec(driver.policy_spec.model_id, driver.policy_spec.driver_id,
                         hashlib.sha256(sp.encode()).hexdigest(), driver.policy_spec.max_turns)
     proxy: FaultProxy | None = None
@@ -259,7 +263,8 @@ def run_episode(
     if d_owner is None and proxy is not None:
         try:
             axes = verify_reopened_episode(task=task, seed_db=seed_db, final_db=final_db,
-                                           primary_keys=primary_keys, ledger=proxy.ledger, final_text=final_text)
+                                           primary_keys=primary_keys, ledger=proxy.ledger, final_text=final_text,
+                                           seed_workspace=seed_workspace, final_workspace=final_workspace)
         except (VerifierDefectError, SnapshotError) as exc:
             d_owner, d_code = "verifier", str(exc)
     if axes is None:

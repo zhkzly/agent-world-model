@@ -386,10 +386,11 @@ def audit_spec_compliance(
     try:
         response = complete_packet(backend, stats.audit,
             'Independently compare each observed outcome with its policies, tool contracts, pre-state and request. '
-            'Check the authorized operands, outcome, applicable refusal policy, and all durable effects. '
+            'Check the authorized operands, every item outcome, applicable refusal policy, and all durable effects including files. '
             'For a refusal, identify the exact deciding policy and list in required_fact_tables only tables that hold decisive facts '
             'proving the refusal. Include an empty or absent child table only if that absence causes the refusal. '
-            'For success, use null and []. Use "ambiguous" for unclear or publicly unsolvable requests or missing decisive evidence, '
+            'Apply the same refusal reporting to a refused item in a mixed result. For success without a refusal, use null and []. '
+            'Use "ambiguous" for unclear or publicly unsolvable requests or missing decisive evidence, '
             '"mismatch" for policy disagreements, '
             'and "pass" only when the observed outcome complies. Return an object keyed by case ID with '
             '{"verdict":"pass|mismatch|ambiguous","policy_id":null,"required_fact_tables":[],"reason":"specific explanation"} '
@@ -400,7 +401,8 @@ def audit_spec_compliance(
     results = {}
     for case in cases:
         task = case.blueprint
-        expected = task.output_spec.expected_policy_id
+        expected = task.output_spec.expected_policy_id or next(
+            (o.policy_id for o in task.output_spec.expected_outcomes if o.status == "refused"), None)
         item = response.get(case_ids[task.task_id])
         if (not isinstance(item, dict) or (verdict := item.get("verdict")) not in ("pass", "mismatch", "ambiguous")
                 or not isinstance(reason := item.get("reason"), str) or not reason.strip()
