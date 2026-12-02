@@ -34,10 +34,13 @@ def test_optional_outcomes_preserve_v2_output_and_validate_v3_output() -> None:
     original = {"status": "completed", "entity_id": "record-1", "policy_id": None, "summary": "Processed."}
     completed = {"status": "completed", "entity_id": "component-1", "policy_id": None}
     refused = {"item_key": "second", "status": "refused", "entity_id": None, "policy_id": "POL-01"}
-    for payload in (original, original | {"outcomes": [completed, refused], "summary_facts": {"attempted": 2}}):
-        assert parse_neutral_output(json.dumps(payload))[0] == payload
+    extended = original | {"outcomes": [completed, refused], "summary_facts": {"attempted": 2}}
+    assert parse_neutral_output(json.dumps(original))[0] == original
+    assert parse_neutral_output(json.dumps(extended))[0] is None
+    assert parse_neutral_output(json.dumps(original | {"summary_facts": {"k": 1}}))[0] is None
+    assert parse_neutral_output(json.dumps(extended), allow_extended=True)[0] == extended
     for outcomes in ({}, [{"status": "completed"}], [refused | {"status": "unknown"}], [completed | {"extra": True}]):
-        assert parse_neutral_output(json.dumps(original | {"outcomes": outcomes}))[0] is None
+        assert parse_neutral_output(json.dumps(original | {"outcomes": outcomes}), allow_extended=True)[0] is None
 
 
 def _object_schema(*keys: str) -> dict:
@@ -125,17 +128,39 @@ def test_workspace_changes_are_verified_and_mutated_after_reopen(tmp_path: Path)
     root = episode_workspace(final)
     checks = mutation_checks(bp, loaded, task, loaded.seed_db, final, ledger, episode.final_text,
                              seed_workspace=loaded.seed_workspace, final_workspace=root)
-    assert {k for k, v in checks.items() if k.startswith("ws.") and v} == {"ws.revert.0", "ws.corrupt.0", "ws.collateral"}
+    assert {k for k, v in checks.items() if k.startswith("ws.") and v} == {
+        "ws.revert.0", "ws.corrupt.0", "ws.extra_line.0", "ws.collateral",
+    }
     kwargs = dict(task=task, seed_db=loaded.seed_db, final_db=final, primary_keys=loaded.primary_keys,
                   ledger=ledger, final_text=episode.final_text, seed_workspace=loaded.seed_workspace)
     with pytest.raises(VerifierDefectError, match="missing final_workspace"):
         verify_reopened_episode(**kwargs)
+    with pytest.raises(VerifierDefectError, match="missing seed_workspace"):
+        verify_reopened_episode(task=task, seed_db=loaded.seed_db, final_db=final, primary_keys=loaded.primary_keys,
+                                ledger=ledger, final_text=episode.final_text, final_workspace=root)
+    with pytest.raises(VerifierDefectError, match="missing seed_workspace"):
+        verify_reopened_episode(task=task, seed_db=loaded.seed_db, final_db=final, primary_keys=loaded.primary_keys,
+                                ledger=ledger, final_text=episode.final_text, seed_workspace=tmp_path / "missing_ws",
+                                final_workspace=root)
+    assert "summary_facts" in prompt
+    ext_answer = DriverDecision(final_text=json.dumps(json.loads(answer().final_text) | {"summary_facts": {"note": 1}}))
+    assert _run(bp, loaded, tmp_path / "ws_ext", [call("write_note", DOC, 1), call("reserve", ARGS, 2), ext_answer],
+                system_prompt=prompt)[3].reward == 1.0
+    appended = _run(bp, loaded, tmp_path / "ws_append",
+                    [call("write_note", {"path": DOC["path"], "body": f"Pending review.\n{DOC['body']}"}, 1),
+                     call("reserve", ARGS, 2), answer()], system_prompt=prompt)[3]
+    assert appended.reward == 0.0 and "workspace:" in " ".join(appended.axes.reasons if appended.axes else ())
     (root / "extra.md").write_text("outside scope", encoding="utf-8")
     axes = verify_reopened_episode(**kwargs, final_workspace=root)
     assert not axes.collateral_ok and axes.state_ok
+    for bad_text in (f"{DOC['body']}\nUnrequested line.\n", f"Pending review.\n{DOC['body']}", f"{DOC['body']}\nPending review."):
+        (root / DOC["path"]).write_text(bad_text, encoding="utf-8")
+        assert task.workspace_check is not None and not task.workspace_check(root)[0]
+    (root / DOC["path"]).write_bytes(b"\xff\xfe")
+    assert not task.workspace_check(root)[0]
     (root / DOC["path"]).unlink()
     (root / DOC["path"]).symlink_to(loaded.seed_workspace / DOC["path"])
-    assert task.workspace_check is not None and not task.workspace_check(root)[0]
+    assert not task.workspace_check(root)[0]
     assert read_blueprint(json.loads(json.dumps(asdict(bp), default=_json_default))) == bp
     assert blind_case(bp, loaded)["seed_workspace_documents"] == {DOC["path"]: "Pending review."}
 
@@ -292,9 +317,150 @@ def test_natural_attribute_uniqueness_uses_target_distractors_and_docs(tmp_path:
     target = {"slots": {"slot_id": "slot-1"}}
     args = (target, loaded.seed_db, loaded.primary_keys, pack, workspace)
     assert not natural_attribute_uniqueness_ok("Use Review Shelf.", *args)
+    assert not natural_attribute_uniqueness_ok("Please handle this record.", *args)
     assert natural_attribute_uniqueness_ok("Use Review Shelf in the Upper Annex.", *args)
     assert natural_attribute_uniqueness_ok("Use Review Shelf described in North Record.", *args)
     assert not natural_attribute_uniqueness_ok("Use slot-1 in Upper Annex.", *args)
+
+
+def test_premature_write_and_audit_fixes_regression(tmp_path: Path) -> None:
+    from benchmarks.clinic_ops.service import PRIMARY_KEYS, WRITE_TOOLS, ClinicOpsEnvironment, seed_clinic_db
+    from benchmarks.clinic_ops.suite import build_clinic_suite
+    from scripts import audit_tasks, eval_local_qwen
+    from scripts.audit_tasks import replay_driver
+
+    clinic_db = tmp_path / "clinic.db"
+    seed_clinic_db(clinic_db)
+    clinic_task = build_clinic_suite()[0]
+    clinic_run_db = tmp_path / "clinic_run.db"
+    res = run_episode(env=ClinicOpsEnvironment(clinic_db, clinic_run_db),
+                      write_tools=WRITE_TOOLS, task=clinic_task,
+                      driver=ScriptedDriver([DriverDecision(final_text=json.dumps({
+                          "status": "completed", "entity_id": "v-1", "policy_id": None,
+                          "summary": "Done.", "summary_facts": {"extra": True}}))]),
+                      seed_db=clinic_db, final_db=clinic_run_db, primary_keys=PRIMARY_KEYS, policy_doc="")
+    assert res.axes is not None and not res.axes.format_ok and not res.axes.output_ok
+
+    loaded = _workspace_bundle(tmp_path / "ws_bundle")
+    bp = _workspace_blueprint(loaded)
+    bp = replace(bp, process_spec=replace(bp.process_spec, allow_partial_order=True, read_tools=("get_hold",),
+        required_fact_groups=({"get_hold": {"hold_id": "hold-1", "status": "active"}}, {"get_hold": {**DENIED, "status": "active"}})))
+    bp = replace(bp, tool_subgraph=("get_hold", *sorted(bp.process_spec.expected_write_counts)))
+    premature = [call("get_hold", {"hold_id": "hold-1"}, 1), call("reserve", ARGS, 2),
+                 call("get_hold", DENIED, 3), call("write_note", DOC, 4), answer()]
+    assert _run(bp, loaded, tmp_path / "premature", premature)[3].reward == 0.0
+
+    mixed_bp = replace(bp, output_spec=replace(bp.output_spec, expected_outcomes=(
+        OutcomeSpec("completed", "hold-NEW"), OutcomeSpec("refused", "hold-2", "POL-WH-01", "two"))))
+    out = json.loads(answer().final_text) | {"outcomes": [
+        {"item_key": "one", "status": "completed", "entity_id": "hold-NEW", "policy_id": None},
+        {"item_key": "two", "status": "refused", "entity_id": "hold-2", "policy_id": "POL-WH-01"},
+    ]}
+    mixed_steps = [call("get_hold", {"hold_id": "hold-1"}, 1), call("reserve", ARGS, 2),
+                   call("get_hold", DENIED, 3), call("write_note", DOC, 4), DriverDecision(final_text=json.dumps(out))]
+    ep_dir = tmp_path / "eval_out"
+    episode_ok = list(eval_local_qwen._generated_episodes([mixed_bp], {mixed_bp.domain_id: loaded},
+        ScriptedDriver(mixed_steps), ep_dir))[0]
+    assert episode_ok.reward == 1.0 and episode_ok.disposition == "verified_success"
+
+    disk = make_bundle(tmp_path / "disk_bundle")
+    disk_bp = blueprint(disk, mode="normal_write")
+    disk_ep = list(eval_local_qwen._generated_episodes(
+        [disk_bp], {disk_bp.domain_id: disk}, ScriptedDriver([call("reserve", ARGS, 1), answer()]),
+        tmp_path / "disk_eval"))[0]
+    assert disk_ep.reward == 1.0
+    synth_dir = tmp_path / "synth"
+    synth_dir.mkdir()
+    (synth_dir / "synthesis_manifest.json").write_text(json.dumps({"request": {"domain_bundles": {
+        disk.spec_pack.domain_id: str(tmp_path / "missing_bundle_path")}}}))
+    (synth_dir / "tasks.jsonl").write_text(json.dumps(asdict(disk_bp), default=_json_default) + "\n")
+    (synth_dir / "teacher_episodes.jsonl").write_text(json.dumps(disk_ep.to_public_view()) + "\n")
+    assert audit_tasks.main(["--input", str(synth_dir), "--out", str(tmp_path / "audit_out"),
+                             "--bundle", str(disk.bundle_dir), "--automated-only"]) == 0
+    assert "summary_facts" not in brief_system_prompt(disk_bp, disk)
+    assert replay_driver(episode_ok.to_public_view()).policy_spec.max_turns == episode_ok.policy.max_turns
+
+    short_db = tmp_path / "short_pks.db"
+    with closing(sqlite3.connect(short_db)) as conn, conn:
+        conn.execute("CREATE TABLE items (item_id INTEGER PRIMARY KEY, code TEXT)")
+        conn.execute("INSERT INTO items VALUES (4711, 'X7')")
+    short_pks = {"items": ("item_id", "code")}
+    assert leaked_internal_ids("Check order 4711 and code X7 carefully.", short_db, short_pks) == {"4711", "X7"}
+    int_ep = EpisodeRecord("t", "d", "normal_l1_l2", PolicySpec("test", "test", "", 4), "x", "Inspect item.", {}, (),
+                           (PolicyTurn(1, (TurnCall("1", "write", {"id": 4711}, success_observation({})),), None),),
+                           None, None, "verified_failure", 0.0)
+    assert missing_provenance(int_ep, frozenset({"write"}), strict_public_closure=True, seed_ids=frozenset({"4711", "X7"})) == {"4711"}
+
+    from scripts import synthesize_v3_tasks as sv3
+
+    strict_dir = tmp_path / "strict_resume"
+    strict_dir.mkdir()
+    def wrap_factory(db, seed_override=None):
+        inner = loaded.env_factory(db, seed_override=seed_override)
+        return type("Wrap", (), {
+            "reset": lambda self, st=None: inner.reset(st) | {"public_note": "slot-1"},
+            "tools": lambda self: inner.tools(),
+            "invoke": lambda self, n, a: inner.invoke(n, a),
+            "close": lambda self: inner.close(),
+        })()
+
+    strict_bundle = replace(loaded, env_factory=wrap_factory)
+    ws_bp = replace(_workspace_blueprint(strict_bundle), instruction="Verify the current warehouse inspection note for hold-NEW.")
+    ws_ep = list(eval_local_qwen._generated_episodes(
+        [ws_bp], {ws_bp.domain_id: strict_bundle},
+        ScriptedDriver([call("write_note", DOC, 1), call("reserve", ARGS, 2), answer()]),
+        tmp_path / "ws_eval"))[0]
+    assert ws_ep.reward == 1.0
+    with closing(strict_bundle.env_factory(tmp_path / "witness_check.db")) as wenv:
+        w_reset = wenv.reset()
+        w_calls = [
+            {"tool_name": "write_note", "arguments": DOC, "observation": wenv.invoke("write_note", DOC)},
+            {"tool_name": "reserve", "arguments": ARGS, "observation": wenv.invoke("reserve", ARGS)},
+        ]
+    quotas = {"cross_doc_disambig_mutate": 1, "mixed_partial_refusal": 0, "mid_chain_fault_pair": 0}
+    manifest_ok = {
+        "version": "v3-discovery/1",
+        "request": {"domain_bundles": {ws_bp.domain_id: str(strict_bundle.bundle_dir)}, "quotas": quotas, "max_seq_tokens": 3750},
+        "admitted_tasks": 1, "blind_audit_passed": 1, "mutation_probes": 1, "mutation_kills": 1,
+        "public_witnesses": {ws_bp.scenario_family: {"reset_observation": w_reset, "calls": w_calls}},
+        "tasks": [{"task_id": ws_bp.task_id, "scenario_family": ws_bp.scenario_family, "pruned_tool_calls": len(ws_bp.read_write_pattern),
+                   "teacher_model": ws_ep.policy.model_id, "auditor_model": "a", "audit_reason": "clean"}],
+    }
+    (strict_dir / "tasks.jsonl").write_text(json.dumps(asdict(ws_bp), default=_json_default) + "\n")
+    (strict_dir / "teacher_episodes.jsonl").write_text(json.dumps(ws_ep.to_public_view()) + "\n")
+    (strict_dir / "v3_manifest.json").write_text(json.dumps(manifest_ok))
+    prior, _, prev_eps = sv3._previous_run(strict_dir, strict_bundle, quotas, 3750)
+    assert prior["mutation_probes"] > 1 and prior["mutation_kills"] == prior["mutation_probes"]
+    empty_cat = sv3.Catalog({}, (), frozenset(), frozenset(), {}, (), {}, {})
+    assert sv3._restore_witnesses(strict_bundle, empty_cat, [], manifest_ok, prev_eps)[ws_bp.scenario_family]["calls"] == w_calls
+    for bad_witness in (
+        {"calls": []},
+        {"reset_observation": w_reset, "calls": [w_calls[0] | {"observation": success_observation({"tampered": True})}, w_calls[1]]},
+    ):
+        with pytest.raises(ValueError, match="invalid resume public witness"):
+            sv3._restore_witnesses(strict_bundle, empty_cat, [],
+                                   manifest_ok | {"public_witnesses": {ws_bp.scenario_family: bad_witness}}, prev_eps)
+    ext_ans = json.loads(answer().final_text) | {"summary_facts": {"note": 1}}
+    ws_ext_ep = list(eval_local_qwen._generated_episodes(
+        [ws_bp], {ws_bp.domain_id: strict_bundle},
+        ScriptedDriver([call("write_note", DOC, 1), call("reserve", ARGS, 2), DriverDecision(final_text=json.dumps(ext_ans))]),
+        tmp_path / "ws_ext_eval"))[0]
+    assert ws_ext_ep.reward == 1.0
+    audit_cat = sv3.Catalog({}, (), frozenset(), frozenset(), {}, (), {t.name: t for t in strict_bundle.spec_pack.tools}, {})
+    rec = sv3.Record("holds", {"hold_id": "hold-1"}, {"hold_id": "hold-1", "status": "active"})
+    doc = sv3.Document(DOC["path"], "d", "t")
+    cell = sv3.CoverageCell(ws_bp.scenario_family, "cross_doc_disambig_mutate", rec, rec, ("write_note", "reserve"),
+                            doc, doc, ws_bp.allowed_workspace_writes[0], ws_bp.workspace_assertions[0], (rec,))
+    assert sv3._audit_evidence(strict_bundle, audit_cat, cell, ws_bp, ws_ext_ep, sv3.Exploration([], (), [], [], (), None)).audit_case["observed_output"] == ext_ans
+    for bad_manifest, bad_ep in (
+        (manifest_ok | {"tasks": [manifest_ok["tasks"][0] | {"audit_reason": "[邮箱]"}]}, ws_ep.to_public_view()),
+        (manifest_ok | {"tasks": [manifest_ok["tasks"][0] | {"teacher_model": "other"}]}, ws_ep.to_public_view()),
+        (manifest_ok, ws_ep.to_public_view() | {"final_text": json.dumps(json.loads(answer().final_text) | {"summary": "[邮箱]"})}),
+    ):
+        (strict_dir / "v3_manifest.json").write_text(json.dumps(bad_manifest))
+        (strict_dir / "teacher_episodes.jsonl").write_text(json.dumps(bad_ep) + "\n")
+        with pytest.raises(ValueError):
+            sv3._previous_run(strict_dir, strict_bundle, quotas, 3750)
 
 
 def test_synthesis_script_has_no_domain_literals() -> None:

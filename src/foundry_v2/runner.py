@@ -27,6 +27,7 @@ from foundry_v2.types import (
     is_json_object,
 )
 from foundry_v2.verifier import (
+    EXTENDED_OUTPUT_SCHEMA,
     NEUTRAL_OUTPUT_SCHEMA,
     TaskSpec,
     VerifierDefectError,
@@ -62,10 +63,7 @@ class PolicyDriver(Protocol):
 
 
 def build_system_prompt(policy_doc: str, *, include_outcomes: bool = False) -> str:
-    schema = NEUTRAL_OUTPUT_SCHEMA
-    if not include_outcomes and isinstance(properties := schema["properties"], dict):
-        schema = schema | {"properties": {k: properties[k] for k in ("status", "entity_id", "policy_id", "summary")}}
-    schema_txt = json.dumps(schema, separators=(",", ":"), sort_keys=True)
+    schema_txt = json.dumps(EXTENDED_OUTPUT_SCHEMA if include_outcomes else NEUTRAL_OUTPUT_SCHEMA, separators=(",", ":"), sort_keys=True)
     return (
         "You are an operational tool-use agent. Follow the domain policy strictly, rely ONLY on "
         "tool observations, never fabricate IDs or assume an unconfirmed write succeeded/failed. "

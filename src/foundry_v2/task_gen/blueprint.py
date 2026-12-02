@@ -298,7 +298,6 @@ def _has_required_facts(ledger: tuple[LedgerEntry, ...], readers: frozenset[str]
                    and matches(e.arguments, evidence(keys, e.tool_name, scoped_only=scoped))
                    and contains(e.observation_data, evidence(group, e.tool_name)) for e in ledger)
                for group, keys in zip(groups, keys_seq or ({},) * len(groups), strict=True))
-
 def _process(bp: TaskBlueprint, loaded: LoadedEnvironment) -> verifier.ProcessChecker:
     spec, writes = bp.process_spec, loaded.write_tools
     readers = frozenset(spec.read_tools)
@@ -360,15 +359,18 @@ def _process(bp: TaskBlueprint, loaded: LoadedEnvironment) -> verifier.ProcessCh
         if not spec.allow_partial_order and len(expected_order) > 1 and any(
                 a.turn >= b.turn for a, b in zip(ordered, ordered[1:], strict=False)):
             return False, "dependent writes require successive turns"
-        if groups and not _has_required_facts(ledger, readers, groups, bindings):
-            return False, "missing decisive facts"
+        prior = tuple(e for e in ledger if e.returned_ok and e.tool_name in readers
+                      and (not attempts or e.turn < attempts[0].turn))
+        if groups:
+            if not _has_required_facts(ledger, readers, groups, bindings) or not any(
+                    _has_required_facts(prior, readers, (g,), (k,)) for g, k in zip(groups, bindings or ({},) * len(groups), strict=True)):
+                return False, "missing decisive facts"
+            if not bp.output_spec.expected_outcomes and not _has_required_facts(prior, readers, groups, bindings):
+                return False, "missing prior decisive facts"
         if recovery is not None:
             return True, "ok"
-        prior = tuple(e for e in ledger if e.returned_ok and e.tool_name in readers
-                      and (not committed or e.turn < committed[0].turn))
-        if spec.allow_partial_order or groups:
-            ready = any(_has_required_facts(prior, readers, (group,), (keys,)) for group, keys in
-                        zip(groups, bindings or ({},) * len(groups), strict=True)) if groups else readers <= {e.tool_name for e in prior}
+        if spec.allow_partial_order:
+            ready = bool(groups) or readers <= {e.tool_name for e in prior}
             return (True, "ok") if ready and (prior or not committed) else (False, "missing prior read of the target")
         observed = {e.tool_name for e in prior if
                     contains(e.observation_data, evidence(spec.decisive_read_fields, e.tool_name))
@@ -404,14 +406,24 @@ def compile_blueprint(
                 return False, f"{a.table}: assertion {i} failed"
         return True, "ok"
 
+    def _lines(text: str) -> list[str]:
+        return [line.strip() for line in text.splitlines() if line.strip()]
     def workspace(root: Path) -> tuple[bool, str]:
         root = root.resolve()
         for m in bp.workspace_assertions:
             target = root / m.path
             if not valid_workspace_path(m.path) or target.is_symlink() or target.resolve() != target:
                 return False, f"invalid assertion path {m.path!r}"
-            content = target.read_text(encoding="utf-8") if m.exists and m.contains and target.is_file() else ""
-            if target.is_file() != m.exists or any(s not in content for s in m.contains if m.exists):
+            if target.is_file() != m.exists:
+                return False, f"assertion failed for {m.path!r}"
+            if not m.exists or not m.contains:
+                continue
+            try:
+                raw = target.read_bytes().decode("utf-8")
+            except UnicodeDecodeError:
+                return False, f"non-UTF-8 workspace file {m.path!r}"
+            req = [line for item in m.contains for line in _lines(item)]
+            if any(s not in raw for s in m.contains) or _lines(raw) != req:
                 return False, f"assertion failed for {m.path!r}"
         return True, "ok"
 
@@ -439,5 +451,5 @@ def compile_blueprint(
                 remaining.remove(match)
         return True, "ok"
     return verifier.TaskSpec(bp.task_id, bp.domain_id, bp.bucket, bp.complexity, bp.policy_ids, bp.instruction,
-                    bp.fault_rules, bp.allowed_writes, state, _process(bp, loaded),
-                    output, bp.reset_start, bp.allowed_workspace_writes, workspace if bp.workspace_assertions else None)
+                    bp.fault_rules, bp.allowed_writes, state, _process(bp, loaded), output, bp.reset_start,
+                    bp.allowed_workspace_writes, workspace if bp.workspace_assertions else None, bool(bp.output_spec.expected_outcomes or bp.workspace_assertions))

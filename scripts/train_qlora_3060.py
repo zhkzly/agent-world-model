@@ -43,8 +43,48 @@ def examples(source: Path, tokenizer: Any) -> list[dict[str, list[int]]]:
 training_examples = examples
 
 
+_MASKED_LM_HEAD_MODEL_TYPES = frozenset({"qwen2", "qwen3", "llama", "mistral"})
+
+
+def masked_causal_lm_loss(
+    model: Any,
+    inputs: dict[str, Any],
+    *,
+    num_items_in_batch: Any = None,
+    f_module: Any = None,
+) -> Any:
+    """Compute shifted cross-entropy only at supervised positions (`labels != -100`)."""
+    labels = inputs.get("labels")
+    base = model.get_base_model() if hasattr(model, "get_base_model") else model
+    cfg = getattr(base, "config", None)
+    if cfg is not None and (
+        getattr(cfg, "model_type", None) not in _MASKED_LM_HEAD_MODEL_TYPES
+        or getattr(cfg, "final_logit_softcapping", None) is not None
+        or getattr(cfg, "logit_scale", None) not in (None, 1, 1.0)
+        or getattr(cfg, "logits_scaling", None) not in (None, 1, 1.0)
+    ):
+        return None
+    backbone = getattr(base, "model", None)
+    lm_head = base.get_output_embeddings() if hasattr(base, "get_output_embeddings") else getattr(base, "lm_head", None)
+    if labels is None or backbone is None or lm_head is None:
+        return None
+    outputs = backbone(input_ids=inputs["input_ids"], attention_mask=inputs.get("attention_mask"), use_cache=False)
+    hidden = outputs.last_hidden_state[:, :-1, :]
+    shift_labels = labels[:, 1:]
+    mask = shift_labels.ne(-100)
+    valid_labels = shift_labels[mask]
+    if valid_labels.numel() == 0:
+        return hidden[..., :1].float().sum() * 0.0
+    logits = lm_head(hidden[mask]).float()
+    functional = f_module if f_module is not None else import_module("torch.nn.functional")
+    if num_items_in_batch is not None:
+        return functional.cross_entropy(logits, valid_labels, reduction="sum") / num_items_in_batch
+    return functional.cross_entropy(logits, valid_labels, reduction="mean")
+
+
 def train(args: argparse.Namespace) -> None:
     os.environ["CUDA_VISIBLE_DEVICES"] = os.environ.get("CUDA_VISIBLE_DEVICES", "0").split(",", 1)[0]
+    os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
     torch = import_module("torch")
     if not torch.cuda.is_available():
         raise RuntimeError("CUDA is required for 4-bit QLoRA training")
@@ -114,9 +154,27 @@ def train(args: argparse.Namespace) -> None:
         options = transformers.TrainingArguments(**train_kwargs, warmup_steps=round(steps * warmup_ratio))
     token_lr = getattr(args, "token_lr", None)
     trainer_cls = transformers.Trainer
-    if token_lr is not None and isinstance(trainer_cls, type):
-        class TokenLRTrainer(trainer_cls):  # type: ignore[misc,valid-type]
+    if isinstance(trainer_cls, type):
+        class FoundryTrainer(trainer_cls):  # type: ignore[misc,valid-type]
+            def compute_loss(
+                self,
+                model: Any,
+                inputs: dict[str, Any],
+                return_outputs: bool = False,
+                num_items_in_batch: Any = None,
+            ) -> Any:
+                if not return_outputs:
+                    loss = masked_causal_lm_loss(model, inputs, num_items_in_batch=num_items_in_batch)
+                    if loss is not None:
+                        return loss
+                kwargs: dict[str, Any] = {"return_outputs": return_outputs}
+                if num_items_in_batch is not None:
+                    kwargs["num_items_in_batch"] = num_items_in_batch
+                return super().compute_loss(model, inputs, **kwargs)
+
             def create_optimizer(self) -> Any:
+                if token_lr is None:
+                    return super().create_optimizer()
                 opt: Any = getattr(self, "optimizer", None)
                 if opt is None:
                     bnb = import_module("bitsandbytes")
@@ -131,7 +189,7 @@ def train(args: argparse.Namespace) -> None:
                     opt = bnb.optim.PagedAdamW8bit(groups, lr=self.args.learning_rate)
                     self.optimizer = opt
                 return opt
-        trainer = TokenLRTrainer(model=model, args=options, train_dataset=samples,
+        trainer = FoundryTrainer(model=model, args=options, train_dataset=samples,
                                  data_collator=transformers.default_data_collator)
     else:
         trainer = trainer_cls(model=model, args=options, train_dataset=samples,
@@ -139,8 +197,12 @@ def train(args: argparse.Namespace) -> None:
     trainer.train()
     torch.cuda.synchronize()
     if args.vram_smoke_test:
-        print(f"1 optimizer step at {len(samples[0]['input_ids'])} sequence tokens. "
-              f"Peak VRAM MB allocated: {torch.cuda.max_memory_allocated() / 1_000_000:.1f}")
+        reserved = torch.cuda.max_memory_reserved() / 1_000_000 if hasattr(torch.cuda, "max_memory_reserved") else 0.0
+        print(
+            f"1 optimizer step at {len(samples[0]['input_ids'])} sequence tokens. "
+            f"Peak VRAM MB allocated: {torch.cuda.max_memory_allocated() / 1_000_000:.1f}. "
+            f"Peak VRAM MB reserved: {reserved:.1f}"
+        )
     else:
         trainer.save_model()
         tokenizer.save_pretrained(args.out)

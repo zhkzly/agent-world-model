@@ -677,3 +677,92 @@ def test_replay_planner_skips_nominal_totals_with_the_same_reachable_targets(mon
     replay = [sft_group(40_000, "normal"), sft_group(20_000, "twins", "m2_just_inside")
               + sft_group(20_000, "twins", "m2_must_refuse")]
     choose_training_groups(fresh, replay, (0.6, 0.2, 0.2), 0)
+
+
+def test_masked_causal_lm_loss_selects_only_supervised_positions():
+    class FakeArray:
+        def __init__(self, data):
+            self.data = data
+
+        def __getitem__(self, item):
+            if isinstance(item, tuple):
+                if item[0] is Ellipsis:
+                    return FakeArray([[row[:1][0]] for row in self.data])
+                rows, cols = item[0], item[1]
+                assert rows == slice(None) and (len(item) == 2 or item[2] == slice(None))
+                return FakeArray([row[cols] for row in self.data])
+            if isinstance(item, FakeArray):
+                return FakeArray([v for row, mask_row in zip(self.data, item.data, strict=True)
+                                  for v, keep in zip(row, mask_row, strict=True) if keep])
+            raise TypeError(type(item))
+
+        def ne(self, value):
+            return FakeArray([[cell != value for cell in row] for row in self.data])
+
+        def numel(self):
+            return len(self.data)
+
+        def float(self):
+            self.data = [(float(v) if not isinstance(v, list) else v) for v in self.data]
+            return self
+
+        def sum(self):
+            return FakeScalar(0.0)
+
+    class FakeScalar:
+        def __init__(self, value):
+            self.value = float(value)
+
+        def __mul__(self, other):
+            return FakeScalar(self.value * float(other))
+
+        def __truediv__(self, other):
+            return FakeScalar(self.value / float(other))
+
+    seen_hidden, calls = [], []
+
+    def lm_head(masked_hidden):
+        seen_hidden.append(masked_hidden.data)
+        return FakeArray([[float(v) for v in row] for row in masked_hidden.data])
+
+    def backbone(*, input_ids, attention_mask=None, use_cache=False):
+        assert not use_cache and attention_mask == [[1, 1, 1, 1]]
+        return SimpleNamespace(last_hidden_state=FakeArray([[[10, 11], [20, 21], [30, 31], [40, 41]]]))
+
+    class FakeFunctional:
+        def cross_entropy(self, logits, labels, *, reduction):
+            calls.append((logits.data, labels.data, reduction))
+            return FakeScalar(sum(labels.data))
+
+    base = SimpleNamespace(model=backbone, get_output_embeddings=lambda: lm_head)
+    peft_model = SimpleNamespace(get_base_model=lambda: base)
+    inputs = {"input_ids": [[1, 2, 3, 4]], "attention_mask": [[1, 1, 1, 1]], "labels": [[-100, -100, 5, 8]]}
+    wrapped_inputs = {**inputs, "labels": FakeArray(inputs["labels"])}
+    mean_loss = train_qlora_3060.masked_causal_lm_loss(peft_model, wrapped_inputs, f_module=FakeFunctional())
+    scaled_loss = train_qlora_3060.masked_causal_lm_loss(
+        peft_model, wrapped_inputs, num_items_in_batch=4, f_module=FakeFunctional(),
+    )
+    assert seen_hidden == [[[20, 21], [30, 31]], [[20, 21], [30, 31]]]
+    assert calls == [
+        ([[20.0, 21.0], [30.0, 31.0]], [5, 8], "mean"),
+        ([[20.0, 21.0], [30.0, 31.0]], [5, 8], "sum"),
+    ]
+    assert mean_loss.value == pytest.approx(13.0)
+    assert scaled_loss.value == pytest.approx(13.0 / 4)
+    empty = {**inputs, "labels": FakeArray([[-100, -100, -100, -100]])}
+    assert train_qlora_3060.masked_causal_lm_loss(peft_model, empty, f_module=FakeFunctional()).value == 0.0
+    qwen_cfg = SimpleNamespace(get_base_model=lambda: SimpleNamespace(
+        model=backbone, get_output_embeddings=lambda: lm_head, config=SimpleNamespace(model_type="qwen2")))
+    assert train_qlora_3060.masked_causal_lm_loss(qwen_cfg, wrapped_inputs, f_module=FakeFunctional()).value == pytest.approx(13.0)
+    softcap = SimpleNamespace(get_base_model=lambda: SimpleNamespace(
+        model=backbone, get_output_embeddings=lambda: lm_head, config=SimpleNamespace(model_type="qwen2", final_logit_softcapping=30.0)))
+    assert train_qlora_3060.masked_causal_lm_loss(softcap, wrapped_inputs, f_module=FakeFunctional()) is None
+    scaled_cfg = SimpleNamespace(get_base_model=lambda: SimpleNamespace(
+        model=backbone, get_output_embeddings=lambda: lm_head, config=SimpleNamespace(model_type="qwen2", logit_scale=2.0)))
+    assert train_qlora_3060.masked_causal_lm_loss(scaled_cfg, wrapped_inputs, f_module=FakeFunctional()) is None
+    granite_cfg = SimpleNamespace(get_base_model=lambda: SimpleNamespace(
+        model=backbone, get_output_embeddings=lambda: lm_head, config=SimpleNamespace(model_type="granite", logits_scaling=2.0)))
+    assert train_qlora_3060.masked_causal_lm_loss(granite_cfg, wrapped_inputs, f_module=FakeFunctional()) is None
+    unknown_cfg = SimpleNamespace(get_base_model=lambda: SimpleNamespace(
+        model=backbone, get_output_embeddings=lambda: lm_head, config=SimpleNamespace(model_type="unknown_arch")))
+    assert train_qlora_3060.masked_causal_lm_loss(unknown_cfg, wrapped_inputs, f_module=FakeFunctional()) is None

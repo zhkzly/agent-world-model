@@ -34,6 +34,12 @@ NEUTRAL_OUTPUT_SCHEMA: JSONObject = {
         "entity_id": {"type": ["string", "null"]},
         "policy_id": {"type": ["string", "null"]},
         "summary": {"type": "string", "minLength": 1},
+    },
+}
+EXTENDED_OUTPUT_SCHEMA: JSONObject = {
+    **NEUTRAL_OUTPUT_SCHEMA,
+    "properties": {
+        **dict(NEUTRAL_OUTPUT_SCHEMA["properties"]),  # type: ignore[arg-type]
         "outcomes": {"type": "array", "items": {
             "type": "object", "additionalProperties": False, "required": ["status", "entity_id", "policy_id"],
             "properties": {"item_key": {"type": ["string", "null"]},
@@ -61,9 +67,10 @@ class TaskSpec:
     reset_start: JSONObject | None = None
     allowed_workspace_writes: tuple[WorkspaceRule, ...] = ()
     workspace_check: WorkspaceChecker | None = None
+    allow_extended_output: bool = False
 
 
-def parse_neutral_output(raw_text: str | None) -> tuple[JSONObject | None, str]:
+def parse_neutral_output(raw_text: str | None, *, allow_extended: bool = False) -> tuple[JSONObject | None, str]:
     if not raw_text or not raw_text.strip():
         return None, "empty final output"
     text = raw_text.strip()
@@ -76,7 +83,7 @@ def parse_neutral_output(raw_text: str | None) -> tuple[JSONObject | None, str]:
     except json.JSONDecodeError as exc:
         return None, f"invalid JSON: {exc.msg}"
     try:
-        validate_instance(parsed, NEUTRAL_OUTPUT_SCHEMA, role="final_output")
+        validate_instance(parsed, EXTENDED_OUTPUT_SCHEMA if allow_extended else NEUTRAL_OUTPUT_SCHEMA, role="final_output")
     except EnvironmentContractError as exc:
         return None, str(exc)
     return parsed, "ok"
@@ -180,8 +187,9 @@ def verify_reopened_episode(
     seed_workspace: Path | None = None,
     final_workspace: Path | None = None,
 ) -> VerificationAxes:
-    if task.workspace_check is not None and final_workspace is None:
-        raise VerifierDefectError("missing final_workspace for workspace_check")
+    if task.workspace_check is not None and (not (seed_workspace and seed_workspace.is_dir()) or not (final_workspace and final_workspace.is_dir())):
+        missing = "seed_workspace" if not (seed_workspace and seed_workspace.is_dir()) else "final_workspace"
+        raise VerifierDefectError(f"missing {missing} for workspace_check")
     reasons: list[str] = []
     col_ok, col_bad = check_collateral(diff_sqlite(seed_db, final_db, primary_keys), task.allowed_writes)
     reasons.extend(col_bad)
@@ -203,7 +211,7 @@ def verify_reopened_episode(
         pr_ok, pr_msg = task.process_check(ledger)
         if not pr_ok:
             reasons.append(f"process: {pr_msg}")
-        parsed, p_msg = parse_neutral_output(final_text)
+        parsed, p_msg = parse_neutral_output(final_text, allow_extended=task.allow_extended_output)
         fmt_ok = parsed is not None
         if parsed is None:
             out_ok = False

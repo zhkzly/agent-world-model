@@ -111,6 +111,8 @@ def _ids(value: JSONValue, key: str = "", *, include: frozenset[str] = frozenset
     elif isinstance(value, list):
         for field in value:
             yield from _ids(field, key, include=include)
+    elif isinstance(value, int) and not isinstance(value, bool) and str(value) in include:
+        yield str(value)
     elif isinstance(value, str) and (value in include or len(value) >= 4 and (
         key.endswith(("_id", "_ids", "_key", "_code")) or key in {"id", "pk", "key"}
         or (key not in {"body", "note", "reason", "comment", "message", "description"}
@@ -120,8 +122,8 @@ def _ids(value: JSONValue, key: str = "", *, include: frozenset[str] = frozenset
 
 def seed_id_values(seed_db: Path, primary_keys: Mapping[str, tuple[str, ...]]) -> frozenset[str]:
     with closing(open_readonly_sqlite(seed_db)) as conn:
-        return frozenset(v for t, ks in primary_keys.items() for row in blueprint.rows(conn, t, {}, ", ".join(map(ident, ks)))
-                         for v in row if isinstance(v, str) and len(v) >= 4)
+        return frozenset(str(v) for t, ks in primary_keys.items() for row in blueprint.rows(conn, t, {}, ", ".join(map(ident, ks)))
+                         for v in row if isinstance(v, (str, int)) and not isinstance(v, bool) and len(str(v)) >= 2)
 
 def _visible(token: str, text: str) -> bool:
     return re.search(rf"(?<![\w-]){re.escape(token)}(?![\w-])", text) is not None
@@ -245,6 +247,8 @@ def mutation_checks(
                 if wc.after_text is not None and task.workspace_check is not None:
                     (clone() / wc.path).write_text("__corrupted__", encoding="utf-8")
                     results[f"ws.corrupt.{i}"] = not task.workspace_check(mutant_ws)[0]
+                    (clone() / wc.path).write_text(wc.after_text + "\nUnrequested extra line.", encoding="utf-8")
+                    results[f"ws.extra_line.{i}"] = not task.workspace_check(mutant_ws)[0]
             path = clone() / "__unauthorized__" / "mutant.txt"
             path.parent.mkdir(exist_ok=True)
             path.write_text("__unauthorized__", encoding="utf-8")
@@ -259,7 +263,7 @@ def mutation_checks(
                     replayed = all(env.invoke(e.tool_name, e.arguments)["ok"] for e in committed[:k])
                 ws_missing = task.workspace_check is not None and not task.workspace_check(episode_workspace(prefix))[0]
                 results[f"state.skipped_subgoal.{k}"] = replayed and (state(prefix) or ws_missing)
-        parsed, _ = parse_neutral_output(final_text)
+        parsed, _ = parse_neutral_output(final_text, allow_extended=task.allow_extended_output)
         if parsed:
             for field, wrong in (("status", "refused" if parsed["status"] == "completed" else "completed"),
                                  ("entity_id", "__wrong_entity__"), ("policy_id", "__wrong_policy__")):

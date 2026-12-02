@@ -90,7 +90,9 @@ def brief_system_prompt(task: TaskBlueprint, bundle: LoadedEnvironment) -> str:
     pack = bundle.spec_pack
     clock = (task.reset_start or {}).get("clock_utc") or pack.clock_utc
     format_text = ('Return only JSON with status ("completed" or "refused"), entity_id and policy_id '
-                   '(strings or null), and a nonempty summary. An optional summary_facts value is an object.')
+                   '(strings or null), and a nonempty summary.')
+    if task.output_spec.expected_outcomes or task.workspace_assertions:
+        format_text += " An optional summary_facts value is an object."
     if task.output_spec.expected_outcomes:
         format_text += (" Include an outcomes array of objects with status, entity_id, policy_id, "
                         "and optional item_key (string or null).")
@@ -203,10 +205,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     v3 = (args.input / "v3_manifest.json").is_file()
     manifest = json.loads((args.input / ("v3_manifest.json" if v3 else "synthesis_manifest.json")).read_text())
-    bundles = {domain: load_generated_env(Path(path)) for domain, path in manifest["request"]["domain_bundles"].items()}
+    bundles: dict[str, LoadedEnvironment] = {}
     for path in args.bundle or ():
         bundle = load_generated_env(path)
         bundles[bundle.spec_pack.domain_id] = bundle
+    for domain, path in manifest["request"]["domain_bundles"].items():
+        if domain not in bundles:
+            bundles[domain] = load_generated_env(Path(path))
     tasks = [read_blueprint(doc) for doc in read_jsonl(args.input / "tasks.jsonl")]
     witnesses = {doc["task_id"]: doc for doc in read_jsonl(args.input / "teacher_episodes.jsonl")}
     args.out.mkdir(parents=True, exist_ok=True)

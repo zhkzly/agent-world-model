@@ -27,7 +27,7 @@ from scripts.synthesize_tasks import BudgetTeacher, TeacherMeter, synthesize
 from scripts.train_qlora_3060 import GRAD_ACCUM, MICRO_BATCH
 
 from foundry_v2.env_gen.backend import DEFAULT_MODEL, CodeGenBackend, CodeGenResponse, FakeBackend, OpenAIJSONBackend
-from foundry_v2.env_gen.loader import load_generated_env
+from foundry_v2.env_gen.loader import episode_workspace, load_generated_env
 from foundry_v2.episodes import TurnCall
 from foundry_v2.rsi import check_budget_match, compile_matched_requests, diagnose_episodes, parse_prescription
 from foundry_v2.rsi.dataset import QWEN_MODEL, SFTGroup, loss_tokens, prepare_sft, select_sft_groups, write_sft
@@ -97,11 +97,15 @@ def evaluate_dev(tasks: list[Row], bundles: dict[str, str], args: argparse.Names
                 driver = OpenAIChatDriver(model_id=args.student_model, base_url=args.base_url,
                                           api_key=os.environ["OPENAI_API_KEY"])
             final = Path(temp) / f"{index}.db"
+            seed_ws = seed.with_name("seed_workspace") if seed.with_name("seed_workspace").is_dir() else bundle.seed_workspace
+            final_ws = episode_workspace(final) if seed_ws is not None else None
             reset_clock = cast(str | None, (task.reset_start or {}).get("clock_utc"))
             episode = run_episode(env=bundle.env_factory(final, seed_override=seed), write_tools=bundle.write_tools,
                                   task=compile_blueprint(task, bundle, effective_seed=seed), driver=driver,
                                   seed_db=seed, final_db=final, primary_keys=bundle.primary_keys,
-                                  policy_doc=bundle.spec_pack.policy_text(reset_clock))
+                                  policy_doc=bundle.spec_pack.policy_text(reset_clock),
+                                  seed_workspace=seed_ws, final_workspace=final_ws,
+                                  include_outcomes=bool(task.output_spec.expected_outcomes))
             episodes.append(episode.to_public_view())
     args.out.mkdir(parents=True, exist_ok=True)
     (args.out / "dev_episodes.jsonl").write_text("".join(json.dumps(ep, ensure_ascii=False) + "\n" for ep in episodes))

@@ -64,6 +64,7 @@ type Goal = Callable[[Environment, tuple[LedgerEntry, ...], Path, Path, Path | N
 type Archetype = Literal["cross_doc_disambig_mutate", "mixed_partial_refusal", "mid_chain_fault_pair"]
 ARCHETYPES: tuple[Archetype, ...] = ("cross_doc_disambig_mutate", "mixed_partial_refusal", "mid_chain_fault_pair")
 QWEN_MODEL = "Qwen/Qwen2.5-Coder-3B-Instruct"
+_REDACTED = re.compile(r"\[[\u4e00-\u9fff]+\]")
 
 
 def _wire(value: object) -> str:
@@ -304,8 +305,8 @@ def natural_attribute_uniqueness_ok(instruction: str, target_pk_map: Mapping[str
                 return False
             shared = [key for key in entities[table].natural_keys if target[key] is not None and
                       _mentioned(target[key], instruction)]
-            others = [row for raw_row in bp.rows(conn, table, {}) if not bp.matches(row := dict(raw_row), keys)
-                      and any(row[k] == target[k] for k in shared)]
+            all_rows = [dict(raw_row) for raw_row in bp.rows(conn, table, {}) if not bp.matches(dict(raw_row), keys)]
+            others = [row for row in all_rows if any(row[k] == target[k] for k in shared)] if shared else all_rows
             if not others:
                 continue
             distinguishing = [value for key in target.keys() if key not in keys
@@ -977,7 +978,7 @@ def _synthesize_instruction(bundle: LoadedEnvironment, catalog: Catalog, cell: C
     obligations = {
         ARCHETYPES[0]: "Confirm the identity shared by the two documents and make both requested updates for that matched record.",
         ARCHETYPES[1]: "Apply the same requested change independently to both dated records whenever policy allows. "
-                       "Keep any ineligible record untouched, and log that the review was processed in the destination document.",
+                       "Keep any ineligible record untouched, and replace the destination document's contents with only the exact provided line.",
         ARCHETYPES[2]: "State explicitly that the event has happened and its completion is confirmed by the person making the request. "
                        "Ask to register the event and record its completion for the one record selected by the exact timestamp.",
     }[cell.archetype]
@@ -986,7 +987,7 @@ def _synthesize_instruction(bundle: LoadedEnvironment, catalog: Catalog, cell: C
         "The source and destination identifiers identify workspace records. Say to consult the source to confirm identity. "
         "If dates are supplied state that the source is for identity and the request covers only the precise supplied timestamps. "
         "Do not infer any target, product, history, or business action from either filename. Do not add any product or item name "
-        "for a dated record. Say to update the destination with the exact line provided. Keep separate literal values attached "
+        "for a dated record. Say to replace the destination file's contents with only the exact line provided. Keep separate literal values attached "
         "to the intended operations. Do not say what decision policy will require. Use human business language and make "
         "no references to tools, data tables, algorithms, steps for finding records, or JSON. "
         "Ask for the main record's reference and a brief confirmation. For a two-document identity update explicitly "
@@ -1091,9 +1092,11 @@ def _audit_evidence(bundle: LoadedEnvironment, catalog: Catalog, cell: CoverageC
          "turn": entry.turn, "error": entry.returned_error_code, "write_committed": entry.commit_recorded}
         for entry in ledger
     ]
-    if "[密钥]" in _wire(obs_trace):
+    if _REDACTED.search(_wire(obs_trace)):
         raise ValueError("gateway redaction in blind episode")
-    parsed, _ = parse_neutral_output(episode.final_text)
+    parsed, _ = parse_neutral_output(
+        episode.final_text, allow_extended=bool(task.output_spec.expected_outcomes or task.workspace_assertions)
+    )
     packet: dict[str, object] = {
         "instruction": task.instruction, "reset_observation": reset, "policy_doc": bundle.spec_pack.policy_text(),
         "write_contracts": [asdict(catalog.tool_map[name]) for name in cell.actions],
@@ -1147,6 +1150,8 @@ def _attempt_cell(bundle: LoadedEnvironment, catalog: Catalog, cell: CoverageCel
             raise ValueError(f"non-long-horizon public witness ({len(witness)} calls)")
         stage = "instruction"
         instruction = _synthesize_instruction(bundle, catalog, cell, prior, literals, witness, proposer, usage)
+        if _REDACTED.search(instruction):
+            raise ValueError("gateway redaction in instruction")
         stage = "teacher"
         tasks = _compile_cell(bundle, catalog, cell, exploration, witness, snapshot, instruction)
         episodes, mutations = [], 0
@@ -1161,12 +1166,14 @@ def _attempt_cell(bundle: LoadedEnvironment, catalog: Catalog, cell: CoverageCel
             if result.rejection or episode is None or episode.policy.max_turns > 16 or episode.tool_parse_errors:
                 explanation = result.rejection or "invalid blind episode"
                 if episode is not None:
-                    if "[密钥]" in _wire(episode.to_public_view()):
+                    if _REDACTED.search(_wire(episode.to_public_view())):
                         raise ValueError("gateway redaction in blind episode")
                     tools = [call.tool_name for turn in episode.turns for call in turn.calls]
                     survivors = [k for k, killed in result.mutations.items() if not killed]
                     explanation += f" ({task.bucket}; calls={tools}; survivors={survivors}; output={episode.final_text})"
                 raise ValueError(explanation)
+            if _REDACTED.search(_wire(episode.to_public_view())):
+                raise ValueError("gateway redaction in blind episode")
             mutations += len(result.mutations)
             episodes.append(episode)
         stage = "tokenizer"
@@ -1184,7 +1191,7 @@ def _attempt_cell(bundle: LoadedEnvironment, catalog: Catalog, cell: CoverageCel
                  for task, episode in zip(tasks, episodes, strict=True)]
         verdicts = audit_spec_compliance(cases, auditor, usage, remaining=1_000_000)
         for verdict, reason in verdicts.values():
-            if verdict != "pass" or "[密钥]" in reason:
+            if verdict != "pass" or _REDACTED.search(reason):
                 raise ValueError(f"blind audit {verdict}: {reason}")
         if verdicts.keys() != records.keys():
             raise ValueError("blind audit omitted an episode")
@@ -1211,17 +1218,25 @@ def _previous_run(out: Path, bundle: LoadedEnvironment, quotas: Mapping[str, int
     tasks = {record["task_id"]: record for record in records}
     episodes = read_jsonl(out / "teacher_episodes.jsonl")
     domain = bundle.spec_pack.domain_id
+    ep_by_id = {row["task_id"]: row for row in episodes}
     if (prior["version"] != "v3-discovery/1" or prior["request"]["quotas"] != quotas
             or prior["request"]["max_seq_tokens"] != max_seq_tokens or len(tasks) != len(records)
             or prior["admitted_tasks"] != prior["blind_audit_passed"] or prior["admitted_tasks"] != len(tasks)
-            or set(tasks) != {row["task_id"] for row in episodes} or set(tasks) != {row["task_id"] for row in prior["tasks"]}
+            or set(tasks) != ep_by_id.keys() or set(tasks) != {row["task_id"] for row in prior["tasks"]}
             or any(record["domain_id"] != domain or record["seed_digest"] != bp.digest(bundle.seed_db)
-                   or record["bundle_digest"] != bp.bundle_digest(bundle) for record in records)):
+                   or record["bundle_digest"] != bp.bundle_digest(bundle)
+                   or _REDACTED.search(record["instruction"]) for record in records)
+            or any(_REDACTED.search(_wire(ep)) for ep in episodes)
+            or any(_REDACTED.search(str(row.get("audit_reason", "")))
+                   or (row.get("teacher_model") not in {None, ep_by_id[row["task_id"]]["policy"]["model_id"]})
+                   for row in prior["tasks"])):
         raise ValueError("resume artifacts do not match the exact bundle, evidence, or admission configuration")
-    replay = automated_audit(list(map(read_blueprint, records)), {row["task_id"]: row for row in episodes},
+    replay = automated_audit(list(map(read_blueprint, records)), ep_by_id,
                              {domain: bundle}, strict_public_closure=True)
     if replay["passed"] != len(tasks):
         raise ValueError(f"resume replay failed: {replay['failures']}")
+    replay_mutations = sum(bucket["mutations"] for bucket in replay["by_bucket"].values())
+    prior = dict(prior) | {"mutation_probes": replay_mutations, "mutation_kills": replay_mutations}
     return prior, tasks, episodes
 
 
@@ -1236,9 +1251,33 @@ def _restore_witnesses(bundle: LoadedEnvironment, catalog: Catalog, cells: Seque
     witnesses = dict(prior.get("public_witnesses", {}))
     by_family = {cell.family: cell for cell in cells}
     by_task = {episode["task_id"]: episode for episode in episodes}
+    checked: set[str] = set()
     for entry in prior.get("tasks", []):
         family = entry["scenario_family"]
         if family in witnesses:
+            saved = witnesses[family]
+            calls = saved.get("calls") if isinstance(saved, dict) else None
+            if (not isinstance(calls, list) or not calls or len(calls) != entry["pruned_tool_calls"]
+                    or _REDACTED.search(_wire(saved))):
+                raise ValueError(f"invalid resume public witness for {family}")
+            if family not in checked:
+                with (
+                    TemporaryDirectory(prefix="foundry-v3-witness-") as tmp,
+                    closing(ValidatedEnvironment(bundle.env_factory(Path(tmp) / "witness.db"))) as env,
+                ):
+                    if env.reset() != saved.get("reset_observation"):
+                        raise ValueError(f"invalid resume public witness for {family}")
+                    writes: list[str] = []
+                    for step in calls:
+                        if (not isinstance(step, dict) or not isinstance(tool_name := step.get("tool_name"), str)
+                                or not isinstance(args := step.get("arguments"), dict)
+                                or env.invoke(tool_name, args) != step.get("observation")):
+                            raise ValueError(f"invalid resume public witness for {family}")
+                        if tool_name in bundle.write_tools:
+                            writes.append(tool_name)
+                    if family in by_family and writes != list(by_family[family].actions):
+                        raise ValueError(f"invalid resume public witness for {family}")
+                checked.add(family)
             continue
         cell = by_family[family]
         backward = _backward_prior(catalog, cell)
@@ -1294,12 +1333,20 @@ def discover_v3_tasks(
         if sft["count"] != len(tasks) or token_counts.keys() != tasks.keys():
             raise RuntimeError("SFT export diverged from verified admission")
         cells_per_archetype = Counter(cell.archetype for cell in cells)
-        measurements = [*prior.get("tasks", []), *(
-            {"task_id": task.task_id, "scenario_family": task.scenario_family, "archetype": family.cell.archetype,
-             "raw_tool_calls": family.raw_calls, "pruned_tool_calls": len(family.witness),
-             "witness_read_write_pattern": task.read_write_pattern, "total_tokens": token_counts[task.task_id],
-             "teacher_tool_calls": sum(len(t.calls) for t in episode.turns), "audit_reason": reason}
-            for family, task, episode, reason in flat)]
+        auditor_name = getattr(auditor_backend, "model", type(auditor_backend).__name__)
+        prior_by_id = {row["task_id"]: row for row in prior.get("tasks", [])}
+        ep_by_id = {row["task_id"]: row for row in previous_episodes}
+        measurements = [
+            *(row | {"teacher_model": row.get("teacher_model") or ep_by_id[row["task_id"]]["policy"]["model_id"],
+                     "auditor_model": row.get("auditor_model") or prior.get("request", {}).get("auditor_model")}
+              for row in prior_by_id.values()),
+            *({"task_id": task.task_id, "scenario_family": task.scenario_family, "archetype": family.cell.archetype,
+               "raw_tool_calls": family.raw_calls, "pruned_tool_calls": len(family.witness),
+               "witness_read_write_pattern": task.read_write_pattern, "total_tokens": token_counts[task.task_id],
+               "teacher_tool_calls": sum(len(t.calls) for t in episode.turns),
+               "teacher_model": episode.policy.model_id, "auditor_model": auditor_name, "audit_reason": reason}
+              for family, task, episode, reason in flat),
+        ]
         public_witnesses.update({f.cell.family: _public_witness(f.witness, f.replay) for f in admitted})
         calls = [row["pruned_tool_calls"] for row in measurements]
         rejections = [*prior.get("rejections", []), *(
@@ -1309,6 +1356,7 @@ def discover_v3_tasks(
         manifest: dict[str, Any] = {
             "version": "v3-discovery/1", "request": {"domain_bundles": {domain: str(bundle.bundle_dir)}, "quotas": quotas,
                                                    "max_candidates": max_candidates, "max_seq_tokens": max_seq_tokens,
+                                                   "auditor_model": auditor_name,
                                                    "tokenizer": getattr(token_counter, "name_or_path", type(token_counter).__name__)},
             "coverage_cells_by_archetype": dict(cells_per_archetype), "attempted_families": len(results),
             "previously_attempted_families": prior.get("attempted_families", 0) + prior.get("previously_attempted_families", 0),
