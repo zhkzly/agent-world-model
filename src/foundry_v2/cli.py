@@ -5,17 +5,19 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import sys
 from collections.abc import Callable, Sequence
 from contextlib import ExitStack, closing, redirect_stdout
 from dataclasses import replace
+from functools import partial
 from importlib import import_module
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 COMMANDS = {
     "build-env": "build_env",
-    "synthesize": "synthesize_tasks",
+    "synthesize": "v4-discover",
     "audit": "audit_tasks",
     "rsi": "run_rsi_e2e",
     "train": "train_qlora_3060",
@@ -33,7 +35,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _verify_freeze(args.args)
     if args.command == "serve-mcp":
         return _serve_mcp(args.args)
-    if args.command == "v4-discover":
+    if args.command == "v4-discover" or COMMANDS.get(args.command) == "v4-discover":
         return _v4_discover(args.args)
 
     script_main: Callable[[Sequence[str]], int | None] = import_module(f"scripts.{COMMANDS[args.command]}").main
@@ -46,8 +48,9 @@ def _v4_discover(argv: Sequence[str]) -> int:
     from foundry_v2.task_gen.pipeline import run_pipeline
     from foundry_v2.task_gen.public_env import InvocationBudget
     from foundry_v2.task_spec import SynthesisRequest
+    from foundry_v2.task_spec.screen import DriverFactory
 
-    parser = argparse.ArgumentParser(prog="foundry v4-discover", description="Discover and verify task families with zero LLM calls.")
+    parser = argparse.ArgumentParser(prog="foundry v4-discover", description="Discover verified task families, with optional live refinement.")
     parser.add_argument("--bundle", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--seed", type=int, default=0)
@@ -55,6 +58,13 @@ def _v4_discover(argv: Sequence[str]) -> int:
     parser.add_argument("--max-invocations", type=int, default=15000)
     parser.add_argument("--deficit", type=Path)
     parser.add_argument("--resume", action="store_true")
+    parser.add_argument("--live", action="store_true")
+    parser.add_argument("--model", default="gpt-6.2-sol")
+    parser.add_argument("--teacher-model")
+    parser.add_argument("--auditor-model")
+    parser.add_argument("--base-url", default=os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1"))
+    parser.add_argument("--max-llm-tokens", type=int)
+    parser.add_argument("--cache-dir", type=Path)
     args = parser.parse_args(argv)
     loaded = load_generated_env(args.bundle)
     domain = loaded.spec_pack.domain_id
@@ -65,9 +75,23 @@ def _v4_discover(argv: Sequence[str]) -> int:
         request = replace(request, mode="targeted", quotas_by_bucket=deficit.quotas_by_bucket,
                           target_mechanisms=deficit.target_mechanisms, target_policies=deficit.target_policies,
                           target_write_tools=deficit.target_write_tools)
+    verbalizer = auditor = None
+    teacher: DriverFactory | None = None
+    if args.live:
+        from foundry_v2.env_gen.backend import OpenAIJSONBackend
+        from foundry_v2.task_gen.verbalize import BudgetTeacher
+
+        if not (key := os.getenv("OPENAI_API_KEY")):
+            parser.error("OPENAI_API_KEY is required with --live")
+        route = {"base_url": args.base_url, "api_key": key}
+        verbalizer = OpenAIJSONBackend(args.model, **route)
+        teacher = partial(BudgetTeacher, model_id=args.teacher_model or args.model, **route)
+        auditor = OpenAIJSONBackend(args.auditor_model or args.model, **route)
     print(json.dumps(run_pipeline(loaded, args.out, request, budget=InvocationBudget(args.max_invocations),
                                   limit=args.max_families, resume=args.resume,
-                                  weights=deficit.bd_feature_weights if deficit else None), sort_keys=True))
+                                  weights=deficit.bd_feature_weights if deficit else None, cache_dir=args.cache_dir,
+                                  max_llm_tokens=args.max_llm_tokens, verbalizer_backend=verbalizer,
+                                  teacher_factory=teacher, auditor_backend=auditor), sort_keys=True))
     return 0
 
 

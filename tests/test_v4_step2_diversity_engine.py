@@ -692,8 +692,7 @@ def test_step2_architecture_and_removed_entrypoint():
     assert not (ROOT / "scripts/synthesize_v3_tasks.py").exists()
     counts, errors = audit(ROOT)
     assert errors == []
-    assert counts["task_gen"] == counts["task_gen_v4"] + counts["legacy_task_gen"]
-    assert counts["task_gen_v4"] <= 2_000 and counts["legacy_task_gen"] <= 520
+    assert counts["task_gen_discovery"] <= 2_000
     graph = Path("env_gen/mechanism_graph.py")
     for name in ("foundry_v2.task_spec", "foundry_v2.task_gen", "foundry_v2.rsi", "foundry_v2.cli", "scripts", "openai"):
         assert list(_violations(graph, f"import {name}".encode(), "env_gen"))

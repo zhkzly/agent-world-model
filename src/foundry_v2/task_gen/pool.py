@@ -93,14 +93,16 @@ class ProvenanceEntityPool:
                 yield key
         else:
             yield from (r.key for r in self.rows.values() if r.table == table and json_fields_match(r.fields, fields))
-    def argument_targets(self, call: CallStep) -> set[str]:
+    def argument_targets(self, call: CallStep, *, role: str | None = None) -> set[str]:
         args = call.arguments
         tables = next((t.mutates_tables for t in self.pack.tools if t.name == call.tool_name), ())
-        selectors = [(t, {k: args[k] for k in shape.pk}) for t, shape in self.tables.items() if set(shape.pk) <= args.keys()]
+        selectors = [(t, {k: args[k] for k in shape.pk}) for t, shape in self.tables.items() if role is None and set(shape.pk) <= args.keys()]
         for table in tables:
             shape = self.tables[table]
-            selectors.extend((table, {k: args[k] for k in index}) for index in shape.uniques if set(index) <= args.keys())
+            selectors.extend((table, {k: args[k] for k in index}) for index in shape.uniques if role is None and set(index) <= args.keys())
             for fk in shape.foreign_keys:
+                if role is not None and all(source != role for source, _ in fk.columns):
+                    continue
                 bound = {dst: args[src] for src, dst in fk.columns if src in args}
                 if len(bound) == len(fk.columns):
                     selectors.append((fk.parent, bound))

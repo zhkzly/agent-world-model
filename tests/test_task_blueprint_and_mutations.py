@@ -17,10 +17,21 @@ from foundry_v2.proxy import FaultRule, LedgerEntry
 from foundry_v2.runner import DriverCall, DriverDecision, ScriptedDriver, run_episode
 from foundry_v2.snapshot import WriteRule, backup_sqlite, open_readonly_sqlite
 from foundry_v2.spec_pack import ToolContract, save_spec_pack
-from foundry_v2.task_gen import AggregateCheck, OutputSpec, ProcessSpec, RowMatch, TaskBlueprint, compile_blueprint
-from foundry_v2.task_gen.blueprint import bundle_digest, digest
-from foundry_v2.task_gen.proposer import GroundingError, ScenarioRecipe, ground_recipe
-from foundry_v2.task_gen.screen import check_static, mutation_checks, prompt_is_clean, screen_task
+from foundry_v2.task_gen.admission import capture
+from foundry_v2.task_gen.grounding import bind_fault_recovery, obligations
+from foundry_v2.task_spec.blueprint import (
+    AggregateCheck,
+    OutputSpec,
+    ProcessSpec,
+    RowMatch,
+    TaskBlueprint,
+    bundle_digest,
+    compile_blueprint,
+    digest,
+)
+from foundry_v2.task_spec.contracts import CallStep, TurnGroup
+from foundry_v2.task_spec.replay import replay_writes
+from foundry_v2.task_spec.screen import check_static, mutation_checks, prompt_is_clean, screen_task
 from foundry_v2.types import CONTRACT_INVALID_ARGUMENTS
 from test_env_ingest_and_qualify import SEEDER, SERVICE, example_pack
 
@@ -94,6 +105,13 @@ def witness(mode: str = "pre_commit_drop") -> ScriptedDriver:
         steps.append(call("reserve", ARGS, 3))
     return ScriptedDriver([*steps, answer()])
 
+def recovery_from_mount(loaded, action, args, queries):
+    effect = capture(loaded, (TurnGroup(1, (CallStep(action, args),)),), CLOCK)
+    with closing(replay_writes(loaded, loaded.seed_db, {"clock_utc": CLOCK}, effect.ledger, lambda _: queries)) as transitions:
+        _, changes, before, after = next(transitions)
+    return bind_fault_recovery(loaded, before, after, list(changes),
+                               ProcessSpec("normal_write", (action,), expected_write_counts={action: 1}), args), effect
+
 
 @pytest.mark.parametrize("mode", ["pre_commit_drop", "post_commit_drop", "normal_write"])
 def test_public_witness_passes_all_applicable_mutations(tmp_path: Path, mode: str) -> None:
@@ -152,18 +170,12 @@ def test_not_found_at_parent_only_is_not_hold_absence(tmp_path: Path) -> None:
     with closing(sqlite3.connect(loaded.seed_db)) as conn, conn:
         conn.execute("DELETE FROM holds WHERE slot_id=?", (parent_args["slot_id"],))
     loaded = load_generated_env(tmp_path)
-    recipe = ScenarioRecipe(kind="m1_fault_twin", instruction=bp.instruction, style_register="dispatch note",
-                            reset_clock_utc=CLOCK, expected_outcome="succeed",
-                            target_entity={"table": "holds", "column": "hold_id", "where": FIND},
-                            target_calls=[{"tool_name": "reserve", "arguments": ARGS}],
-                            read_probes=[{"tool_name": "find_hold", "arguments": parent_args}])
-    post, pre = ground_recipe(loaded, recipe)
-    assert set(post.blueprint.process_spec.read_tools) == {"get_hold", "find_hold"}
-    assert pre.blueprint.process_spec.read_tools == ("get_hold",)
-    pack = replace(loaded.spec_pack, tools=tuple(t for t in loaded.spec_pack.tools if t.name != "get_hold"))
-    save_spec_pack(pack, loaded.bundle_dir / "spec_pack.json")
-    with pytest.raises(GroundingError, match="no_entity_bound_recovery"):
-        ground_recipe(load_generated_env(tmp_path), recipe)
+    parent = {"tool_name": "find_hold", "arguments": parent_args}
+    bound, _ = recovery_from_mount(loaded, "reserve", ARGS, [parent, {"tool_name": "get_hold", "arguments": FIND}])
+    post, pre = bound
+    assert set(post.read_tools) == {"get_hold", "find_hold"}
+    assert pre.read_tools == ("get_hold",)
+    assert recovery_from_mount(loaded, "reserve", ARGS, [parent])[0] is None
 
 
 def test_post_commit_release_needs_reservation_evidence(tmp_path: Path) -> None:
@@ -186,14 +198,24 @@ def test_post_commit_release_needs_reservation_evidence(tmp_path: Path) -> None:
                 conn.execute("UPDATE holds'''))
     loaded = load_generated_env(tmp_path)
     args = {"hold_id": "hold-1"}
-    recipe = ScenarioRecipe(kind="m1_fault_twin", instruction="Release hold-1 and report its ID.",
-                            style_register="dispatch note", reset_clock_utc=CLOCK, expected_outcome="succeed",
-                            target_entity={"table": "holds", "column": "hold_id", "where": args},
-                            target_calls=[{"tool_name": "release_reservation", "arguments": args}],
-                            read_probes=[{"tool_name": "get_stock", "arguments": {"slot_id": "slot-1"}}])
-    post, _ = ground_recipe(loaded, recipe)
-    assert set(post.blueprint.process_spec.read_tools) == {"find_hold", "get_hold"}
-    task = compile_blueprint(post.blueprint, loaded)
+    reads = [{"tool_name": tool, "arguments": operands}
+             for tool, operands in (("get_stock", {"slot_id": "slot-1"}), ("get_hold", args))]
+    # Both changes are durable. Bind the required read to the reservation transition.
+    action = "release_reservation"
+    effect = capture(loaded, (TurnGroup(1, (CallStep(action, args),)),), CLOCK)
+    with closing(replay_writes(loaded, loaded.seed_db, {"clock_utc": CLOCK}, effect.ledger, lambda _: reads)) as transitions:
+        _, changes, before, after = next(transitions)
+    reservation = [c for c in changes if c.table == "holds"]
+    scoped = bind_fault_recovery(loaded, before, after, reservation, ProcessSpec("normal_write", (action,)), args)
+    # A release of an existing row has a visible prior state, so its recovery uses that same ID.
+    assert scoped is not None
+    post, _ = scoped
+    assert post.read_tools == ("get_hold",)
+    rules, assertions = obligations(loaded, effect.sql)
+    bp = replace(blueprint(loaded, mode="normal_write"), process_spec=replace(post, expected_write_counts={action: 1}),
+                 fault_rules=(FaultRule(action, 1, "post_commit_drop", loaded.timeout_code, loaded.timeout_message),),
+                 allowed_writes=rules, state_assertions=assertions, output_spec=OutputSpec("completed", entity_id_literal="hold-1"))
+    task = compile_blueprint(bp, loaded)
     for read, arguments, passes in (("get_stock", {"slot_id": "slot-1"}, False), ("get_hold", args, True)):
         final = tmp_path / "final.db"
         driver = ScriptedDriver([call("release_reservation", args, 1), call(read, arguments, 2), answer("hold-1")])

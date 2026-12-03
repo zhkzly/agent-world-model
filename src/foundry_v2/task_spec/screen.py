@@ -31,6 +31,7 @@ __all__ = [
 DriverFactory = Callable[[], PolicyDriver]
 COMPACT_CONTEXT_PROMPT = "\nNarrow each lookup with precise filters and the smallest useful limit. Keep the final report brief."
 LEAK = re.compile(r'\b(?:time[ -]?out|(?:post|pre)[ -]?commit|must\s+refuse|exact\s+boundary|just\s+inside)\b'
+                  r'|\b(?:state_assertions|must_refuse|fault_mode|process_spec|expected_outcomes|allowed_writes|oracle)\b'
                   r'|\bviolates?\s+POL-|\{\s*"[^"]+"\s*:|```', re.I)
 def prompt_is_clean(instruction: str) -> bool:
     if not instruction.strip() or LEAK.search(instruction):
@@ -361,6 +362,8 @@ class ScreenResult:
     rejection: str | None = None
     episode: EpisodeRecord | None = None
     mutations: dict[str, bool] = field(default_factory=dict)
+    observed_sql: tuple[snapshot.RowChange, ...] = ()
+    observed_workspace: tuple[snapshot.WorkspaceChange, ...] = ()
     @property
     def sft_eligible(self) -> bool:
         return self.rejection is None and self.episode is not None and self.episode.max_tokens_seen <= 4096
@@ -422,7 +425,8 @@ def _grounded_summary(
         for fields in groups.values())
 
 def screen_task(bp: blueprint.TaskBlueprint, loaded: LoadedEnvironment, driver_factory: DriverFactory, *,
-                strict_public_closure: bool = False, compact_context: bool = False, system_prompt: str | None = None) -> ScreenResult:
+                strict_public_closure: bool = False, compact_context: bool = False, system_prompt: str | None = None,
+                capture_effects: bool = False) -> ScreenResult:
     episode = None
     try:
         seed = blueprint.effective_seed_path(bp, loaded)
@@ -464,6 +468,8 @@ def screen_task(bp: blueprint.TaskBlueprint, loaded: LoadedEnvironment, driver_f
                 return ScreenResult("teacher:argument_provenance", episode)
             mutations = mutation_checks(bp, loaded, task, seed, final, tuple(ledger), episode.final_text,
                                         seed_workspace=seed_ws, final_workspace=final_ws)
-            return ScreenResult(None if all(mutations.values()) else "mutation:survivor", episode, mutations)
+            return ScreenResult(None if all(mutations.values()) else "mutation:survivor", episode, mutations,
+                                diff_sqlite(seed, final, loaded.primary_keys) if capture_effects else (),
+                                snapshot.diff_workspace(seed_ws, final_ws) if capture_effects and seed_ws and final_ws else ())
     except (OSError, KeyError, ValueError, TypeError, VerifierDefectError, SnapshotError, sqlite3.Error) as exc:
         return ScreenResult(f"defect:{type(exc).__name__}:{exc}", episode)

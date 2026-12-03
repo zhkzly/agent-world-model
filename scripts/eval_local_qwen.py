@@ -37,8 +37,8 @@ from foundry_v2.rsi.dataset import QWEN_MODEL, prepare_chat_messages
 from foundry_v2.rsi.diagnose import Row, check_domains, task_index
 from foundry_v2.runner import DriverCall, DriverDecision, PolicyDriver, chat_tools, run_episode, summarize_episodes
 from foundry_v2.spec_pack import load_spec_pack
-from foundry_v2.task_gen.blueprint import TaskBlueprint, compile_blueprint, effective_seed_path
 from foundry_v2.task_spec import check_static
+from foundry_v2.task_spec.blueprint import TaskBlueprint, compile_blueprint, effective_seed_path
 from foundry_v2.task_spec.replay import run_witness
 from foundry_v2.types import JSONValue, ToolSpec, canonical_json_bytes, is_json_object
 

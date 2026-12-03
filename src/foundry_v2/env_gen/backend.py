@@ -10,9 +10,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from subprocess import run
 from time import perf_counter
-from typing import Protocol
+from typing import Any, Protocol, cast
 
-from foundry_v2.types import JSONObject
+from foundry_v2.types import JSONObject, is_json_object
 
 DEFAULT_MODEL = "gpt-6.2-sol-fast"
 
@@ -25,6 +25,7 @@ class CodeGenResponse:
     latency_s: float = 0.0
     model_id: str = ""
     metered: bool = True
+    finish_reason: str | None = None
 
 
 class CodeGenBackend(Protocol):
@@ -50,6 +51,17 @@ class Usage:
         return {"prompt": self.prompt_tokens, "completion": self.completion_tokens,
                 "total": self.prompt_tokens + self.completion_tokens}
 
+def strict_json_object(raw: str | bytes) -> JSONObject:
+    def unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        if len(doc := dict(pairs)) != len(pairs):
+            raise ValueError("duplicate JSON field")
+        return doc
+
+    result = json.loads(raw, object_pairs_hook=unique)
+    if not is_json_object(result):
+        raise ValueError("expected a finite JSON object")
+    return cast(JSONObject, result)
+
 
 def unwrap_fence(content: str, language: str) -> str:
     text = content.strip()
@@ -60,13 +72,17 @@ def unwrap_fence(content: str, language: str) -> str:
 
 class OpenAIJSONBackend:
     def __init__(
-        self, model: str = DEFAULT_MODEL, *, base_url: str | None = None, api_key: str | None = None,
+        self, model: str = DEFAULT_MODEL, *, base_url: str | None = None, api_key: str | None = None, timeout: float = 60.0,
     ) -> None:
         from openai import OpenAI
 
         self.model = model
         self.usage = Usage()
-        self._client = OpenAI(base_url=base_url, api_key=api_key)
+        self._client = OpenAI(base_url=base_url, api_key=api_key, timeout=timeout)
+
+    @property
+    def route(self) -> str:
+        return str(self._client.base_url)
 
     def _complete(self, system: str, user: str, *, as_json: bool, max_completion_tokens: int | None = None) -> CodeGenResponse:
         from openai import omit
@@ -83,9 +99,10 @@ class OpenAIJSONBackend:
         usage = response.usage
         prompt, completion = (None, None) if usage is None else (usage.prompt_tokens, usage.completion_tokens)
         return self.usage.add(CodeGenResponse(
-            unwrap_fence(content, "json" if as_json else "python|py"),
+            content if as_json else unwrap_fence(content, "python|py"),
             prompt or 0, completion or 0, perf_counter() - start, response.model or self.model,
             metered=prompt is not None and completion is not None,
+            finish_reason=getattr(response.choices[0], "finish_reason", None) if response.choices else "empty_choices",
         ))
 
     def complete_json(self, system: str, user: str, *, max_completion_tokens: int | None = None) -> CodeGenResponse:
@@ -126,7 +143,7 @@ class FakeBackend:
             return response
         return CodeGenResponse(response if isinstance(response, str) else json.dumps(response), model_id="fake")
 
-    def complete_json(self, system: str, user: str) -> CodeGenResponse:
+    def complete_json(self, system: str, user: str, *, max_completion_tokens: int | None = None) -> CodeGenResponse:
         return self._complete("json", system, user)
 
     def complete_code(self, system: str, user: str) -> CodeGenResponse:

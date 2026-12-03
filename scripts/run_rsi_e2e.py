@@ -4,45 +4,49 @@
 from __future__ import annotations
 
 import argparse
+import ast
 import json
 import math
 import os
 import sys
-from bisect import bisect_left, bisect_right
 from collections import Counter
-from collections.abc import Iterable, Iterator, Sequence
-from functools import partial, reduce
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import replace
+from functools import partial
 from importlib import import_module
-from itertools import accumulate
-from operator import mul
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Any, cast, get_args
+from typing import cast, get_args
 
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from scripts.audit_tasks import read_blueprint, read_jsonl, replay_decision
-from scripts.synthesize_tasks import BudgetTeacher, TeacherMeter, synthesize
 from scripts.train_qlora_3060 import GRAD_ACCUM, MICRO_BATCH
 
-from foundry_v2.env_gen.backend import DEFAULT_MODEL, CodeGenBackend, CodeGenResponse, FakeBackend, OpenAIJSONBackend
+from foundry_v2.env_gen.backend import CodeGenResponse, FakeBackend, OpenAIJSONBackend
 from foundry_v2.env_gen.loader import load_generated_env
 from foundry_v2.episodes import TurnCall
 from foundry_v2.openai_driver import OpenAIChatDriver
 from foundry_v2.rsi import check_budget_match, compile_matched_requests, diagnose_episodes, parse_prescription
-from foundry_v2.rsi.dataset import QWEN_MODEL, SFTGroup, loss_tokens, prepare_sft, select_sft_groups, write_sft
-from foundry_v2.rsi.diagnose import TWIN_PAIRS, Row, check_domains
+from foundry_v2.rsi.dataset import QWEN_MODEL, SFTGroup, prepare_sft, write_sft
+from foundry_v2.rsi.diagnose import Row, check_domains
+from foundry_v2.rsi.matching import ARMS, amount, mix_ok
+from foundry_v2.rsi.matching import choose_training_groups as choose_training_groups
 from foundry_v2.runner import DriverDecision, PolicyDriver, ScriptedDriver
 from foundry_v2.spec_pack import load_spec_pack
-from foundry_v2.task_gen.blueprint import MechanismTag, SynthesisRequest, compile_blueprint, digest, effective_seed_path
-from foundry_v2.task_gen.screen import DriverFactory, check_static
-from foundry_v2.task_gen.synthesizer import SynthesisUsage
+from foundry_v2.task_gen.pipeline import run_pipeline
+from foundry_v2.task_gen.verbalize import DEFAULT_MODEL, BudgetTeacher, JsonBackend
+from foundry_v2.task_spec.blueprint import (
+    MechanismTag,
+    SynthesisRequest,
+    compile_blueprint,
+    digest,
+    effective_seed_path,
+)
 from foundry_v2.task_spec.replay import run_witness
+from foundry_v2.task_spec.screen import DriverFactory, check_static
 from foundry_v2.types import JSONValue, ToolSpec
-
-MIX_TOLERANCE = 0.02
-ARMS = ("targeted", "random")
 
 
 class TapeDriver(ScriptedDriver):
@@ -109,135 +113,77 @@ def evaluate_dev(tasks: list[Row], bundles: dict[str, str], args: argparse.Names
     return episodes
 
 
-def generate(request: SynthesisRequest, args: argparse.Namespace, fixture: Row) -> Row:
-    options: dict[str, Any] = {}
-    backend: CodeGenBackend
-    auditor: CodeGenBackend
+def generate(request: SynthesisRequest, args: argparse.Namespace, fixture: Row, *,
+             weights: Mapping[str, float] | None = None) -> Row:
+    backend: JsonBackend
+    auditor: JsonBackend
     teacher: DriverFactory
     if args.dry_run_offline:
         tapes = fixture[request.mode]
-        backend = tape_backend(tapes["proposal"])
-        auditor = tape_backend(tapes["spec_audit"])
+        backend = tape_backend(tapes["verbalizer"])
+        auditor = tape_backend(tapes["blind_auditor"])
         teacher = partial(TapeDriver, fixture["teacher_episodes"], "offline-teacher", 8)
     else:
         key = os.environ["OPENAI_API_KEY"]
         backend = OpenAIJSONBackend(args.model, base_url=args.base_url, api_key=key)
         auditor = OpenAIJSONBackend(args.auditor_model or args.model, base_url=args.base_url, api_key=key)
-        stats, usage = SynthesisUsage(), Counter(prompt=0, completion=0)
-        meter = TeacherMeter(lambda: request.max_llm_tokens - stats.total_tokens - sum(usage.values()), usage)
-        teacher = partial(BudgetTeacher, meter, model_id=args.teacher_model,
+        teacher = partial(BudgetTeacher, model_id=args.teacher_model or args.model,
                           base_url=args.teacher_base_url or args.base_url, api_key=key)
-        options = {"stats": stats, "metered_teacher": usage}
-    per_domain = 2 * math.ceil(args.quota / (2 * len(request.domain_bundles)))
-    return synthesize(request, args.out / request.mode, backend=backend, auditor_backend=auditor,
-                      driver_factory=teacher, quota_per_domain=per_domain, **options)
-
-
-def amount(groups: Iterable[SFTGroup]) -> int:
-    return loss_tokens(row for group in groups for row in group)
-
-
-def reachable_tokens(groups: list[SFTGroup]) -> list[int]:
-    reachable = 1
-    for group in groups:
-        reachable |= reachable << loss_tokens(group)
-    raw = reachable.to_bytes((reachable.bit_length() + 7) // 8, "little")
-    return [8 * byte + bit for byte, value in enumerate(raw) if value for bit in range(8) if value & (1 << bit)]
-
-
-def closest(values: list[int], target: float) -> int:
-    i = bisect_left(values, target)
-    return min(values[max(0, i - 1):i + 1], key=lambda n: (abs(n - target), n))
-
-
-def mix_ok(parts: Sequence[int], mix: tuple[float, float, float]) -> bool:
-    total = sum(parts)
-    return bool(total and all(abs(tokens / total - ratio) <= MIX_TOLERANCE + 1e-12
-                              for tokens, ratio in zip(parts, mix, strict=True)))
-
-
-def mix_candidates(attainable: list[list[int]], ratios: tuple[float, ...]) -> Iterator[tuple[int, ...]]:
-    total = int(min((values[-1] / (ratio - MIX_TOLERANCE) for values, ratio in zip(attainable, ratios, strict=True)
-                     if ratio > MIX_TOLERANCE), default=0))
-    while total > 0:
-        tokens = tuple(closest(values, total * ratio) for values, ratio in zip(attainable, ratios, strict=True))
-        yield tokens
-        # Nearest choices change only at the midpoints between consecutive reachable sums.
-        switches = []
-        for values, ratio, weight in zip(attainable, ratios, tokens, strict=True):
-            i = bisect_left(values, weight)
-            if ratio and i:
-                midpoint = (values[i - 1] + weight) / 2
-                switches.append(bisect_right(range(1, total), midpoint, key=partial(mul, ratio)))
-        total = max(switches, default=0)
-
-
-def add_group_totals(previous: dict[int, int], group: SFTGroup) -> dict[int, int]:
-    """Track reachable loss-token sums as a bitset for each sample count."""
-    reachable = previous.copy()
-    weight = loss_tokens(group)
-    for count, tokens in previous.items():
-        size = count + len(group)
-        reachable[size] = reachable.get(size, 0) | (tokens << weight)
-    return reachable
-
-
-def select_at_count(groups: list[SFTGroup], tokens: int, count: int, rng_seed: int) -> list[SFTGroup]:
-    ordered = select_sft_groups(groups, amount(groups), rng_seed)
-    prefixes = list(accumulate(ordered, add_group_totals, initial={0: 1}))
-    selected = []
-    for group, previous in reversed(list(zip(ordered, prefixes[:-1], strict=True))):
-        if not previous.get(count, 0) & (1 << tokens):
-            selected.append(group)
-            tokens -= loss_tokens(group)
-            count -= len(group)
-    return selected[::-1]
-
-
-def choose_training_groups(
-    fresh: dict[str, list[SFTGroup]], replay: list[SFTGroup], mix: tuple[float, float, float], rng_seed: int,
-) -> tuple[dict[str, list[SFTGroup]], list[SFTGroup], list[SFTGroup]]:
-    normal: list[SFTGroup] = []
-    boundary: list[SFTGroup] = []
-    for group in replay:
-        tags = {row["mechanism_tag"] for row in group}
-        if tags <= {"l1_direct", "l2_chain"}:
-            normal.append(group)
-        elif len(group) == 2 and tags == set(TWIN_PAIRS[1]):
-            boundary.append(group)
-    pools = [fresh[arm] for arm in ARMS] + [normal, boundary]
-    attainable = [reachable_tokens(pool) for pool in pools]
-    left, right = (reduce(add_group_totals, pool, {0: 1}) for pool in pools[:2])
-    shared_counts = sorted(left.keys() & right.keys(), reverse=True)
-    for tokens in mix_candidates(attainable, (mix[0], *mix)):
-        a, b, n, edge = tokens
-        if (not mix_ok((a, n, edge), mix) or not mix_ok((b, n, edge), mix)
-                or abs(a - b) > MIX_TOLERANCE * max(a + n + edge, b + n + edge)):
-            continue
-        a_bit, b_bit = 1 << a, 1 << b
-        count = next((size for size in shared_counts if left[size] & a_bit and right[size] & b_bit), None)
-        if count is None:
-            continue
-        first, second, keep_normal, keep_boundary = [
-            select_sft_groups(pool, target, rng_seed, tolerance=0)
-            for pool, target in zip(pools, tokens, strict=True)]
-        # Both arms share the replay rows and accumulation. Matching fresh counts aligns partial updates.
-        if sum(map(len, first)) != sum(map(len, second)):
-            first = select_at_count(pools[0], a, count, rng_seed)
-            second = select_at_count(pools[1], b, count, rng_seed)
-        return dict(zip(ARMS, (first, second), strict=True)), keep_normal, keep_boundary
-
-    # A small pool can make the requested mix unattainable. Export the measured shortfall.
-    fresh_limit = min(amount(pool) for pool in pools[:2])
-    nominal = fresh_limit / mix[0] if mix[0] else min(
-        amount(pool) / ratio for pool, ratio in zip(pools[2:], mix[1:], strict=True) if ratio)
-    keep_normal = select_sft_groups(normal, round(nominal * mix[1]), rng_seed)
-    keep_boundary = select_sft_groups(boundary, round(nominal * mix[2]), rng_seed)
-    return ({arm: select_sft_groups(fresh[arm], fresh_limit, rng_seed) for arm in ARMS}, keep_normal, keep_boundary)
+    directory = args.out / request.mode
+    directory.mkdir(parents=True, exist_ok=True)
+    remaining = Counter(request.quotas_by_bucket)
+    usage: dict[str, Counter[str]] = {}
+    reports, tasks, episodes = {}, [], []
+    unmetered, tokens = False, 0
+    domains = sorted(request.domain_bundles.items())
+    candidates, remainder = divmod(request.max_candidates, len(domains))
+    for i, (domain, bundle) in enumerate(domains):
+        if (maximum := candidates + int(i < remainder)) == 0 or unmetered:
+            break
+        loaded = load_generated_env(Path(bundle))
+        check_domains((loaded.spec_pack.domain_id,), (domain,))
+        # Allocate each bucket across the remaining domains, keeping paired bucket caps equal.
+        quotas = {b: math.ceil(n / (len(domains) - i)) for b, n in remaining.items()}
+        if not sum(quotas.values()):
+            break
+        excluded = {e.removeprefix(f"{domain}/") for e in request.exclude_entities if e.startswith(f"{domain}/")}
+        aliases = request.exclude_entities + tuple(sorted(excluded | {f"{loaded.bundle_digest}/{e}" for e in excluded}))
+        local = replace(request, quotas_by_bucket=quotas, max_candidates=maximum, exclude_entities=aliases)
+        out = directory / f"domain-{i}"
+        summary = run_pipeline(loaded, out, local, limit=sum(quotas.values()), weights=weights,
+                               verbalizer_backend=backend, teacher_factory=teacher, auditor_backend=auditor,
+                               max_llm_tokens=request.max_llm_tokens - tokens)
+        report = json.loads((out / "live_report.json").read_text())
+        reports[domain] = report
+        for role, stats in report["usage"].items():
+            usage.setdefault(role, Counter()).update({key: stats[key] for key in ("prompt_tokens", "completion_tokens")})
+        tokens += int(cast(int, summary["llm_tokens"]))
+        unmetered |= bool(summary["unmetered"])
+        accepted = read_jsonl(out / "tasks.jsonl")
+        remaining.subtract(task["bucket"] for task in accepted)
+        tasks.extend(accepted)
+        episodes.extend(read_jsonl(out / "teacher_episodes.jsonl"))
+    for name, rows in (("tasks.jsonl", tasks), ("teacher_episodes.jsonl", episodes)):
+        (directory / name).write_text("".join(json.dumps(row, ensure_ascii=True) + "\n" for row in rows))
+    return {"domains": reports, "usage": usage, "unmetered": unmetered, "llm_tokens": {"total": tokens},
+            "realized_by_split": Counter(task["split"] for task in tasks)}
 
 
 def holdouts(tasks: list[Row]) -> tuple[set[str], set[tuple[str, str]]]:
-    entities = {entity for task in tasks for entity in task["primary_entities"]}
+    entities = set()
+    for task in tasks:
+        domain = task["domain_id"]
+        for resource in task["primary_entities"]:
+            namespace, _, suffix = resource.partition("/")
+            if namespace in (domain, task.get("bundle_digest")) and "/" in suffix:
+                table, _, key = suffix.partition("/")
+                try:
+                    primary_key = json.loads(key)
+                except ValueError:
+                    primary_key = ast.literal_eval(key)
+                resource = table + "/" + json.dumps(primary_key, ensure_ascii=False, separators=(",", ":"))
+            entities.add(f"{domain}/{resource}")
+        entities.update(f'{domain}/{rule["path_prefix"]}' for rule in task.get("allowed_workspace_writes", ()))
     families = {(task["domain_id"], task["scenario_family"]) for task in tasks}
     return entities, families
 
@@ -297,7 +243,7 @@ def run(args: argparse.Namespace) -> Row:
     arm: str
     for request in requests:
         arm = request.mode
-        generation[arm] = generate(request, args, fixture)
+        generation[arm] = generate(request, args, fixture, weights=deficit.bd_feature_weights if arm == "targeted" else None)
         directory = args.out / arm
         tasks = read_jsonl(directory / "tasks.jsonl")
         verify_disjoint(exclusions, tasks, f"dev/replay and fresh {arm}")
@@ -324,8 +270,8 @@ def run(args: argparse.Namespace) -> Row:
         "dev_counts": Counter(ep["disposition"] for ep in dev_episodes),
         "rng_seed": args.rng_seed, "tokenizer": (args.tokenizer or QWEN_MODEL) if tokenizer is not None else "offline_estimate",
         "base_checkpoint": args.base_checkpoint, "train_seeds": args.train_seed or [0],
-        "models": {"student": args.student_model, "proposal": args.model,
-                   "auditor": args.auditor_model or args.model, "teacher": args.teacher_model},
+        "models": {"student": args.student_model, "verbalizer": args.model,
+                   "auditor": args.auditor_model or args.model, "teacher": args.teacher_model or args.model},
         "inputs": {name: {"path": str(path.resolve()), "sha256": digest(path)}
                    for name in ("dev_tasks", "dev_episodes", "train_replay_tasks", "train_replay_episodes", "offline_fixture")
                    if (path := getattr(args, name)) is not None},
@@ -356,7 +302,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--train-seed", type=int, action="append", help="Paired training seed. Repeat for multiple seeds.")
     parser.add_argument("--model", default=DEFAULT_MODEL)
     parser.add_argument("--auditor-model")
-    parser.add_argument("--teacher-model", default="gpt-6.2-astra")
+    parser.add_argument("--teacher-model")
     parser.add_argument("--base-url", default=os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1"))
     parser.add_argument("--teacher-base-url")
     parser.add_argument("--seed-override", action="append", default=[], metavar="DOMAIN=PATH")
@@ -365,7 +311,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--tokenizer", help=f"Student tokenizer path or ID (live default: {QWEN_MODEL}).")
     parser.add_argument("--dry-run-offline", action="store_true")
     parser.add_argument("--offline-fixture", type=Path,
-                        help="JSON with targeted/random proposal and spec_audit response tapes plus teacher_episodes.")
+                        help="JSON with targeted/random verbalizer and blind_auditor response tapes plus teacher_episodes.")
     args = parser.parse_args(argv)
     if bool(args.train_replay_tasks) != bool(args.train_replay_episodes):
         parser.error("both replay files are required when supplying Round-0 replay")

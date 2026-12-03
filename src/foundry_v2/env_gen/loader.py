@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import hashlib
 import sys
-from collections.abc import Sequence
-from dataclasses import dataclass
+from collections.abc import Iterator, Sequence
+from dataclasses import dataclass, replace
 from importlib.abc import MetaPathFinder
 from importlib.machinery import SOURCE_SUFFIXES, FileFinder, ModuleSpec, SourceFileLoader
 from importlib.util import module_from_spec, spec_from_file_location
@@ -39,6 +39,11 @@ class LoadedEnvironment:
 
     def verify_bundle(self) -> str:
         return _verify_digest(self.bundle_dir, self.bundle_digest)
+
+    def with_seed(self, seed: Path, workspace: Path | None) -> LoadedEnvironment:
+        def build(work_db: Path, seed_override: Path | None = None) -> Environment:
+            return self.env_factory(work_db, seed_override or seed)
+        return replace(self, seed_db=seed, seed_workspace=workspace, env_factory=build)
 
 
 class _FreshSourceLoader(SourceFileLoader):
@@ -88,6 +93,11 @@ def _load_module(path: Path) -> ModuleType:
 
 def episode_workspace(work_db: Path) -> Path:
     return work_db.with_suffix(".workspace")
+
+def workspace_texts(workspace: Path) -> Iterator[tuple[Path, str]]:
+    for path in sorted(workspace.rglob("*")):
+        if path.is_file() and not path.is_symlink():
+            yield path.relative_to(workspace), path.read_text(encoding="utf-8", errors="replace")
 
 
 def file_sha256(path: Path) -> str:

@@ -9,8 +9,10 @@ from pathlib import Path
 
 RUNTIME = frozenset({"types", "spec_pack", "snapshot", "proxy", "episodes", "verifier", "runner", "mcp"})
 LAYERS = ("runtime", "env_gen", "task_spec", "task_gen", "rsi", "entrypoints")
-LEGACY_TASK_GEN = ("proposer.py", "synthesizer.py")
-LIMITS = {"trust_core": 3000, "env_gen": 2000, "task_gen_v4": 2000, "legacy_task_gen": 520, "rsi": 1000, "entrypoints": 300}
+LIMITS = {"trust_core": 3000, "env_gen": 2000, "task_gen_discovery": 2000, "task_gen_live": 550,
+          "rsi": 1000, "entrypoints": 300, "scripts": 2000}
+LIVE_PATH = Path("task_gen/verbalize.py")
+LIVE_MODULE = "foundry_v2.task_gen.verbalize"
 UPWARD = {
     "runtime": {"env_gen", "task_spec", "task_gen", "rsi", "cli"},
     "env_gen": {"task_spec", "task_gen", "rsi", "cli"},
@@ -112,11 +114,13 @@ def _imports(tree: Scope, package: str, inherited: Mapping[str, str] | None = No
                 yield from ((node, f"{target}.{part}") for field in fields.elts if (part := _literal(field)) is not None)
 
 def _provider(target: str) -> bool:
-    return any(target == name or target.startswith(f"{name}.") for name in LLM_CLIENTS | {
+    return target.rsplit(".", 1)[-1] in {"OpenAIChatDriver", "OpenAIJSONBackend", "CodeGenBackend", "BudgetTeacher"} or any(
+        target == name or target.startswith(f"{name}.") for name in LLM_CLIENTS | {
         "foundry_v2.OpenAIChatDriver", "foundry_v2.*",
         "foundry_v2.openai_driver", "foundry_v2.runner.OpenAIChatDriver", "foundry_v2.runner.*",
         "foundry_v2.env_gen.backend", "foundry_v2.env_gen.OpenAIJSONBackend", "foundry_v2.env_gen.*",
         "foundry_v2.env_gen.CodeGenBackend", "foundry_v2.env_gen.CodeGenResponse", "foundry_v2.env_gen.FakeBackend",
+        LIVE_MODULE,
     })
 
 def _is_loader_import(node: ast.stmt | ast.expr, target: str, package: str) -> bool:
@@ -126,16 +130,36 @@ def _is_loader_import(node: ast.stmt | ast.expr, target: str, package: str) -> b
         return module == loader and not target.endswith(".*")
     return target == loader
 
+def _pipeline_imports(tree: ast.Module) -> dict[ast.AST, set[str]]:
+    """Allow only the pipeline's type hint and its explicitly live-guarded dispatch."""
+    allowed: dict[ast.AST, set[str]] = {}
+    live_test = ast.dump(ast.parse("any((verbalizer_backend, teacher_factory, auditor_backend))", mode="eval").body)
+    type_checking = any(isinstance(stmt, ast.ImportFrom) and stmt.level == 0 and stmt.module == "typing"
+                        and any(alias.name == "TYPE_CHECKING" and alias.asname is None for alias in stmt.names)
+                        for stmt in tree.body)
+    type_checking &= not any(isinstance(node, ast.Name) and node.id == "TYPE_CHECKING" and isinstance(node.ctx, ast.Store)
+                             for node in ast.walk(tree))
+    for stmt in tree.body:
+        if type_checking and isinstance(stmt, ast.If) and isinstance(stmt.test, ast.Name) and stmt.test.id == "TYPE_CHECKING":
+            allowed.update((node, {f"{LIVE_MODULE}.JsonBackend"}) for node in stmt.body if isinstance(node, ast.ImportFrom))
+        if isinstance(stmt, ast.FunctionDef) and stmt.name == "run_pipeline":
+            for block in stmt.body:
+                if not isinstance(block, ast.If):
+                    continue
+                test = block.test.value if isinstance(block.test, ast.NamedExpr) else block.test
+                if ast.dump(test) == live_test:
+                    allowed.update((node, {f"{LIVE_MODULE}.live_request_key", f"{LIVE_MODULE}.refine_families"})
+                                   for node in block.body if isinstance(node, ast.ImportFrom))
+    return allowed
+
 def _violations(path: Path, source: bytes, layer: str) -> Iterator[str]:
     tree = ast.parse(source, filename=path.as_posix())
     package = ".".join(("foundry_v2", *path.parts[:-1]))
     cli_scripts = {node for block in tree.body if path == Path("cli.py") and isinstance(block, ast.FunctionDef)
                    and block.name in {"main", "_verify_freeze"} for node in ast.walk(block)}
-    legacy_driver = {node for block in tree.body if path == Path("runner.py") and (
-        isinstance(block, ast.FunctionDef) and block.name == "__getattr__"
-        or isinstance(block, ast.If) and isinstance(block.test, ast.Name) and block.test.id == "TYPE_CHECKING")
-        for node in ast.walk(block) if isinstance(node, ast.ImportFrom)}
-    provider_free = layer in {"runtime", "task_spec"} or path == Path("env_gen/mechanism_graph.py")
+    provider_free = (layer in {"runtime", "task_spec"} or path == Path("env_gen/mechanism_graph.py")
+                     or layer == "task_gen" and path != LIVE_PATH)
+    pipeline_imports = _pipeline_imports(tree) if path == Path("task_gen/pipeline.py") else {}
     for node, target in _imports(tree, package):
         if target is None:
             if provider_free:
@@ -146,14 +170,13 @@ def _violations(path: Path, source: bytes, layer: str) -> Iterator[str]:
         if ((root == "scripts" or subsystem == "scripts") and node not in cli_scripts
                 or subsystem in UPWARD.get(layer, ())
                 or layer == "task_spec" and subsystem == "env_gen" and not _is_loader_import(node, target, package)
-                or provider_free and _provider(target)
-                and not (node in legacy_driver and target == "foundry_v2.openai_driver.OpenAIChatDriver")):
+                or provider_free and _provider(target) and target not in pipeline_imports.get(node, ())):
             yield f"{path}:{node.lineno}: {layer} imports forbidden dependency {target}"
 
 
 def audit(root: Path) -> tuple[dict[str, int], list[str]]:
     core = root / "src" / "foundry_v2"
-    counts: Counter[str] = Counter(dict.fromkeys((*LAYERS, "task_gen_v4", "legacy_task_gen"), 0))
+    counts: Counter[str] = Counter(dict.fromkeys(LAYERS, 0))
     errors: list[str] = []
     for file in sorted(core.rglob("*.py")):
         relative = file.relative_to(core)
@@ -163,8 +186,7 @@ def audit(root: Path) -> tuple[dict[str, int], list[str]]:
         lines = len(source.splitlines())
         counts[layer] += lines
         if layer == "task_gen":
-            counts["legacy_task_gen" if tuple(relative.parts) in {
-                ("task_gen", filename) for filename in LEGACY_TASK_GEN} else "task_gen_v4"] += lines
+            counts["task_gen_live" if relative == LIVE_PATH else "task_gen_discovery"] += lines
         errors.extend(_violations(relative, source, layer))
     counts["core"] = sum(counts[layer] for layer in LAYERS)
     counts["trust_core"] = counts["runtime"] + counts["task_spec"]

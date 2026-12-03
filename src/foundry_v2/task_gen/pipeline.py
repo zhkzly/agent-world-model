@@ -1,5 +1,7 @@
 """Run explicit candidate sources, screen whole families, and publish one snapshot."""
 
+from __future__ import annotations
+
 import json
 import os
 import random
@@ -8,13 +10,15 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, replace
 from itertools import chain, islice
 from pathlib import Path
+from shutil import copyfile
 from tempfile import TemporaryDirectory
-from typing import cast
+from typing import TYPE_CHECKING, Any, cast
 
 from foundry_v2.env_gen.loader import LoadedEnvironment, file_sha256
 from foundry_v2.env_gen.mechanism_graph import build_static_mechanism_graph, verify_static_rename_invariance
 from foundry_v2.task_spec import contracts
 from foundry_v2.task_spec.blueprint import SynthesisRequest, TaskBlueprint, compile_blueprint
+from foundry_v2.task_spec.replay import effective_workspace_path, seed_override_relpath
 from foundry_v2.task_spec.screen import DriverFactory, ScreenResult, screen_task
 from foundry_v2.types import JSONObject, JSONValue, canonical_json_bytes
 
@@ -26,16 +30,23 @@ from .pool import ProvenanceEntityPool, event_time
 from .public_env import InvocationBudget, environment_identity, make_public_env_factory, metered_mount
 from .topology import Execution, extract_dynamic_topologies, verify_topology_rename_invariance
 
+if TYPE_CHECKING:
+    from .verbalize import JsonBackend
+
 type Selector = Callable[[Sequence[contracts.CandidateFamily], frozenset[diversity.FactorPair], SynthesisRequest,
                           int, Mapping[str, float]], diversity.Selection]
 type Grounder = Callable[[contracts.CandidateFamily, contracts.CandidateMember, LoadedEnvironment, LoadedEnvironment, Compiler, Screener], Accepted]
 FILES = ("candidates.jsonl", "candidates_trusted.jsonl", "tasks.jsonl", "boundary_ledger.json",
          "selection_report.json", "topology_report.json", "summary.json")
+LIVE_FILES = ("live_checkpoint.jsonl", "live_report.json", "teacher_episodes.jsonl", "live_checkpoint.head.json")
+SNAPSHOT_FILES = {"discovery-snapshot/1": FILES, "live-discovery-snapshot/1": FILES + LIVE_FILES[:-1],
+                  "live-discovery-snapshot/2": FILES + LIVE_FILES}
 
 def verify_snapshot(out: Path, key: str | None = None) -> JSONObject:
     manifest = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
-    if (manifest.get("schema_version") != "discovery-snapshot/1" or key is not None and manifest.get("request_sha256") != key
-            or manifest.get("sha256") != {name: file_sha256(out / name) for name in FILES}):
+    files = SNAPSHOT_FILES.get(manifest.get("schema_version"))
+    if (files is None or key is not None and manifest.get("request_sha256") != key
+            or manifest.get("sha256") != {name: file_sha256(out / name) for name in files}):
         raise ValueError("resume snapshot metadata or SHA-256 mismatch")
     return cast(JSONObject, json.loads((out / "summary.json").read_text(encoding="utf-8")))
 
@@ -68,19 +79,34 @@ def run_pipeline(loaded: LoadedEnvironment, out: Path, request: SynthesisRequest
                  sources: Sequence[contracts.CandidateSource] | None = None, selector: Selector = diversity.select_families,
                  grounder: Grounder = ground_candidate, compiler: Compiler = compile_blueprint, screener: Screener = _screen,
                  budget: InvocationBudget | None = None, limit: int = 20, weights: Mapping[str, float] | None = None,
-                 resume: bool = False) -> JSONObject:
+                 resume: bool = False, verbalizer_backend: JsonBackend | None = None, teacher_factory: DriverFactory | None = None,
+                 auditor_backend: JsonBackend | None = None, cache_dir: Path | None = None, max_llm_tokens: int | None = None,
+                 check_gateway: bool = True) -> JSONObject:
     request = request or SynthesisRequest()
     if limit < 1 or request.max_candidates < 1:
         raise ValueError("family and candidate limits must be positive")
     budget = budget or InvocationBudget()
+    override = None
+    if location := request.seed_overrides.get(loaded.spec_pack.domain_id):
+        seed = Path(location).resolve()
+        override = seed_override_relpath(seed, loaded.bundle_dir)
+        loaded = loaded.with_seed(seed, effective_workspace_path(seed, loaded))
     identity, weights = environment_identity(loaded), weights or {}
     key = contracts.sha256(canonical_json_bytes(contracts._normalize(["step2-r4", identity, asdict(request), limit, budget.limit, dict(weights),
         [type(s).__qualname__ for s in sources] if sources is not None else None,
         [getattr(f, "__qualname__", type(f).__qualname__) for f in (selector, grounder, compiler, screener)]])))
+    work = out.with_name(f".{out.name}.live")
+    if live := any((verbalizer_backend, teacher_factory, auditor_backend)):
+        from .verbalize import live_request_key, refine_families
+        key = live_request_key(key, verbalizer_backend, teacher_factory, auditor_backend, max_llm_tokens, check_gateway)
+    snapshot = None
     if out.is_dir() and any(out.iterdir()):
-        if resume:
-            return verify_snapshot(out, key)
-        raise FileExistsError(out)
+        if not resume:
+            raise FileExistsError(out)
+        snapshot = verify_snapshot(out, key)
+        if sources is None:
+            return snapshot
+        budget = InvocationBudget(budget.limit)
     static, feasible = build_static_mechanism_graph(loaded), diversity.freeze_feasible_factor_pairs(loaded.spec_pack)
     pool = ProvenanceEntityPool(loaded.spec_pack, static.tables)
     explore, boundary = ExploreCandidateSource(pool, identity), BoundaryCandidateSource(pool, identity)
@@ -89,14 +115,17 @@ def run_pipeline(loaded: LoadedEnvironment, out: Path, request: SynthesisRequest
         sources = (explore, boundary)
     rng = random.Random(request.rng_seed)
     archive, admitted = dict[tuple[object, ...], contracts.CandidateFamily](), dict[str, list[Accepted]]()
-    seen_members, attempted, rejected = set[str](), set[str](), Counter[str]()
-    def feed(source: contracts.CandidateSource, req: SynthesisRequest, meter: InvocationBudget, *, refill: bool = False) -> None:
+    seen_members, attempted, rejected, stream = set[str](), set[str](), Counter[str](), list[tuple[int, str]]()
+    excluded_ids, excluded_entities, excluded_signatures = map(set, (
+        request.exclude_task_ids, request.exclude_entities, request.exclude_4d_signatures))
+    def feed(source: contracts.CandidateSource, req: SynthesisRequest, meter: InvocationBudget, *, refill: bool = False, slot: int = 0) -> None:
         factory = make_public_env_factory(loaded, meter, phase="boundaries" if isinstance(source, BoundaryCandidateSource) else "explore")
         replay, verify = metered_mount(loaded, meter, "replay"), metered_mount(loaded, meter, "verify")
         for family in islice(source.generate(req, factory, rng), min(req.max_candidates, request.max_candidates - len(attempted))):
             if refill and family.family_id in attempted:
                 continue
             attempted.add(family.family_id)
+            stream.append((slot, contracts.sha256(contracts.encode_artifact(family).encode())))
             if (family.bundle_digest, family.effective_seed_digest, family.effective_workspace_digest) != identity:
                 raise ValueError("candidate environment identity mismatch")
             try:
@@ -108,6 +137,10 @@ def run_pipeline(loaded: LoadedEnvironment, out: Path, request: SynthesisRequest
                     raise RuntimeError(f"invocation budget exhausted ({meter.limit})") from exc
                 rejected[str(exc)] += 1
                 continue
+            if any(bp.task_id in excluded_ids or excluded_entities.intersection((*bp.primary_entities, *member.workspace_paths))
+                   or bp.signature_4d in excluded_signatures for member, _, bp, *_ in batch):
+                rejected["request:excluded"] += 1
+                continue
             ids = {a[0].member_id for a in batch}
             if family.family_id in admitted or len(ids) != len(batch) or ids & seen_members:
                 raise ValueError("duplicate candidate identity")
@@ -116,15 +149,23 @@ def run_pipeline(loaded: LoadedEnvironment, out: Path, request: SynthesisRequest
             if diversity.factor_pairs(family, loaded.spec_pack) - feasible:
                 raise ValueError("admitted factor pairs outside frozen denominator")
             admitted[family.family_id] = batch
-            member = family.members[0]
-            mode = member.metadata.get("key_mode")
+            member, mode = family.members[0], family.members[0].metadata.get("key_mode")
             cell = (family.family_id,) if family.source_kind == "boundary_twin" else (
                 member.bd, mode, member.metadata.get("action") if mode != "fresh_key" else None)
             archive[cell] = min(archive.get(cell, family), family,
                                 key=lambda f: (sum(len(g.calls) for m in f.members for g in m.turn_groups), f.family_id))
-    for source in sources or ():
-        feed(source, request, budget)
+    for slot, source in enumerate(sources or ()):
+        feed(source, request, budget, slot=slot)
     candidates = sorted(archive.values(), key=lambda f: f.family_id)
+    stream_sha = "" if built_in else contracts.sha256(canonical_json_bytes(contracts._normalize([
+        stream, sorted((fid, [(asdict(a[0]), contracts.artifact_payload(a[1]), contracts.artifact_payload(a[2])) for a in b])
+                       for fid, b in admitted.items()), budget.total, dict(budget.by_phase), dict(rejected)])))
+    if snapshot is not None:
+        materialized = "".join(contracts.encode_artifact(family) + "\n" for family in candidates).encode()
+        stored = json.loads((out / "manifest.json").read_text(encoding="utf-8")).get("source_stream_sha256")
+        if contracts.sha256(materialized) != file_sha256(out / FILES[0]) or stored != stream_sha:
+            raise ValueError("resume snapshot candidate mismatch")
+        return snapshot
     selection = selector(candidates, feasible, request, limit, weights)
     initial_gaps, remaining = feasible - selection.covered, request.max_candidates - len(attempted)
     if gap_fill_passes := int(bool(built_in and initial_gaps and remaining and budget.total < budget.limit)):
@@ -136,9 +177,7 @@ def run_pipeline(loaded: LoadedEnvironment, out: Path, request: SynthesisRequest
                                if t.is_write and (t.name in missing["write_tool"] or missing["policy_id"].intersection(t.policy_ids)
                                                   or (missing["workspace_op"] - {"none"} and t.mutates_workspace_paths))),
                            target_policies=tuple(sorted(missing["policy_id"] - {"none"})))
-        meter = InvocationBudget(min(3000, budget.limit - budget.total))
-        refill_explore = ExploreCandidateSource(pool, identity, refill=True)
-        explore_quota = (targeted.max_candidates + 1) // 2
+        meter, refill_explore, explore_quota = InvocationBudget(min(3000, budget.limit - budget.total)), ExploreCandidateSource(pool, identity, refill=True), (targeted.max_candidates + 1) // 2
         try:
             feed(refill_explore, replace(targeted, max_candidates=explore_quota), meter, refill=True)
             feed(BoundaryCandidateSource(pool, identity, refill=True),
@@ -148,13 +187,26 @@ def run_pipeline(loaded: LoadedEnvironment, out: Path, request: SynthesisRequest
                 raise
         budget.by_phase.update(meter.by_phase)
         explore.key_probes.update(refill_explore.key_probes)
-        candidates = sorted({f.family_id: f for f in (*archive.values(), *selection.selected)}.values(),
-                            key=lambda f: f.family_id)
+        candidates = sorted({f.family_id: f for f in (*archive.values(), *selection.selected)}.values(), key=lambda f: f.family_id)
         revised = diversity.select_families(candidates, feasible, targeted, limit, weights)
         improves = (len(revised.covered), len(revised.selected)) > (len(selection.covered), len(selection.selected))
         selection = revised if improves else replace(selection, reserve=tuple(f for f in candidates if f not in selection.selected))
+    rewrites, live_report, episodes = dict[str, str](), dict[str, Any](), list[JSONObject]()
+    if live:
+        discovery = {"llm_calls": 0, "llm_tokens": 0, "pass_at_k": "unmeasured", "selected_families": len(selection.selected),
+                     "tasks": sum(len(f.members) for f in selection.selected), "covered": sorted(selection.covered),
+                     "coverage": len(selection.covered) / len(feasible) if feasible else 1.0,
+                     "write_tools": sorted({t for f in selection.selected for m in f.members for t, _ in m.bd.write_multiset})}
+        selection, rewrites, episodes, live_report = refine_families(
+            loaded, selection, admitted, feasible, request, limit, weights, work, request_sha256=key,
+            verbalizer_backend=verbalizer_backend, teacher_factory=teacher_factory, auditor_backend=auditor_backend,
+            cache_dir=cache_dir or out.parent / ".foundry-live-cache", max_llm_tokens=max_llm_tokens,
+            check_gateway=check_gateway, resume=resume)
+        live_report["discovery"] = discovery
     chosen = [a for f in selection.selected for a in admitted[f.family_id]]
-    tasks = diversity.split_tasks([a[2] for a in chosen], rng_seed=request.rng_seed, dev_ratio=request.dev_ratio,
+    blueprints = [replace(bp, instruction=rewrites.get(bp.task_id, bp.instruction), seed_override_path=override)
+                  if live or override else bp for _, _, bp, *_ in chosen]
+    tasks = diversity.split_tasks(blueprints, rng_seed=request.rng_seed, dev_ratio=request.dev_ratio,
                                   workspace_reads={a[2].task_id: a[0].workspace_paths for a in chosen})
     split_resources: dict[tuple[str, str], set[str]] = defaultdict(set)
     for (member, *_), task in zip(chosen, tasks, strict=True):
@@ -177,21 +229,30 @@ def run_pipeline(loaded: LoadedEnvironment, out: Path, request: SynthesisRequest
         "write_tools": cast(list[JSONValue], sorted({t for a in chosen for t, _ in a[0].bd.write_multiset})),
         "coverage": len(selection.covered) / len(feasible) if feasible else 1.0, "split_leakage": leakage,
         "pass_at_k": "unmeasured", "rejections": dict(rejected), "key_probes": dict(explore.key_probes)}
+    if live:
+        usage = live_report["usage"].values()
+        summary.update(llm_calls=sum(u["calls"] for u in usage), llm_tokens=sum(u["prompt_tokens"] + u["completion_tokens"] for u in usage),
+                       pass_at_k=live_report["pass_at_k"], unmetered=any(u["unmetered"] for u in usage))
     out.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=out.parent, prefix=".foundry-discovery-") as temp:
-        stage = Path(temp) / "snapshot"
-        stage.mkdir()
+        (stage := Path(temp) / "snapshot").mkdir()
         contracts.write_artifacts(stage / FILES[0], candidates)
         contracts.write_artifacts(stage / FILES[1], (a[1] for f in candidates for a in admitted[f.family_id]))
         contracts.write_artifacts(stage / FILES[2], tasks)
         selection_report = {"p_feasible": sorted(feasible), "covered": sorted(selection.covered), "split_leakage": leakage,
             "split_scope": "declared targets, modified pre-existing rows, and explicit workspace paths",
-            "legacy_signature_coordinate_4": "complexity_tier", "pass_at_k": "unmeasured",
+            "legacy_signature_coordinate_4": "complexity_tier", "pass_at_k": summary["pass_at_k"],
             "initial_gaps": sorted(initial_gaps), "gap_fill_passes": gap_fill_passes, "remaining_gaps": sorted(feasible - selection.covered),
             "selected": [f.family_id for f in selection.selected], "reserve": [f.family_id for f in selection.reserve]}
         for name, payload in zip(FILES[3:], (boundary.ledger, selection_report, topology, summary), strict=True):
             _json(stage / name, payload)
-        _json(stage / "manifest.json", {"schema_version": "discovery-snapshot/1", "request_sha256": key,
-                                      "sha256": {name: file_sha256(stage / name) for name in FILES}})
+        if live:
+            for name in (LIVE_FILES[0], LIVE_FILES[3]):
+                copyfile(work / name, stage / name)
+            _json(stage / LIVE_FILES[1], live_report)
+            (stage / LIVE_FILES[2]).write_bytes(b"".join(canonical_json_bytes(ep) + b"\n" for ep in episodes))
+        _json(stage / "manifest.json", {"schema_version": "live-discovery-snapshot/2" if live else "discovery-snapshot/1",
+              "request_sha256": key, "sha256": {name: file_sha256(stage / name) for name in FILES + (LIVE_FILES if live else ())}}
+              | ({} if built_in else {"source_stream_sha256": stream_sha}))
         os.rename(stage, out)
     return summary

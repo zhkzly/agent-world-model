@@ -11,8 +11,8 @@ from tempfile import TemporaryDirectory
 from typing import Literal, cast
 
 from foundry_v2 import types
-from foundry_v2.env_gen.loader import LoadedEnvironment, episode_workspace
-from foundry_v2.env_gen.mechanism_graph import build_static_mechanism_graph
+from foundry_v2.env_gen.loader import LoadedEnvironment, episode_workspace, workspace_texts
+from foundry_v2.env_gen.mechanism_graph import build_static_mechanism_graph, distinct_roles
 from foundry_v2.episodes import EpisodeRecord, PolicyTurn, TurnCall
 from foundry_v2.proxy import FaultProxy, FaultRule, LedgerEntry
 from foundry_v2.runner import DriverCall, DriverDecision, ScriptedDriver
@@ -23,7 +23,7 @@ from foundry_v2.verifier import ComplexityTier, TaskSpec
 
 from .diversity import load_seed_rows
 from .explore import chronology_floor, token_field
-from .grounding import bind_fault_recovery, natural_attribute_uniqueness_ok, obligations, workspace_texts
+from .grounding import bind_fault_recovery, directional_clauses, natural_attribute_uniqueness_ok, obligations
 from .pool import ProvenanceEntityPool, PublicRecord, clock_text, event_time, record_key, records
 from .topology import causal_links
 
@@ -191,6 +191,33 @@ def _seed_scope(loaded: LoadedEnvironment, member: contracts.CandidateMember, ta
     keys = roots | {key for call in targets for key in pool.argument_targets(call)}
     required = tuple(pool.rows[key] for key in sorted(keys))
     return pool, required, chronology_floor(pool, required, {"floor": member.metadata.get("chronology_floor_utc")}, paths, roots)
+
+def rewritten_targets_are_unique(loaded: LoadedEnvironment, admitted: Accepted, instruction: str) -> bool:
+    member, evidence, *_ = admitted
+    calls = (contracts.CallStep(probe.tool_name, probe.arguments),) if (probe := evidence.isolated_refusal_probe) else tuple(
+        c for group in member.turn_groups for c in group.calls if c.tool_name in loaded.write_tools)
+    pool, required, _ = _seed_scope(loaded, member, calls, evidence.sql_diff, member.workspace_paths)
+    targets = {r.key: (r.table, dict(zip(loaded.primary_keys[r.table], r.pk_tuple, strict=True))) for r in required}
+    tools = {tool.name: tool for tool in loaded.spec_pack.tools}
+    scopes: list[tuple[str, tuple[str, str]]] = []
+    for call in calls:
+        for a, b, column in distinct_roles(pool.tables, tools[call.tool_name]):
+            if not {a, b} <= call.arguments.keys():
+                continue
+            roles = (a.removesuffix(f"_{column}").replace("_", " "), b.removesuffix(f"_{column}").replace("_", " "))
+            if (clauses := directional_clauses(instruction, roles)) is None:
+                return False
+            left, right = (pool.argument_targets(call, role=arg) for arg in (a, b))
+            shared = "\n" + "\n".join(str(v) for key in sorted(left & right) for v in pool.rows[key].fields.values()
+                                     if type(v) in (int, str) and replay._visible(str(v), instruction))
+            for scoped, own, opposite in ((left - right, clauses[0], clauses[1]), (right - left, clauses[1], clauses[0])):
+                if not (scoped := scoped & targets.keys()):
+                    return False
+                scopes.extend((key, (own + shared, opposite + shared)) for key in sorted(scoped))
+    unscoped = sorted(targets.keys() - {key for key, _ in scopes})
+    bindings = [(key, instruction) for key in unscoped] + scopes
+    return natural_attribute_uniqueness_ok(instruction, [targets[key] for key, _ in bindings], loaded.seed_db, loaded.primary_keys,
+                                           loaded.spec_pack, loaded.seed_workspace, locators=[context for _, context in bindings])
 
 def ground_candidate(family: contracts.CandidateFamily, member: contracts.CandidateMember, loaded: LoadedEnvironment,
                      verification: LoadedEnvironment, compiler: Compiler, screener: Screener) -> Accepted:

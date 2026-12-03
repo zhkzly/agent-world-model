@@ -2,7 +2,7 @@
 
 import random
 from collections import Counter, defaultdict
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from contextlib import closing
 from dataclasses import dataclass, replace
 from heapq import heapify, heappop, heappush
@@ -13,37 +13,14 @@ from typing import cast
 from foundry_v2.env_gen.mechanism_graph import properties, required, tool_guards
 from foundry_v2.snapshot import ident, open_readonly_sqlite
 from foundry_v2.spec_pack import SpecPack
-from foundry_v2.task_gen.blueprint import Signature, TaskBlueprint, rows
-from foundry_v2.task_spec.blueprint import SynthesisRequest
+from foundry_v2.task_spec.blueprint import SynthesisRequest, TaskBlueprint
 from foundry_v2.task_spec.contracts import CandidateFamily
-from foundry_v2.task_spec.state import foreign_keys, objects
+from foundry_v2.task_spec.state import foreign_keys, objects, rows
 from foundry_v2.types import JSONObject, JSONValue
 
 from .explore import CLOCK, time_limits, token_field
-from .pool import event_time
 
-timestamp = event_time
 
-def stratified_sample(rows: list[JSONObject]) -> list[JSONObject]:
-    features: list[set[tuple[str, str, bool]]] = [set() for _ in rows]
-    for col in rows[0] if rows else ():
-        values = [row[col] for row in rows]
-        ranked = [v if isinstance(v, (int, float)) and not isinstance(v, bool) else timestamp(v) for v in values]
-        ordered = [v for v in ranked if v is not None]
-        extremes = {min(ordered), max(ordered)} if ordered and all(
-            v is None or rank is not None for v, rank in zip(values, ranked, strict=True)) else set()
-        for tags, value, rank in zip(features, values, ranked, strict=True):
-            if not extremes or rank in extremes:
-                tags.add((col, repr(rank if extremes else value), bool(extremes)))
-    selected: list[JSONObject] = []
-    unseen = set().union(*features)
-    pending = list(range(len(rows)))
-    while pending and len(selected) < 25:
-        index = max(pending, key=lambda i: (sum(x[2] for x in features[i] & unseen), len(features[i] & unseen)))
-        pending.remove(index)
-        selected.append(rows[index])
-        unseen -= features[index]
-    return selected
 def load_seed_rows(seed: Path, keys: Mapping[str, tuple[str, ...]]) -> dict[str, list[JSONObject]]:
     with closing(open_readonly_sqlite(seed)) as conn:
         return {table: [dict(row) for row in conn.execute(
@@ -77,24 +54,6 @@ def relevant_seed_rows(
             if sum(map(len, relevant.values())) == before:
                 break
     return {table: list(relevant[table].values()) for table in keys}
-
-def families(tasks: Iterable[TaskBlueprint]) -> list[list[TaskBlueprint]]:
-    groups: dict[str, list[TaskBlueprint]] = defaultdict(list)
-    for task in tasks:
-        groups[task.scenario_family].append(task)
-    return list(groups.values())
-
-def signature_fits(group: list[TaskBlueprint], counts: Counter[Signature], cap: int = 4) -> bool:
-    return all(n + counts[s] <= cap for s, n in Counter(t.signature_4d for t in group).items())
-
-def cap_signatures(tasks: Iterable[TaskBlueprint], cap: int = 4) -> list[TaskBlueprint]:
-    counts: Counter[Signature] = Counter()
-    chosen = []
-    for group in families(tasks):
-        if signature_fits(group, counts, min(4, cap)):
-            counts.update(t.signature_4d for t in group)
-            chosen.extend(group)
-    return chosen
 
 def split_tasks(tasks: list[TaskBlueprint], *, rng_seed: int = 0, dev_ratio: float = 0.2,
                 workspace_reads: Mapping[str, tuple[str, ...]] | None = None) -> list[TaskBlueprint]:
@@ -195,7 +154,7 @@ class Selection:
 
 def refill_selection(selected: Sequence[CandidateFamily], reserve: Sequence[CandidateFamily],
                      feasible: frozenset[FactorPair], request: SynthesisRequest,
-                     limit: int, weights: Mapping[str, float]) -> Selection:
+                     limit: int, weights: Mapping[str, float], *, prefer_boundaries: bool = True) -> Selection:
     """Fill pair gaps first; use lazy marginal facility-location gains to break ties."""
     covered = {p for f in selected for p in factor_pairs(f)}
     counts = Counter(m.bucket for f in selected for m in f.members)
@@ -221,7 +180,7 @@ def refill_selection(selected: Sequence[CandidateFamily], reserve: Sequence[Cand
     represented = {boundary(f) for f in selected if f.source_kind == "boundary_twin"}
     gains = [gain(i) for i in remaining]
     while remaining and len(chosen) < limit:
-        heap = [(-int(reserve[i].source_kind == "boundary_twin" and boundary(reserve[i]) not in represented),
+        heap = [(-int(prefer_boundaries and reserve[i].source_kind == "boundary_twin" and boundary(reserve[i]) not in represented),
                  -len(pairs[i] - covered), -gains[i], reserve[i].family_id, i, False) for i in remaining
                 if all(counts[b] + n <= request.quotas_by_bucket.get(b, limit * 2)
                        for b, n in Counter(m.bucket for m in reserve[i].members).items())]

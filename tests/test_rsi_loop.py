@@ -2,18 +2,15 @@
 
 import json
 import os
-import subprocess
-import sys
 from collections import Counter
 from dataclasses import asdict, replace
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from scripts import run_rsi_e2e, train_qlora_3060
+from scripts import train_qlora_3060
 from scripts.audit_tasks import read_jsonl
 from scripts.run_rsi_e2e import choose_training_groups
-from scripts.synthesize_tasks import write_synthesis
 from scripts.train_qlora_3060 import training_examples
 
 from foundry_v2.openai_driver import OpenAIChatDriver
@@ -27,29 +24,28 @@ from foundry_v2.rsi import (
     episode_to_chat_messages,
     export_contrastive_dpo,
     export_verified_sft,
+    matching,
     mcnemar_exact_pvalue,
     paired_bootstrap_ci,
     parse_prescription,
     wilson_lower_bound,
 )
-from foundry_v2.rsi.dataset import QWEN_MODEL, _lengths, encode_chat
-from foundry_v2.runner import DriverDecision, ScriptedDriver, chat_tools
+from foundry_v2.rsi.dataset import QWEN_MODEL, encode_chat
+from foundry_v2.runner import chat_tools
 from foundry_v2.spec_pack import save_spec_pack
-from foundry_v2.task_gen import BUCKETS
-from foundry_v2.task_gen.proposer import ground_recipe
-from foundry_v2.task_gen.screen import screen_task
+from foundry_v2.task_spec import BUCKETS, screen_task
 from test_task_blueprint_and_mutations import answer
-from test_task_synthesis_pipeline import LibraryTeacher, library_bundle, library_recipes, renewal
+from test_task_synthesis_pipeline import LibraryTeacher, library_bundle, library_plans, library_tasks, renewal
 
 DOMAIN = "library_ops"
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def witnessed(bundle, recipes, *, split="train", factory=LibraryTeacher):
+def witnessed(bundle, plans, *, split="train", factory=LibraryTeacher):
     tasks, episodes = [], []
-    for recipe in recipes:
-        for case in ground_recipe(bundle, recipe):
-            task = replace(case.blueprint, split=split)
+    for plan in plans:
+        for task in library_tasks(bundle, plan):
+            task = replace(task, split=split)
             report = screen_task(task, bundle, factory)
             assert report.episode is not None, report
             tasks.append(task)
@@ -65,7 +61,7 @@ def with_status(episode, disposition, axes=None):
 
 def test_wilson_join_primary_axis_and_twin_coupling(tmp_path):
     bundle = library_bundle(tmp_path / "lib")
-    tasks, witnesses = witnessed(bundle, library_recipes()[2:4], split="dev_holdout")
+    tasks, witnesses = witnessed(bundle, library_plans()[2:4], split="dev_holdout")
     public = {task.mechanism_tag: episode.to_public_view() for task, episode in zip(tasks, witnesses, strict=True)}
     post = public["m1_post_commit_drop"]
     denied = public["m2_must_refuse"]
@@ -212,7 +208,7 @@ def test_sft_requires_allowlisted_verified_train_traces(tmp_path, reject):
 
 def test_sft_filters_oversize_twins_and_matches_assistant_tokens(tmp_path):
     bundle = library_bundle(tmp_path / "lib")
-    tasks, episodes = witnessed(bundle, [renewal(1), renewal(2, lookup=True), *library_recipes()[2:4]])
+    tasks, episodes = witnessed(bundle, [renewal(1), renewal(2, lookup=True), *library_plans()[2:4]])
     eps = [ep.to_public_view() for ep in episodes]
     file = tmp_path / "sft.jsonl"
     oversized = eps.copy()
@@ -516,7 +512,7 @@ def test_contrastive_dpo_excludes_unreliable_negatives(tmp_path):
 
 def test_dpo_checks_both_episodes_against_authoritative_reset(tmp_path):
     bundle = library_bundle(tmp_path / "lib")
-    tasks, episodes = witnessed(bundle, [library_recipes()[2]])
+    tasks, episodes = witnessed(bundle, [library_plans()[2]])
     task, chosen = asdict(tasks[0]), episodes[0].to_public_view()
     task["reset_observation"] = chosen["reset_observation"]
     chosen.update(reset_start=task["reset_start"], fault_rules=json.loads(json.dumps(task["fault_rules"])))
@@ -575,72 +571,6 @@ def test_budget_requires_optimizer_steps_and_equal_example_counts(steps_a, steps
     assert not check_budget_match(manifest, manifest, sft(steps_a, count_a), sft(steps_b, count_b))["matched"]
 
 
-def sft_loss(episode):
-    return _lengths(episode_to_chat_messages(episode), chat_tools(episode["tool_specs"]), None)[1]
-
-
-def pad_final(episode, target):
-    public = episode.to_public_view()
-    output = json.loads(public["final_text"])
-    deficit = target - sft_loss(public)
-    assert deficit >= 0
-    output["summary"] += "." * (4 * deficit)
-    text = json.dumps(output)
-    updated = replace(episode, final_text=text, turns=(*episode.turns[:-1], replace(episode.turns[-1], raw_text=text)))
-    assert sft_loss(updated.to_public_view()) == target
-    return updated
-
-
-@pytest.mark.parametrize("evaluate", [False, True])
-def test_offline_rsi_command_runs_dev_both_real_funnels_and_matched_replay(tmp_path, evaluate):
-    bundle = library_bundle(tmp_path / "lib")
-    dev, dev_episodes = witnessed(bundle, [renewal(9)], split="dev_holdout",
-                                 factory=lambda: ScriptedDriver([DriverDecision(final_text="No result.")]))
-    replay, replay_eps = witnessed(bundle, [renewal(1), library_recipes()[3]])
-    fresh_recipes = [renewal(2), renewal(6), renewal(7)]
-    _, teacher = witnessed(bundle, fresh_recipes)
-    unit = sum(sft_loss(ep.to_public_view()) for ep in replay_eps[1:])
-    replay_eps[0] = pad_final(replay_eps[0], unit)
-    teacher = [pad_final(ep, unit) for ep in teacher]
-    write_synthesis(tmp_path / "dev", dev, dev_episodes, {})
-    write_synthesis(tmp_path / "replay", replay, replay_eps, {})
-    verdict = {"verdict": "pass", "reason": "The durable operation conforms to the policy.",
-               "policy_id": None, "required_fact_tables": []}
-    def envelope(content):
-        return {"content": content, "prompt_tokens": 50, "completion_tokens": 20}
-    tape = {"proposal": [envelope({"recipes": fresh_recipes})],
-            "spec_audit": [envelope({f"case_{i}": verdict for i in range(1, 4)})]}
-    fixture = tmp_path / "offline.json"
-    fixture.write_text(json.dumps({"targeted": tape, "random": tape, "teacher_episodes": [ep.to_public_view() for ep in teacher],
-                                   "student_episodes": [ep.to_public_view() for ep in dev_episodes]}))
-    out = tmp_path / "rsi"
-    dev_args = ["--student-model", "fixture-student"] if evaluate else ["--dev-episodes", str(tmp_path / "dev" / "teacher_episodes.jsonl")]
-    override = [] if evaluate else ["--prescribe", "Exercise a public record check."]
-    result = subprocess.run([sys.executable, str(ROOT / "scripts" / "run_rsi_e2e.py"),
-        "--bundle", str(bundle.bundle_dir), "--dev-tasks", str(tmp_path / "dev" / "tasks.jsonl"), *dev_args,
-        *override, "--train-replay-tasks", str(tmp_path / "replay" / "tasks.jsonl"),
-        "--train-replay-episodes", str(tmp_path / "replay" / "teacher_episodes.jsonl"), "--out", str(out),
-        "--base-checkpoint", "round-0-adapter", "--train-seed", "13", "--train-seed", "37",
-        "--quota", "15", "--max-candidates", "3", "--dry-run-offline", "--offline-fixture", str(fixture)],
-        cwd=ROOT, capture_output=True, text=True, timeout=30)
-    assert result.returncode == 0, result.stdout + result.stderr
-    manifest = json.loads((out / "rsi_manifest.json").read_text())
-    assert manifest["base_checkpoint"] == "round-0-adapter" and manifest["train_seeds"] == [13, 37]
-    assert manifest["dev_counts"] == {"verified_failure": 1}
-    assert manifest["dev_diagnosis"]["failure_counts"] == {"schema_or_output_error": 1}
-    assert manifest["deficit"]["source"] == ("auto_eval" if evaluate else "human_prescription")
-    assert manifest["budget_match"]["matched"] and not manifest["matched_budget_claim_eligible"]
-    assert manifest["replay_task_ids"] == sorted(task.task_id for task in replay)
-    for arm in ("targeted", "random"):
-        assert manifest["synthesis"][arm]["realized_by_split"] == {"train": 3}
-        assert manifest["replay_mix_loss_tokens"][arm] == {"fresh": 3 * unit, "normal_replay": unit, "boundary_replay": unit}
-        assert manifest["sft"][arm]["assistant_loss_tokens"] == 5 * unit
-        assert manifest["sft"][arm]["count"] == 6 and manifest["sft"][arm]["optimizer_steps"] == 1
-        records = read_jsonl(out / arm / "train.jsonl")
-        assert {task.task_id for task in replay} <= {data["task_id"] for data in records}
-        assert len(records) == 6 and all(data["total_tokens"] <= 4096 for data in records)
-
-
 def sft_group(tokens, name, tag="l1_direct"):
     return [{"domain_id": DOMAIN, "bucket": tag, "mechanism_tag": tag, "scenario_family": name,
              "assistant_loss_tokens": tokens, "task_id": name + tag}]
@@ -666,14 +596,14 @@ def test_replay_planner_searches_equal_count_subsets_with_the_same_token_total()
 
 
 def test_replay_planner_skips_nominal_totals_with_the_same_reachable_targets(monkeypatch):
-    closest = run_rsi_e2e.closest
+    closest = matching.closest
     calls = 0
     def counted(values, target):
         nonlocal calls
         calls += 1
         assert calls <= 32
         return closest(values, target)
-    monkeypatch.setattr(run_rsi_e2e, "closest", counted)
+    monkeypatch.setattr(matching, "closest", counted)
     fresh = {"targeted": [sft_group(100_000, "one")], "random": [sft_group(100_000, "two")]}
     replay = [sft_group(40_000, "normal"), sft_group(20_000, "twins", "m2_just_inside")
               + sft_group(20_000, "twins", "m2_must_refuse")]

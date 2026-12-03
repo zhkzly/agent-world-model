@@ -1,6 +1,7 @@
 """Executable contracts for the deterministic V4 task foundation."""
 
 import json
+import random
 import shutil
 import sqlite3
 import subprocess
@@ -12,9 +13,9 @@ from pathlib import Path
 import pytest
 from scripts.audit_tasks import automated_audit, brief_system_prompt, read_blueprint, read_jsonl
 from scripts.check_architecture import _violations, audit
-from scripts.synthesize_tasks import _json_default, targeted
 
 from foundry_v2.env_gen.loader import compute_bundle_digest, load_generated_env
+from foundry_v2.env_gen.mechanism_graph import build_static_mechanism_graph
 from foundry_v2.env_gen.qualify import QualificationError, qualify_stage1, qualify_stage2
 from foundry_v2.episodes import append_episode_jsonl, restore_raw_text
 from foundry_v2.proxy import FaultProxy, FaultRule, ProxyDefectError
@@ -28,10 +29,12 @@ from foundry_v2.snapshot import (
     workspace_digest,
 )
 from foundry_v2.spec_pack import EntitySpec, ToolContract, save_spec_pack
-from foundry_v2.task_gen import blueprint as old_blueprint
-from foundry_v2.task_gen import screen as old_screen
-from foundry_v2.task_gen.grounding import bind_fault_recovery, bind_refusal, obligations
-from foundry_v2.task_gen.proposer import ground_recipe
+from foundry_v2.task_gen.admission import ground_candidate
+from foundry_v2.task_gen.boundaries import BoundaryCandidateSource
+from foundry_v2.task_gen.grounding import bind_fault_recovery, obligations
+from foundry_v2.task_gen.pipeline import _screen
+from foundry_v2.task_gen.pool import ProvenanceEntityPool
+from foundry_v2.task_gen.public_env import InvocationBudget, environment_identity, make_public_env_factory
 from foundry_v2.task_spec import (
     TASK_BLUEPRINT_SCHEMA_VERSION,
     AggregateCheck,
@@ -69,6 +72,7 @@ from foundry_v2.task_spec import (
     sha256,
     write_artifacts,
 )
+from foundry_v2.task_spec.contracts import _normalize
 from foundry_v2.task_spec.replay import run_witness
 from foundry_v2.types import canonical_json_bytes, failure_observation, json_fields_match, success_observation
 from foundry_v2.verifier import parse_neutral_output
@@ -155,13 +159,8 @@ def test_versioned_codecs_and_legacy_audit_reader(tmp_path: Path) -> None:
         "candidate-family/1", "candidate-trusted/1", "task-blueprint/1",
     }
     assert {"fault_schedule", "sql_diff", "oracle_assertions"}.isdisjoint(artifact_payload(family))
-    assert old_blueprint.TaskBlueprint is type(task)
-    assert old_blueprint.bind_fault_recovery is bind_fault_recovery
-    assert old_blueprint.bind_refusal is bind_refusal
-    assert old_blueprint.obligations is obligations
-    assert old_screen.screen_task is screen_task
     assert read_blueprint(artifact_payload(task)) == task
-    legacy = json.loads(json.dumps(asdict(task), default=_json_default))
+    legacy = json.loads(json.dumps(_normalize(asdict(task))))
     legacy.pop("policy_id")
     legacy["signature_4d"][-1] = task.policy_ids[0]
     legacy["workspace_assertions"] = [{"path": "docs/report.txt", "contains": ["line one", "line two"]}]
@@ -179,7 +178,7 @@ def test_override_paths_relocate_with_bundle_and_read_abs_legacy(tmp_path: Path,
     override = left / "overrides" / "other.db"
     backup_sqlite(loaded.seed_db, override)
     task = replace(blueprint(loaded), seed_override_path=str(override))
-    old = read_blueprint(json.loads(json.dumps(asdict(task), default=_json_default)))
+    old = read_blueprint(json.loads(json.dumps(_normalize(asdict(task)))))
     assert effective_seed_path(old, loaded) == override
     with pytest.raises(ValueError, match="portable"):
         encode_artifact(task)
@@ -334,14 +333,13 @@ def test_parent_scoped_refusal_needs_complete_line_evidence(order_bundle, tmp_pa
     with closing(loaded.env_factory(tmp_path / "probe.db")) as env:
         env.reset({"clock_utc": loaded.spec_pack.clock_utc})
         reads = [(q, env.invoke(q["tool_name"], q["arguments"])) for q in queries]
-    facts = [{"table": "order_items", "where": {"item_id": args["item_id"]}, "fields": ["ordered_qty"]},
-             {"table": "refund_items", "where": {"refund_id": args["refund_id"]}, "fields": ["item_id", "quantity"]}]
-    assert "refund_item_id" not in reads[1][1]["data"]["lines"][0]
-    base = ProcessSpec("normal_write", ("issue_refund",))
-    process = bind_refusal(loaded, loaded.seed_db, facts, reads, base)
-    assert process is not None
-    bad = reads[1][1]["data"] | {"refund_id": "wrong-parent"}
-    assert bind_refusal(loaded, loaded.seed_db, facts, [reads[0], (queries[1], success_observation(bad))], base) is None
+    order, receipt = (observation["data"] for _, observation in reads)
+    assert "refund_item_id" not in receipt["lines"][0]
+    process = ProcessSpec("must_refuse", ("issue_refund",), ("get_order", "get_refund_by_key"),
+                          required_fact_groups=({"get_order": {"order_id": order["order_id"]}},
+                                                {"get_refund_by_key": {"refund_id": receipt["refund_id"],
+                                                                       "lines": receipt["lines"]}}),
+                          required_fact_keys=({"get_order": queries[0]["arguments"]}, {"get_refund_by_key": queries[1]["arguments"]}))
     bp = _case(loaded, process, args, (), output=OutputSpec("refused", "POL-ORD-05", args["order_id"]),
                instruction=f"Check the remaining refundable quantity for item {args['item_id']}. Report whether it is eligible.")
     decisions = [call(q["tool_name"], q["arguments"], i) for i, q in enumerate(queries, 1)]
@@ -570,6 +568,17 @@ def test_workspace_contains_accepts_appended_text_but_exact_rejects_it(tmp_path:
     ("task_spec/replay.py", "task_spec", b"from foundry_v2.env_gen import OpenAIJSONBackend"),
     ("task_gen/pool.py", "task_gen", b"from ..rsi import diagnose"),
     ("task_gen/pool.py", "task_gen", b"import scripts.audit_tasks"),
+    ("task_gen/pool.py", "task_gen", b"from . import verbalize"),
+    ("task_gen/pool.py", "task_gen", b"from .verbalize import blind_case"),
+    ("task_gen/explore.py", "task_gen", b"from .verbalize import JsonBackend"),
+    ("task_gen/pipeline.py", "task_gen", b"from .verbalize import refine_families"),
+    ("task_gen/pipeline.py", "task_gen", b"if True:\n    from .verbalize import refine_families"),
+    ("task_gen/pipeline.py", "task_gen",
+     b"from typing import TYPE_CHECKING\nTYPE_CHECKING = True\nif TYPE_CHECKING:\n    from .verbalize import JsonBackend"),
+    ("task_gen/pipeline.py", "task_gen", b"def run_pipeline():\n    from .verbalize import refine_families"),
+    ("task_gen/pipeline.py", "task_gen",
+     b"def run_pipeline():\n    if any((verbalizer_backend, teacher_factory, auditor_backend)):\n        pass\n"
+     b"    else:\n        from .verbalize import refine_families"),
     ("rsi/train.py", "rsi", b"import foundry_v2.cli"),
 ])
 def test_ast_guard_rejects_absolute_relative_and_dynamic_imports(path: str, layer: str, source: bytes) -> None:
@@ -620,20 +629,26 @@ def test_ast_guard_keeps_import_aliases_in_their_lexical_scope(path: str, layer:
 def test_layer_governance_counts_physical_lines_and_limits(tmp_path: Path) -> None:
     core = tmp_path / "src" / "foundry_v2"
     files = {"runner.py": 1500, "task_spec/blueprint.py": 1501, "env_gen/loader.py": 2001,
-             "task_gen/proposer.py": 521, "task_gen/pipeline.py": 2001, "rsi/diagnose.py": 1001, "cli.py": 301}
+             "task_gen/verbalize.py": 551, "task_gen/pipeline.py": 2001, "rsi/diagnose.py": 1001, "cli.py": 301}
     for name, count in files.items():
         path = core / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text("# physical line\n" * count)
+    scripts = tmp_path / "scripts"
+    scripts.mkdir()
+    (scripts / "train.py").write_text("\n" * 1200)
+    (scripts / "eval.py").write_text("# physical line\n" * 801)
     counts, errors = audit(tmp_path)
     assert counts["trust_core"] == 3001 and counts["core"] == sum(files.values())
+    assert counts["task_gen_discovery"] == 2001 and counts["task_gen_live"] == 551 and counts["scripts"] == 2001
     assert {problem.split(":")[0] for problem in errors} == {
-        "trust_core", "env_gen", "task_gen_v4", "legacy_task_gen", "rsi", "entrypoints"}
+        "trust_core", "env_gen", "task_gen_discovery", "task_gen_live", "rsi", "entrypoints", "scripts"}
     command = subprocess.run([sys.executable, "scripts/check_architecture.py"], cwd=ROOT, capture_output=True, text=True, check=False)
     assert command.returncode == 0, command.stdout + command.stderr
     counts, _ = audit(ROOT)
     assert counts["trust_core"] <= 3000
-    assert counts["env_gen"] <= 2000 and counts["task_gen_v4"] <= 2000 and counts["legacy_task_gen"] <= 520
+    assert counts["env_gen"] <= 2000 and counts["task_gen_discovery"] <= 2000
+    assert counts["task_gen_live"] <= 550 and counts["scripts"] <= 2000
 
 
 def test_cold_trust_core_and_loader_import_do_not_load_generators_or_openai() -> None:
@@ -723,21 +738,19 @@ def test_wire_rejects_malformed_records_and_accepts_poc_aliases(tmp_path: Path) 
             decode_artifact(value)
 
 
-def test_legacy_mixed_policy_inference_and_explicit_targeting(tmp_path: Path) -> None:
+def test_legacy_mixed_policy_inference_and_explicit_policy_id(tmp_path: Path) -> None:
     loaded = make_bundle(tmp_path)
     base = blueprint(loaded, mode="normal_write")
     outcome = OutcomeSpec("refused", "hold-1", "POL-WH-01")
     bp = replace(base, output_spec=replace(base.output_spec, expected_outcomes=(outcome,)))
-    legacy = json.loads(json.dumps(asdict(bp), default=_json_default))
+    legacy = json.loads(json.dumps(_normalize(asdict(bp))))
     legacy.pop("policy_id")
     assert read_blueprint(legacy).policy_id == "POL-WH-01"
     legacy["output_spec"]["expected_outcomes"].append(asdict(replace(outcome, policy_id="POL-WH-02")))
     assert read_blueprint(legacy).policy_id is None
     explicit = replace(base, mechanism_tag="m2_must_refuse", policy_id="POL-WH-01",
                        signature_4d=(*base.signature_4d[:3], "L3"))
-    request = SynthesisRequest(mode="targeted", target_policies=("POL-WH-01",))
-    assert targeted(explicit, request)
-    assert not targeted(replace(explicit, policy_id=None), request)
+    assert read_blueprint(artifact_payload(explicit)).policy_id == "POL-WH-01"
 
 
 def test_replay_preserves_original_malformed_arguments(tmp_path: Path) -> None:
@@ -1203,45 +1216,21 @@ def test_invalid_json_model_output_is_a_serializable_format_failure(tmp_path: Pa
                                 allow_extended=True)[0] is not None
 
 
-def test_parent_keyed_refusal_recipe_and_complete_list_sum(order_bundle, tmp_path: Path) -> None:
+def test_parent_keyed_refusal_uses_observed_lines(order_bundle) -> None:
     loaded = order_bundle
-    with closing(open_readonly_sqlite(loaded.seed_db)) as db:
-        selected = dict(db.execute("""
-            SELECT r.order_id, r.refund_id, r.request_key, i.item_id, o.delivered_utc,
-                   j.ordered_qty - (SELECT sum(h.quantity) FROM refund_items h WHERE h.item_id=i.item_id) remaining
-            FROM refunds r JOIN refund_items i USING(refund_id) JOIN orders o USING(order_id)
-            JOIN order_items j ON j.item_id=i.item_id
-            WHERE remaining > 0 AND o.status='delivered' AND o.delivered_utc IS NOT NULL
-            ORDER BY r.refund_id LIMIT 1
-        """).fetchone())
-    keys = {k: selected[k] for k in ("order_id", "request_key")}
-    read = {"tool_name": "get_refund_by_key", "arguments": keys}
-    args = {k: selected[k] for k in ("order_id", "item_id")} | {
-        "quantity": selected["remaining"], "reason": "damaged", "request_key": "r2-refusal-sibling"}
-    fact = {"table": "refund_items", "where": {"refund_id": selected["refund_id"]},
-            "fields": ["quantity"], "aggregate": "sum"}
-    recipe = {"kind": "m2_boundary_twin", "instruction": "Check the damaged item.", "style_register": "dispatch note",
-              "reset_clock_utc": selected["delivered_utc"], "expected_outcome": "succeed",
-              "target_entity": {"table": "orders", "column": "order_id", "where": {"order_id": args["order_id"]}},
-              "target_calls": [{"tool_name": "issue_refund", "arguments": args}], "read_probes": [read],
-              "expected_policy_id": "POL-ORD-05", "refusal_facts": [fact],
-              "outside": {"target_calls": [{"tool_name": "issue_refund", "arguments": args | {
-                  "quantity": args["quantity"] + 1}}]}}
-    inside, refused = ground_recipe(loaded, recipe)
-    assert inside.blueprint.output_spec.expected_status == "completed"
-    assert refused.blueprint.output_spec.expected_status == "refused"
-    assert any("/refund_items/" in value and selected["refund_id"] in value for value in refused.blueprint.primary_entities)
-    with closing(loaded.env_factory(tmp_path / "read.db")) as env:
-        env.reset(None)
-        receipt = env.invoke(read["tool_name"], keys)["data"]
-    good = [(read, success_observation(receipt))]
-    base = inside.blueprint.process_spec
-    assert bind_refusal(loaded, loaded.seed_db, [fact], good, base) is not None
-    empty = [(read, success_observation(receipt | {"lines": []}))]
-    assert bind_refusal(loaded, loaded.seed_db, [fact], empty, base) is None
-    assert bind_refusal(loaded, loaded.seed_db, [fact | {"where": {"refund_id": "missing"}}], empty, base) is None
-    process = replace(refused.blueprint.process_spec, required_fact_groups=({"get_refund_by_key": []},), required_fact_keys=())
-    assert check_static(replace(refused.blueprint, process_spec=process), loaded, loaded.seed_db) == "process_schema"
+    pool = ProvenanceEntityPool(loaded.spec_pack, build_static_mechanism_graph(loaded).tables)
+    factory = make_public_env_factory(loaded, InvocationBudget())
+    pool.bootstrap(factory)
+    source = BoundaryCandidateSource(pool, environment_identity(loaded))
+    family = next(f for f in source.generate(SynthesisRequest(), factory, random.Random(0))
+                  if f.members[0].changed_variable == "quantity"
+                  and "get_refund_by_key" in {call.tool_name for g in f.members[1].turn_groups for call in g.calls})
+    _, trusted, refused, episode, _ = ground_candidate(family, family.members[1], loaded, loaded, compile_blueprint, _screen)
+    assert episode.reward == 1.0 and refused.output_spec.expected_status == "refused"
+    assert trusted.isolated_refusal_probe is not None
+    assert trusted.isolated_refusal_probe.error_code == "orders.refund_quantity"
+    process = replace(refused.process_spec, required_fact_groups=({"get_refund_by_key": []},), required_fact_keys=())
+    assert check_static(replace(refused, process_spec=process), loaded, loaded.seed_db) == "process_schema"
 
 
 @pytest.mark.parametrize("mode", ["pre_commit_drop", "post_commit_drop"])

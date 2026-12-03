@@ -2,7 +2,7 @@
 
 import json
 import random
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import Any, cast
@@ -94,13 +94,17 @@ def prepare_sft(episodes: Iterable[Row], tasks_by_id: TaskManifest, *, allowed_d
         families[key[0], family].append(dict(domain_id=key[0], task_id=key[1], scenario_family=family, split=allowed_split,
             bucket=task["bucket"], mechanism_tag=task.get("mechanism_tag", task["bucket"]),
             messages=messages, tools=tools, total_tokens=total, assistant_loss_tokens=loss))
+    # V4 publishes complete families, including singleton recovery and refusal scenarios.
+    v4_sizes = Counter((domain, task.get("scenario_family", task_id)) for (domain, task_id), task in tasks.items()
+                       if task.get("style_register") == "v4-discovery")
     eligible, dropped = [], 0
-    for group in families.values():
+    for key, group in families.items():
         if any(row["total_tokens"] > max_seq_tokens for row in group):
             dropped += len(group)
             continue
         tags = {row["mechanism_tag"] for row in group}
-        if all(len(tags.intersection(twin)) != 1 for twin in TWIN_PAIRS):
+        if (len(group) == v4_sizes[key] if key in v4_sizes else
+                all(len(tags.intersection(twin)) != 1 for twin in TWIN_PAIRS)):
             eligible.append(group)
     return eligible, dropped
 

@@ -12,7 +12,6 @@ from pathlib import Path
 
 import pytest
 from scripts.audit_tasks import automated_audit, blind_case, brief_system_prompt, read_blueprint
-from scripts.synthesize_tasks import _json_default
 
 from foundry_v2.env_gen.loader import LoadedEnvironment, episode_workspace, file_sha256, load_generated_env
 from foundry_v2.episodes import EpisodeRecord, PolicySpec, PolicyTurn, TurnCall
@@ -37,6 +36,7 @@ from foundry_v2.task_spec.contracts import (
     CandidateMember,
     CandidateTrusted,
     TurnGroup,
+    _normalize,
     write_artifacts,
 )
 from foundry_v2.task_spec.replay import prune_witness, replay_driver, run_witness
@@ -183,7 +183,7 @@ def test_workspace_changes_are_verified_and_mutated_after_reopen(tmp_path: Path)
     (root / DOC["path"]).unlink()
     (root / DOC["path"]).symlink_to(loaded.seed_workspace / DOC["path"])
     assert not task.workspace_check(root)[0]
-    assert read_blueprint(json.loads(json.dumps(asdict(bp), default=_json_default))) == bp
+    assert read_blueprint(json.loads(json.dumps(_normalize(asdict(bp))))) == bp
     assert blind_case(bp, loaded)["seed_workspace_documents"] == {DOC["path"]: "Pending review."}
 
 
@@ -251,7 +251,7 @@ def test_mixed_result_needs_both_decisive_facts_and_item_outcomes(tmp_path: Path
     checks = mutation_checks(bp, loaded, task, loaded.seed_db, final, ledger, episode.final_text,
                              seed_workspace=loaded.seed_workspace, final_workspace=episode_workspace(final))
     assert checks["output.outcomes_drop"] and checks["output.outcomes_flip"]
-    assert read_blueprint(json.loads(json.dumps(asdict(bp), default=_json_default))) == bp
+    assert read_blueprint(json.loads(json.dumps(_normalize(asdict(bp))))) == bp
 
 
 def test_strict_provenance_requires_seeded_ids_from_prior_observations(tmp_path: Path) -> None:
@@ -429,7 +429,7 @@ def test_premature_write_and_audit_fixes_regression(tmp_path: Path) -> None:
     synth_dir.mkdir()
     (synth_dir / "synthesis_manifest.json").write_text(json.dumps({"request": {"domain_bundles": {
         disk.spec_pack.domain_id: str(tmp_path / "missing_bundle_path")}}}))
-    (synth_dir / "tasks.jsonl").write_text(json.dumps(asdict(disk_bp), default=_json_default) + "\n")
+    (synth_dir / "tasks.jsonl").write_text(json.dumps(_normalize(asdict(disk_bp))) + "\n")
     (synth_dir / "teacher_episodes.jsonl").write_text(json.dumps(disk_ep.to_public_view()) + "\n")
     assert audit_tasks.main(["--input", str(synth_dir), "--out", str(tmp_path / "audit_out"),
                              "--bundle", str(disk.bundle_dir), "--automated-only"]) == 0

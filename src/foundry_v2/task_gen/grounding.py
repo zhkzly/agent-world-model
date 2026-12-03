@@ -1,18 +1,19 @@
 """Synthesis grounding from observed reads and durable writes."""
 
 import json
+import re
 from collections import Counter, defaultdict
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
 from typing import cast
 
-from foundry_v2.env_gen.loader import LoadedEnvironment
+from foundry_v2.env_gen.loader import LoadedEnvironment, workspace_texts
 from foundry_v2.snapshot import RowChange, WriteRule, open_readonly_sqlite
 from foundry_v2.spec_pack import SpecPack
 from foundry_v2.task_spec import state
-from foundry_v2.task_spec.blueprint import AggregateCheck, Op, ProcessSpec, RefusalFact, RowMatch, RowReference
+from foundry_v2.task_spec.blueprint import AggregateCheck, Op, ProcessSpec, RowMatch, RowReference
 from foundry_v2.task_spec.replay import Reads, _visible, seed_id_values
 from foundry_v2.types import JSONObject, JSONValue, canonical_json_bytes
 from foundry_v2.types import json_fields_match as matches
@@ -35,16 +36,8 @@ def project_details(data: JSONObject, schema: JSONObject, related: list[JSONObje
         projection[name] = expected
     return projection
 
-def parent_projection(data: JSONValue, args: JSONObject, where: JSONObject, expected: list[JSONValue]) -> JSONValue:
-    if matches(args, where) and isinstance(data, list) and state._projects(data, expected):
-        return expected
-    if not matches(args, {k: where[k] for k in args.keys() & where.keys()}):
-        return None
-    return next(({k: row[k] for k in where.keys() & row.keys()} | {key: expected}
-                 for row in state.objects(data) if matches(args | row, where)
-                 for key, value in row.items() if isinstance(value, list) and state._projects(value, expected)), None)
-
 type ParentInsert = tuple[RowChange, state.ColumnPairs]
+type NaturalAttributes = dict[tuple[int | str, ...], str]
 
 def insert_identities(
     loaded: LoadedEnvironment, seed: Path, inserts: Sequence[RowChange],
@@ -143,62 +136,6 @@ def bind_fault_recovery(loaded: LoadedEnvironment, before: Reads, after: Reads, 
                     decisive_read_fields=previous, absent_match_keys=bindings, absent_error_codes=tuple(sorted(errors)),
                     expected_retry_args=args, commit_identity_keys=identities))
 
-def bind_refusal(loaded: LoadedEnvironment, seed: Path, facts: list[RefusalFact],
-                 reads: Reads, base: ProcessSpec) -> ProcessSpec | None:
-    groups: list[JSONObject] = []
-    bindings: list[JSONObject] = []
-    with closing(open_readonly_sqlite(seed)) as conn:
-        for fact in facts:
-            table, where = fact["table"], fact["where"]
-            if table not in loaded.primary_keys or not where or not fact["fields"]:
-                return None
-            result = state.rows(conn, table, where)
-            fields = fact["fields"]
-            names = {column[0] for column in result.description}
-            if set(fields) - names or where.keys() - names:
-                return None
-            records = [{k: row[k] for k in fields} for row in result]
-            direct = where.keys() == set(loaded.primary_keys[table])
-            if not direct and not any(all(src in where for src, _ in cols) for _, cols in state.foreign_keys(conn, loaded.primary_keys, table)):
-                return None
-            if not records or direct and len(records) != 1:
-                return None
-            full: JSONObject = {}
-            partial: JSONObject = {}
-            args_by_tool: JSONObject = {}
-            aggregate: JSONObject = {}
-            if fact.get("aggregate") == "sum":
-                for key in fields:
-                    values = [item[key] for item in records]
-                    if any(type(value) not in (int, float) for value in values):
-                        return None
-                    aggregate[key] = sum(cast(list[int | float], values))
-            for call, obs in reads:
-                name = call["tool_name"]
-                if not obs["ok"]:
-                    continue
-                args, data = call["arguments"], obs["data"]
-                if not direct:
-                    proof = parent_projection(data, args, where, list(records))
-                    if proof is not None:
-                        partial[name], args_by_tool[name] = proof, args
-                        continue
-                    if not aggregate:
-                        continue
-                expected = aggregate or records[0]
-                if state.contains(data, where | expected):
-                    full[name] = where | expected
-                elif matches(args, where) and state.contains(data, expected):
-                    partial[name] = expected
-                    args_by_tool[name] = where
-            groups.append(partial | full)
-            bindings.append({k: args_by_tool[k] for k in partial.keys() - full.keys()})
-    if not groups or not all(groups):
-        return None
-    return replace(base, mode="must_refuse", expected_write_counts={}, required_fact_groups=tuple(groups),
-                   required_fact_keys=tuple(bindings) if any(bindings) else (),
-                   read_tools=tuple(sorted(set().union(*groups))))
-
 def obligations(
     loaded: LoadedEnvironment, changes: tuple[RowChange, ...], *,
     seed: Path | None = None, open_pk_tables: frozenset[str] | None = None,
@@ -242,15 +179,37 @@ def obligations(
     assertions.extend(AggregateCheck(table, {}, "count", delta_vs_seed=n) for table, n in counts.items())
     return tuple(rules), tuple(assertions)
 
-def workspace_texts(workspace: Path) -> Iterator[tuple[Path, str]]:
-    for path in sorted(workspace.rglob("*")):
-        if path.is_file() and not path.is_symlink():
-            yield path.relative_to(workspace), path.read_text(encoding="utf-8", errors="replace")
+REFERENCE = r"\b(?:filing|reference|ref|case|document|label|identifier)\b"
+
+def operand_tokens(text: str, pattern: re.Pattern[str]) -> dict[int, str]:
+    text = re.sub(r"""(?<!\w)(?:"[^"\n]*"|“[^”\n]*”|'[^'\n]*'|‘[^’\n]*’)""", lambda m: " " * len(m[0]), text)
+    operands = {}
+    for match in pattern.finditer(text):
+        sentence = re.split(r"\.\s+|[!?\n]", text[:match.start()])[-1]
+        clause = re.split(r"[,;]", sentence)[-1]
+        if (re.match(r"\s*Match\b", sentence, re.I) or re.search(rf"{REFERENCE}|\w\s*[:=]\s*$", clause, re.I)
+                or re.search(r"\b(?:available|ordered|reserved|on[- ]hand)\s*$", clause, re.I)
+                or re.match(rf"\s*(?:units?\s+)?(?:is|as|for)\s+(?:the\s+)?{REFERENCE}", text[match.end():], re.I)):
+            continue
+        operands[match.start(1)] = match[1]
+    return operands
+
+def directional_clauses(instruction: str, roles: tuple[str, str]) -> tuple[str, str] | None:
+    if re.search(r"\b(?:(?:either|both) directions?|either way|interchangeable|vice versa|or (?:the )?reverse)\b", instruction, re.I):
+        return None
+    source, destination = {"from", "source", "origin", "sender", "dispatch"}, {"to", "destination", "dest", "into", "recipient", "receiving"}
+    first, second = (source if role in source else destination if role in destination else {role} for role in roles)
+    anchors = "|".join(map(re.escape, sorted(first | second)))
+    parts = re.split(rf"\b({anchors})\b|\.\s+|[!?\n]", instruction, flags=re.I)
+    # Each split keeps the role marker and its following clause. Sentence breaks have no role marker.
+    clauses = [(marker.casefold(), clause) for marker, clause in zip(parts[1::2], parts[2::2], strict=True) if marker]
+    left, right = ("\n".join(clause for marker, clause in clauses if marker in aliases) for aliases in (first, second))
+    return (left, right) if left.strip() and right.strip() else None
 
 def natural_attribute_uniqueness_ok(
     instruction: str, targets: Mapping[str, JSONObject] | Sequence[tuple[str, JSONObject]],
     seed: Path, keys: Mapping[str, tuple[str, ...]], pack: SpecPack, workspace: Path | None = None, *,
-    locators: Sequence[str] | None = None,
+    locators: Sequence[str | tuple[str, str]] | None = None,
 ) -> bool:
     """Check a proposed natural locator against its actual distractors and cited documents."""
     ids = seed_id_values(seed, keys)
@@ -270,16 +229,23 @@ def natural_attribute_uniqueness_ok(
                 labels.update(data[k] for k in ("name", "title", "subject") if isinstance(data.get(k), str))
             docs.append((labels, text))
     labels_count = Counter(label.casefold() for labels, _ in docs for label in labels)
-    cited = [text for labels, text in docs if any(labels_count[label.casefold()] == 1
-                                                and _visible(label, instruction) for label in labels)]
+    def cited(context: str) -> list[str]:
+        return [text for labels, text in docs if any(labels_count[label.casefold()] == 1
+                                                     and _visible(label, context) for label in labels)]
+    def identifies(actual: NaturalAttributes, alternatives: list[NaturalAttributes], context: str, documents: list[str]) -> bool:
+        for text in (context, *(context + "\n" + doc for doc in documents)):
+            clues = {k: v for k, v in actual.items() if _visible(v, text)}
+            if clues and all(not clues.items() <= other.items() for other in alternatives):
+                return True
+        return False
     targets = tuple(targets.items() if isinstance(targets, Mapping) else targets)
     contexts = (instruction,) * len(targets) if locators is None else locators
+    public_docs = cited(instruction)
     with closing(open_readonly_sqlite(seed)) as conn:
         links = {table: state.foreign_keys(conn, keys, table) for table in keys}
-        def signature(table: str, row: JSONObject, seen: frozenset[str] = frozenset()) -> dict[tuple[int | str, ...], str]:
-            fields: dict[tuple[int | str, ...], str] = {
-                (k,): str(v) for k, v in row.items() if k not in keys[table] and type(v) in (str, int)
-                and v != "" and str(v) not in ids}
+        def signature(table: str, row: JSONObject, seen: frozenset[str] = frozenset()) -> NaturalAttributes:
+            fields: NaturalAttributes = {(k,): str(v) for k, v in row.items() if k not in keys[table]
+                                         and type(v) in (str, int) and v != "" and str(v) not in ids}
             for i, (parent, pairs) in enumerate(links[table]):
                 where = {dst: row[src] for src, dst in pairs}
                 if parent not in seen | {table} and None not in where.values() and (record := state.rows(conn, parent, where).fetchone()):
@@ -291,10 +257,10 @@ def natural_attribute_uniqueness_ok(
                 return False
             actual = signature(table, dict(target))
             alternatives = [signature(table, dict(row)) for row in state.rows(conn, table, {}) if not matches(dict(row), key)]
-            for text in (locator, *(locator + "\n" + doc for doc in cited)):
-                clues = {k: v for k, v in actual.items() if _visible(v, text)}
-                if clues and all(not clues.items() <= other.items() for other in alternatives):
-                    break
-            else:
+            if isinstance(locator, tuple):
+                own, opposite = locator
+                if not identifies(actual, alternatives, own, cited(own)) or identifies(actual, alternatives, opposite, cited(opposite)):
+                    return False
+            elif not identifies(actual, alternatives, locator, public_docs):
                 return False
     return True

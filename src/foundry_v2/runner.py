@@ -8,22 +8,13 @@ from collections import defaultdict
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import Any, Protocol
 
 from foundry_v2 import types, verifier
 from foundry_v2.episodes import DefectOwner, EpisodeRecord, PolicySpec, PolicyTurn, RewardDisposition, TurnCall
 from foundry_v2.proxy import FaultProxy, LedgerEntry, ProxyDefectError
 from foundry_v2.snapshot import SnapshotError
 
-if TYPE_CHECKING:
-    from foundry_v2.openai_driver import OpenAIChatDriver as OpenAIChatDriver
-
-def __getattr__(name: str) -> object:
-    if name == "OpenAIChatDriver":
-        from foundry_v2.openai_driver import OpenAIChatDriver
-
-        return OpenAIChatDriver
-    raise AttributeError(name)
 
 @dataclass(frozen=True, slots=True)
 class DriverCall:
