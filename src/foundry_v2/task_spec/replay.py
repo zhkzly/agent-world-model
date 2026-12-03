@@ -29,15 +29,12 @@ __all__ = [
 
 if TYPE_CHECKING:
     from foundry_v2.task_spec.blueprint import FactPath, TaskBlueprint
-
 def validate_seed_relpath(path: str) -> str:
     if not isinstance(path, str) or not path or "\x00" in path or "\\" in path or Path(path).is_absolute() or PureWindowsPath(path).drive:
         raise ValueError("seed_override_relpath must be a portable bundle-relative path")
     return path
-
 def seed_override_relpath(seed: Path, bundle_dir: Path) -> str:
     return validate_seed_relpath(Path(relpath(seed.resolve(), bundle_dir.resolve())).as_posix())
-
 def effective_seed_path(bp: TaskBlueprint, loaded: LoadedEnvironment) -> Path:
     if bp.seed_override_path is None:
         return loaded.seed_db
@@ -52,7 +49,6 @@ class ScenarioCall(TypedDict):
     arguments: JSONObject
 
 type Reads = list[tuple[ScenarioCall, ToolObservation]]
-
 def effective_workspace_path(seed: Path, loaded: LoadedEnvironment) -> Path | None:
     path = (seed if seed == loaded.seed_db else seed.resolve()).with_name("seed_workspace")
     return path if path.is_dir() or path.is_symlink() else None
@@ -71,7 +67,7 @@ def seed_id_values(seed_db: Path, primary_keys: Mapping[str, tuple[str, ...]]) -
     with closing(snapshot.open_readonly_sqlite(seed_db)) as conn:
         return frozenset(str(v) for t, ks in primary_keys.items()
                          for row in rows(conn, t, {}, ", ".join(map(snapshot.ident, ks)))
-                         for v in row if type(v) is int or isinstance(v, str) and len(v) >= 2)
+                         for v in row if type(v) in (int, float) or isinstance(v, str) and len(v) >= 2)
 def replay_writes(
     loaded: LoadedEnvironment, seed: Path, start: JSONObject | None, ledger: Sequence[LedgerEntry],
     probes: Callable[[LedgerEntry], Sequence[ScenarioCall]] | None = None,
@@ -99,11 +95,9 @@ def replay_decision(turn: Mapping[str, Any]) -> DriverDecision:
     text = restore_raw_text(turn, "raw_text")
     return DriverDecision(calls, None if calls else text, turn["prompt_tokens"], turn["completion_tokens"],
                           assistant_text=text if calls else None)
-
 def replay_driver(witness: EpisodeRecord | Mapping[str, Any]) -> ScriptedDriver:
     public: Mapping[str, Any] = witness.to_public_view() if isinstance(witness, EpisodeRecord) else witness
     return ScriptedDriver([replay_decision(turn) for turn in public["turns"]], max_turns=public["policy"]["max_turns"])
-
 def run_witness(
     task: TaskSpec, loaded: LoadedEnvironment, driver: PolicyDriver, seed: Path, final: Path, *,
     policy_doc: str = "", ledger: list[LedgerEntry] | None = None,
@@ -122,7 +116,8 @@ def run_witness(
 def prune_witness(
     task: TaskSpec, loaded: LoadedEnvironment, witness: EpisodeRecord, *,
     seed: Path | None = None, protected_read: Callable[[TurnCall], bool] | None = None,
-    strict_public_closure: bool = False,
+    strict_public_closure: bool = False, make_driver: Callable[[EpisodeRecord], PolicyDriver] = replay_driver,
+    effects_key: Callable[[tuple[RowChange, ...], tuple[WorkspaceChange, ...]], object] = lambda sql, ws: (sql, ws),
 ) -> EpisodeRecord:
     """Keep verification, durable effects and operand provenance while deleting calls."""
     seed = seed if seed is not None else loaded.seed_db
@@ -132,7 +127,7 @@ def prune_witness(
     def replay(trace: EpisodeRecord) -> tuple[EpisodeRecord, tuple[RowChange, ...], tuple[WorkspaceChange, ...]] | None:
         with TemporaryDirectory(prefix="foundry-prune-") as tmp:
             db = Path(tmp) / "replay.db"
-            record = run_witness(task, loaded, replay_driver(trace), seed, db, system_prompt=witness.system_prompt)
+            record = run_witness(task, loaded, make_driver(trace), seed, db, system_prompt=witness.system_prompt)
             if record.reward != 1.0 or missing_provenance(
                     record, loaded.write_tools, strict_public_closure=strict_public_closure, seed_ids=seed_ids):
                 return None
@@ -151,7 +146,7 @@ def prune_witness(
             calls = (*turn.calls[:j], *turn.calls[j + 1:])
             replacement = (replace(turn, calls=calls),) if calls else ()
             trial = replay(replace(best, turns=(*best.turns[:i], *replacement, *best.turns[i + 1:])))
-            if trial is not None and trial[1:] == (sql, files):
+            if trial is not None and effects_key(trial[1], trial[2]) == effects_key(sql, files):
                 best = trial[0]
                 break
         else:
@@ -166,12 +161,10 @@ def _leaves(value: JSONValue, path: FactPath = ()) -> Iterator[tuple[FactPath, J
             yield from _leaves(field, (*path, index))
     else:
         yield path, value
-
 def _looks_like_id(key: str, value: str) -> bool:
     return len(value) >= 4 and (key.endswith(("_id", "_ids", "_key", "_code")) or key in {"id", "pk", "key"}
         or (key not in {"body", "note", "reason", "comment", "message", "description"}
             and re.fullmatch(r"[A-Za-z][\w]*[-_][\w-]*\d[\w-]*", value) is not None))
-
 def _visible(token: str, text: str) -> bool:
     if re.fullmatch(r"-?\d+", token):
         return re.search(rf"(?<![\w+-])(?<!\d\.){re.escape(token)}(?![\w-]|\.\d)", text) is not None
@@ -193,7 +186,6 @@ def _public_value(value: JSONValue, sources: Sequence[JSONValue]) -> bool:
 
 def leaked_internal_ids(instruction: str, seed_db: Path, primary_keys: Mapping[str, tuple[str, ...]]) -> set[str]:
     return {value for value in seed_id_values(seed_db, primary_keys) if _visible(value, instruction)}
-
 def missing_provenance(episode: EpisodeRecord, write_tools: frozenset[str], *,
                        strict_public_closure: bool = False, seed_ids: frozenset[str] = frozenset()) -> set[str]:
     sources = [v for _, v in _leaves(episode.reset_observation)]
@@ -212,7 +204,7 @@ def missing_provenance(episode: EpisodeRecord, write_tools: frozenset[str], *,
                     if _looks_like_id(key, value) and not _visible(value, visible):
                         unknown.add(value)
         if strict_public_closure:
-            sources.extend(v for call in turn.calls if call.tool_name not in write_tools and call.observation["ok"]
+            sources.extend(v for call in turn.calls if call.observation["ok"]
                            for _, v in _leaves(call.observation["data"]))
         else:
             visible += "\n" + json.dumps([call.observation for call in turn.calls], ensure_ascii=False)

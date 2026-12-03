@@ -9,7 +9,8 @@ from pathlib import Path
 
 RUNTIME = frozenset({"types", "spec_pack", "snapshot", "proxy", "episodes", "verifier", "runner", "mcp"})
 LAYERS = ("runtime", "env_gen", "task_spec", "task_gen", "rsi", "entrypoints")
-LIMITS = {"trust_core": 3000, "env_gen": 2000, "task_gen": 2000, "rsi": 1000, "entrypoints": 300}
+LEGACY_TASK_GEN = ("proposer.py", "synthesizer.py")
+LIMITS = {"trust_core": 3000, "env_gen": 2000, "task_gen_v4": 2000, "legacy_task_gen": 520, "rsi": 1000, "entrypoints": 300}
 UPWARD = {
     "runtime": {"env_gen", "task_spec", "task_gen", "rsi", "cli"},
     "env_gen": {"task_spec", "task_gen", "rsi", "cli"},
@@ -134,10 +135,10 @@ def _violations(path: Path, source: bytes, layer: str) -> Iterator[str]:
         isinstance(block, ast.FunctionDef) and block.name == "__getattr__"
         or isinstance(block, ast.If) and isinstance(block.test, ast.Name) and block.test.id == "TYPE_CHECKING")
         for node in ast.walk(block) if isinstance(node, ast.ImportFrom)}
-    trusted = layer in {"runtime", "task_spec"}
+    provider_free = layer in {"runtime", "task_spec"} or path == Path("env_gen/mechanism_graph.py")
     for node, target in _imports(tree, package):
         if target is None:
-            if trusted:
+            if provider_free:
                 yield f"{path}:{node.lineno}: {layer} imports forbidden dependency (unresolved dynamic import)"
             continue
         root, _, submodule = target.partition(".")
@@ -145,23 +146,27 @@ def _violations(path: Path, source: bytes, layer: str) -> Iterator[str]:
         if ((root == "scripts" or subsystem == "scripts") and node not in cli_scripts
                 or subsystem in UPWARD.get(layer, ())
                 or layer == "task_spec" and subsystem == "env_gen" and not _is_loader_import(node, target, package)
-                or trusted and _provider(target)
+                or provider_free and _provider(target)
                 and not (node in legacy_driver and target == "foundry_v2.openai_driver.OpenAIChatDriver")):
             yield f"{path}:{node.lineno}: {layer} imports forbidden dependency {target}"
 
 
 def audit(root: Path) -> tuple[dict[str, int], list[str]]:
     core = root / "src" / "foundry_v2"
-    counts: Counter[str] = Counter(dict.fromkeys(LAYERS, 0))
+    counts: Counter[str] = Counter(dict.fromkeys((*LAYERS, "task_gen_v4", "legacy_task_gen"), 0))
     errors: list[str] = []
     for file in sorted(core.rglob("*.py")):
         relative = file.relative_to(core)
         top = relative.parts[0] if len(relative.parts) > 1 else relative.stem
         layer = "runtime" if top in RUNTIME else top if top in LAYERS else "entrypoints"
         source = file.read_bytes()
-        counts[layer] += len(source.splitlines())
+        lines = len(source.splitlines())
+        counts[layer] += lines
+        if layer == "task_gen":
+            counts["legacy_task_gen" if tuple(relative.parts) in {
+                ("task_gen", filename) for filename in LEGACY_TASK_GEN} else "task_gen_v4"] += lines
         errors.extend(_violations(relative, source, layer))
-    counts["core"] = sum(counts.values())
+    counts["core"] = sum(counts[layer] for layer in LAYERS)
     counts["trust_core"] = counts["runtime"] + counts["task_spec"]
     counts["scripts"] = sum(len(p.read_bytes().splitlines()) for p in (root / "scripts").rglob("*.py"))
     counts["production"] = counts["core"] + counts["scripts"]

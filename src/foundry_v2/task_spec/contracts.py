@@ -200,7 +200,7 @@ def _wire_value(kind: Any, value: Any, path: str) -> Any:
             return _wire_value(kind.__value__, value, path)
         if isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value):
             return value
-    elif origin is UnionType:
+    elif origin in (UnionType, typing.Union):
         for option in args:
             try:
                 return _wire_value(option, value, path)

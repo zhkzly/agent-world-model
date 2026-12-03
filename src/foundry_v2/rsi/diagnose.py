@@ -38,6 +38,7 @@ class DeficitSpec:
     abstain_rate: float = 0.0
     notes: tuple[str, ...] = ()
     schema_version: Literal["deficit-spec/1"] = "deficit-spec/1"
+    bd_feature_weights: dict[str, float] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         check_domains(self.allowed_domains, self.allowed_domains)

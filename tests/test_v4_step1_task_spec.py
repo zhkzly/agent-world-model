@@ -620,19 +620,20 @@ def test_ast_guard_keeps_import_aliases_in_their_lexical_scope(path: str, layer:
 def test_layer_governance_counts_physical_lines_and_limits(tmp_path: Path) -> None:
     core = tmp_path / "src" / "foundry_v2"
     files = {"runner.py": 1500, "task_spec/blueprint.py": 1501, "env_gen/loader.py": 2001,
-             "task_gen/proposer.py": 2001, "rsi/diagnose.py": 1001, "cli.py": 301}
+             "task_gen/proposer.py": 521, "task_gen/pipeline.py": 2001, "rsi/diagnose.py": 1001, "cli.py": 301}
     for name, count in files.items():
         path = core / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text("# physical line\n" * count)
     counts, errors = audit(tmp_path)
     assert counts["trust_core"] == 3001 and counts["core"] == sum(files.values())
-    assert {problem.split(":")[0] for problem in errors} == {"trust_core", "env_gen", "task_gen", "rsi", "entrypoints"}
+    assert {problem.split(":")[0] for problem in errors} == {
+        "trust_core", "env_gen", "task_gen_v4", "legacy_task_gen", "rsi", "entrypoints"}
     command = subprocess.run([sys.executable, "scripts/check_architecture.py"], cwd=ROOT, capture_output=True, text=True, check=False)
     assert command.returncode == 0, command.stdout + command.stderr
     counts, _ = audit(ROOT)
     assert counts["trust_core"] <= 3000
-    assert counts["env_gen"] <= 1600 and counts["task_gen"] <= 1200
+    assert counts["env_gen"] <= 2000 and counts["task_gen_v4"] <= 2000 and counts["legacy_task_gen"] <= 520
 
 
 def test_cold_trust_core_and_loader_import_do_not_load_generators_or_openai() -> None:

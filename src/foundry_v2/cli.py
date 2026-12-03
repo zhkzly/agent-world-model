@@ -8,6 +8,7 @@ import json
 import sys
 from collections.abc import Callable, Sequence
 from contextlib import ExitStack, closing, redirect_stdout
+from dataclasses import replace
 from importlib import import_module
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -25,16 +26,49 @@ COMMANDS = {
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="foundry", description=__doc__)
-    parser.add_argument("command", choices=("verify-freeze", "serve-mcp", *COMMANDS))
+    parser.add_argument("command", choices=("verify-freeze", "serve-mcp", "v4-discover", *COMMANDS))
     parser.add_argument("args", nargs=argparse.REMAINDER, help="Arguments for the selected command")
     args = parser.parse_args(argv)
     if args.command == "verify-freeze":
         return _verify_freeze(args.args)
     if args.command == "serve-mcp":
         return _serve_mcp(args.args)
+    if args.command == "v4-discover":
+        return _v4_discover(args.args)
 
     script_main: Callable[[Sequence[str]], int | None] = import_module(f"scripts.{COMMANDS[args.command]}").main
     return script_main(args.args) or 0
+
+
+def _v4_discover(argv: Sequence[str]) -> int:
+    from foundry_v2.env_gen.loader import load_generated_env
+    from foundry_v2.rsi.diagnose import DeficitSpec, check_domains
+    from foundry_v2.task_gen.pipeline import run_pipeline
+    from foundry_v2.task_gen.public_env import InvocationBudget
+    from foundry_v2.task_spec import SynthesisRequest
+
+    parser = argparse.ArgumentParser(prog="foundry v4-discover", description="Discover and verify task families with zero LLM calls.")
+    parser.add_argument("--bundle", type=Path, required=True)
+    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--max-families", type=int, default=20)
+    parser.add_argument("--max-invocations", type=int, default=15000)
+    parser.add_argument("--deficit", type=Path)
+    parser.add_argument("--resume", action="store_true")
+    args = parser.parse_args(argv)
+    loaded = load_generated_env(args.bundle)
+    domain = loaded.spec_pack.domain_id
+    deficit = DeficitSpec.from_dict(json.loads(args.deficit.read_text())) if args.deficit else None
+    check_domains((domain,), deficit.allowed_domains if deficit else (domain,))
+    request = SynthesisRequest(rng_seed=args.seed)
+    if deficit:
+        request = replace(request, mode="targeted", quotas_by_bucket=deficit.quotas_by_bucket,
+                          target_mechanisms=deficit.target_mechanisms, target_policies=deficit.target_policies,
+                          target_write_tools=deficit.target_write_tools)
+    print(json.dumps(run_pipeline(loaded, args.out, request, budget=InvocationBudget(args.max_invocations),
+                                  limit=args.max_families, resume=args.resume,
+                                  weights=deficit.bd_feature_weights if deficit else None), sort_keys=True))
+    return 0
 
 
 def _serve_mcp(argv: Sequence[str]) -> int:
