@@ -25,7 +25,8 @@ from openai import APIError
 from foundry_v2.env_gen.backend import DEFAULT_MODEL, CodeGenBackend, OpenAIJSONBackend
 from foundry_v2.env_gen.loader import LoadedEnvironment, load_generated_env
 from foundry_v2.episodes import EpisodeRecord, TurnCall
-from foundry_v2.runner import DriverDecision, OpenAIChatDriver, PolicyDriver
+from foundry_v2.openai_driver import OpenAIChatDriver
+from foundry_v2.runner import DriverDecision, PolicyDriver
 from foundry_v2.snapshot import SnapshotError
 from foundry_v2.task_gen.blueprint import (
     BUCKETS,
@@ -49,6 +50,7 @@ from foundry_v2.task_gen.proposer import (
 )
 from foundry_v2.task_gen.screen import DriverFactory, ScreenResult, check_static, screen_task
 from foundry_v2.task_gen.synthesizer import SynthesisUsage, clarify_instruction
+from foundry_v2.task_spec import write_artifacts
 from foundry_v2.types import EnvironmentContractError, EnvironmentRuntimeError
 
 
@@ -100,7 +102,7 @@ def targeted(task: TaskBlueprint, request: SynthesisRequest, domain_policies: fr
              domain_tools: frozenset[str] = frozenset()) -> bool:
     policies = set(task.policy_ids)
     if task.mechanism_tag in ("m2_must_refuse", "m2_just_inside"):
-        policies = {task.signature_4d[3]}
+        policies = {task.policy_id or task.signature_4d[3]}
     req_policies = set(request.target_policies) & domain_policies if domain_policies else set(request.target_policies)
     req_tools = set(request.target_write_tools) & domain_tools if domain_tools else set(request.target_write_tools)
     return request.mode == "random" or (
@@ -403,12 +405,11 @@ def _json_default(value: Any) -> list[Any]:
 
 def write_synthesis(out: Path, tasks: list[TaskBlueprint], episodes: list[EpisodeRecord], manifest: dict[str, Any]) -> None:
     out.mkdir(parents=True, exist_ok=True)
-    for filename, records in (("tasks.jsonl", (asdict(task) for task in tasks)),
-                              ("teacher_episodes.jsonl", ({**ep.to_public_view(), "sft_eligible": ep.max_tokens_seen <= 4096}
-                                                         for ep in episodes))):
-        with (out / filename).open("w", encoding="utf-8") as handle:
-            for record in records:
-                handle.write(json.dumps(record, ensure_ascii=False, default=_json_default) + "\n")
+    write_artifacts(out / "tasks.jsonl", tasks)
+    with (out / "teacher_episodes.jsonl").open("w", encoding="utf-8") as handle:
+        for ep in episodes:
+            record = {**ep.to_public_view(), "sft_eligible": ep.max_tokens_seen <= 4096}
+            handle.write(json.dumps(record, ensure_ascii=False, default=_json_default) + "\n")
     (out / "synthesis_manifest.json").write_text(json.dumps(manifest, indent=2, default=_json_default) + "\n")
 
 

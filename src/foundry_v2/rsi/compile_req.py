@@ -6,7 +6,7 @@ from pathlib import Path
 
 from foundry_v2.rsi.diagnose import TWIN_PAIRS, DeficitSpec, bucket_quotas, check_domains, coupled
 from foundry_v2.spec_pack import load_spec_pack
-from foundry_v2.task_gen.blueprint import BUCKETS, Signature, SynthesisRequest
+from foundry_v2.task_spec import BUCKETS, Signature, SynthesisRequest
 
 
 def compile_matched_requests(

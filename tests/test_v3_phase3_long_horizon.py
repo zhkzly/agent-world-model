@@ -15,7 +15,7 @@ from scripts.audit_tasks import automated_audit, blind_case, brief_system_prompt
 from scripts.synthesize_tasks import _json_default
 from scripts.synthesize_v3_tasks import natural_attribute_uniqueness_ok, prune_witness
 
-from foundry_v2.env_gen.loader import LoadedEnvironment, episode_workspace
+from foundry_v2.env_gen.loader import LoadedEnvironment, episode_workspace, load_generated_env
 from foundry_v2.episodes import EpisodeRecord, PolicySpec, PolicyTurn, TurnCall
 from foundry_v2.runner import DriverDecision, ScriptedDriver, run_episode
 from foundry_v2.snapshot import WorkspaceRule, backup_workspace, open_readonly_sqlite
@@ -59,6 +59,7 @@ def _workspace_bundle(path: Path) -> LoadedEnvironment:
     seed_ws = path / "seed_workspace"
     (seed_ws / "review").mkdir(parents=True)
     (seed_ws / DOC["path"]).write_text("Pending review.", encoding="utf-8")
+    base = load_generated_env(path)
     pack = replace(base.spec_pack, tools=(*base.spec_pack.tools, writer))
 
     def build(db, seed_override=None):
@@ -100,7 +101,7 @@ def _workspace_blueprint(loaded, mode="normal_write"):
     return replace(base, process_spec=process, tool_subgraph=(*base.tool_subgraph, "write_note"),
                    read_write_pattern=pattern, signature_4d=(frozenset(process.write_tools), pattern, *base.signature_4d[2:]),
                    allowed_workspace_writes=(WorkspaceRule(DOC["path"], frozenset({"update"})),),
-                   workspace_assertions=(WorkspaceMatch(DOC["path"], contains=(DOC["body"],)),))
+                   workspace_assertions=(WorkspaceMatch(DOC["path"], exact=DOC["body"]),))
 
 
 def _run(bp, loaded, tmp, steps, *, system_prompt=None):
@@ -142,10 +143,12 @@ def test_workspace_changes_are_verified_and_mutated_after_reopen(tmp_path: Path)
         verify_reopened_episode(task=task, seed_db=loaded.seed_db, final_db=final, primary_keys=loaded.primary_keys,
                                 ledger=ledger, final_text=episode.final_text, seed_workspace=tmp_path / "missing_ws",
                                 final_workspace=root)
-    assert "summary_facts" in prompt
+    assert "summary_facts" not in prompt
     ext_answer = DriverDecision(final_text=json.dumps(json.loads(answer().final_text) | {"summary_facts": {"note": 1}}))
-    assert _run(bp, loaded, tmp_path / "ws_ext", [call("write_note", DOC, 1), call("reserve", ARGS, 2), ext_answer],
-                system_prompt=prompt)[3].reward == 1.0
+    steps = [call("write_note", DOC, 1), call("reserve", ARGS, 2), ext_answer]
+    assert _run(bp, loaded, tmp_path / "ws_unrequested", steps, system_prompt=prompt)[3].reward == 0.0
+    requested = replace(bp, output_spec=replace(bp.output_spec, summary_facts={"note": 1}))
+    assert _run(requested, loaded, tmp_path / "ws_requested", steps)[3].reward == 1.0
     appended = _run(bp, loaded, tmp_path / "ws_append",
                     [call("write_note", {"path": DOC["path"], "body": f"Pending review.\n{DOC['body']}"}, 1),
                      call("reserve", ARGS, 2), answer()], system_prompt=prompt)[3]
@@ -405,7 +408,8 @@ def test_premature_write_and_audit_fixes_regression(tmp_path: Path) -> None:
         })()
 
     strict_bundle = replace(loaded, env_factory=wrap_factory)
-    ws_bp = replace(_workspace_blueprint(strict_bundle), instruction="Verify the current warehouse inspection note for hold-NEW.")
+    ws_bp = replace(_workspace_blueprint(strict_bundle),
+                    instruction=f"Set {DOC['path']} to the exact text {DOC['body']} Create hold-NEW for the reviewed slot.")
     ws_ep = list(eval_local_qwen._generated_episodes(
         [ws_bp], {ws_bp.domain_id: strict_bundle},
         ScriptedDriver([call("write_note", DOC, 1), call("reserve", ARGS, 2), answer()]),
@@ -441,6 +445,7 @@ def test_premature_write_and_audit_fixes_regression(tmp_path: Path) -> None:
             sv3._restore_witnesses(strict_bundle, empty_cat, [],
                                    manifest_ok | {"public_witnesses": {ws_bp.scenario_family: bad_witness}}, prev_eps)
     ext_ans = json.loads(answer().final_text) | {"summary_facts": {"note": 1}}
+    ws_bp = replace(ws_bp, output_spec=replace(ws_bp.output_spec, summary_facts={"note": 1}))
     ws_ext_ep = list(eval_local_qwen._generated_episodes(
         [ws_bp], {ws_bp.domain_id: strict_bundle},
         ScriptedDriver([call("write_note", DOC, 1), call("reserve", ARGS, 2), DriverDecision(final_text=json.dumps(ext_ans))]),

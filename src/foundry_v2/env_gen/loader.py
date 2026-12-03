@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import sys
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -14,7 +15,7 @@ from typing import Protocol
 from uuid import uuid4
 
 from foundry_v2.spec_pack import SpecPack, load_spec_pack
-from foundry_v2.types import Environment
+from foundry_v2.types import Environment, canonical_json_bytes
 
 _GENERATED_PREFIX = "_foundry_generated_"
 
@@ -33,7 +34,11 @@ class LoadedEnvironment:
     timeout_code: str
     timeout_message: str
     env_factory: EnvironmentFactory
+    bundle_digest: str
     seed_workspace: Path | None = None
+
+    def verify_bundle(self) -> str:
+        return _verify_digest(self.bundle_dir, self.bundle_digest)
 
 
 class _FreshSourceLoader(SourceFileLoader):
@@ -85,19 +90,52 @@ def episode_workspace(work_db: Path) -> Path:
     return work_db.with_suffix(".workspace")
 
 
+def file_sha256(path: Path) -> str:
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def compute_bundle_digest(bundle_dir: Path) -> str:
+    """Hash the same relative paths and file bytes at build and at task admission."""
+    required = {"spec_pack.json", "seed.db", "service.py"}
+    hashes = {}
+    for path in bundle_dir.rglob("*"):
+        relative = path.relative_to(bundle_dir)
+        name = relative.as_posix()
+        tree = relative.parts[0] in {"seed_workspace", "sources", "resources"}
+        source = path.suffix in {".py", ".sql"} and not any(
+            part.startswith(".") or part == "__pycache__" for part in relative.parts)
+        if name not in required and not (tree or source):
+            continue
+        if path.is_symlink():
+            raise ValueError(f"bundle artifact is a symlink: {relative}")
+        if path.is_file():
+            hashes[name] = file_sha256(path)
+    if missing := required - hashes.keys():
+        raise FileNotFoundError(f"missing bundle artifacts: {sorted(missing)}")
+    return hashlib.sha256(canonical_json_bytes(hashes)).hexdigest()
+
+
 def load_generated_env(bundle_dir: Path) -> LoadedEnvironment:
-    bundle = bundle_dir.resolve()
-    return _mount(bundle, load_spec_pack(bundle / "spec_pack.json"))
+    return _mount(bundle_dir.resolve())
 
 
-def _mount(bundle: Path, spec: SpecPack) -> LoadedEnvironment:
+def _verify_digest(bundle: Path, digest: str) -> str:
+    if compute_bundle_digest(bundle) != digest:
+        raise ValueError(f"loaded bundle changed on disk: {bundle}")
+    return digest
+
+
+def _mount(bundle: Path, spec: SpecPack | None = None) -> LoadedEnvironment:
+    digest = compute_bundle_digest(bundle)
+    spec = spec if spec is not None else load_spec_pack(bundle / "spec_pack.json")
     seed = bundle / "seed.db"
     seed_workspace = bundle / "seed_workspace"
-    if not seed.is_file():
-        raise FileNotFoundError(seed)
     build = _load_module(bundle / "service.py").build_environment
+    _verify_digest(bundle, digest)
 
     def env_factory(work_db: Path, seed_override: Path | None = None) -> Environment:
+        _verify_digest(bundle, digest)
         source = (seed_override if seed_override is not None else seed).resolve()
         if not source.is_file():
             raise FileNotFoundError(source)
@@ -113,5 +151,5 @@ def _mount(bundle: Path, spec: SpecPack) -> LoadedEnvironment:
         frozenset(tool.name for tool in spec.tools if tool.is_write),
         spec.timeout_error_code if spec.timeout_error_code is not None else f"{spec.domain_id}.timeout",
         spec.timeout_error_message if spec.timeout_error_message is not None else "Tool call timed out",
-        env_factory, seed_workspace if seed_workspace.is_dir() else None,
+        env_factory, digest, seed_workspace if seed_workspace.is_dir() else None,
     )

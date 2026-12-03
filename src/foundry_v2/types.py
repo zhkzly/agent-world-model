@@ -4,13 +4,15 @@ from __future__ import annotations
 
 import json
 import math
-from typing import Any, NotRequired, Protocol, TypedDict, cast, runtime_checkable
+from collections.abc import Mapping
+from typing import Any, Never, NotRequired, Protocol, TypedDict, cast, runtime_checkable
 
 from jsonschema.exceptions import SchemaError as MetaschemaError
 from jsonschema.validators import Draft202012Validator
 
 type JSONValue = None | bool | int | float | str | list[JSONValue] | dict[str, JSONValue]
 type JSONObject = dict[str, JSONValue]
+type SHA256Digest = str
 
 CONTRACT_ERROR_PREFIX = "contract."
 CONTRACT_UNKNOWN_TOOL = "contract.unknown_tool"
@@ -18,10 +20,8 @@ CONTRACT_INVALID_ARGUMENTS = "contract.invalid_arguments"
 _TOOL_SPEC_KEYS = frozenset({"name", "description", "input_schema", "output_schema"})
 _TOOL_ERROR_KEYS = frozenset({"code", "message", "details"})
 
-
 class EnvironmentContractError(Exception): ...
 class EnvironmentRuntimeError(Exception): ...
-
 
 class ToolSpec(TypedDict):
     name: str
@@ -29,18 +29,15 @@ class ToolSpec(TypedDict):
     input_schema: JSONObject
     output_schema: JSONObject
 
-
 class ToolError(TypedDict):
     code: str
     message: str
     details: NotRequired[JSONValue]
 
-
 class ToolObservation(TypedDict):
     ok: bool
     data: JSONValue | None
     error: ToolError | None
-
 
 @runtime_checkable
 class Environment(Protocol):
@@ -49,30 +46,54 @@ class Environment(Protocol):
     def invoke(self, tool_name: str, arguments: JSONObject) -> ToolObservation: ...
     def close(self) -> None: ...
 
-
 def is_json_value(v: Any) -> bool:
-    if v is None or isinstance(v, (bool, str, int)):
+    if isinstance(v, str):
+        try:
+            v.encode("utf-8")
+        except UnicodeEncodeError:
+            return False
+        return True
+    if v is None or isinstance(v, (bool, int)):
         return True
     if isinstance(v, float):
         return math.isfinite(v)
     if isinstance(v, list):
         return all(is_json_value(i) for i in v)
-    return isinstance(v, dict) and all(isinstance(k, str) and is_json_value(x) for k, x in v.items())
-
+    return isinstance(v, dict) and all(isinstance(k, str) and is_json_value(k) and is_json_value(x) for k, x in v.items())
 
 def is_json_object(v: Any) -> bool:
-    return isinstance(v, dict) and all(isinstance(k, str) and is_json_value(x) for k, x in v.items())
+    return isinstance(v, dict) and is_json_value(v)
 
+def _reject_constant(value: str) -> Never:
+    raise ValueError(f"non-finite JSON constant {value}")
+
+def parse_json(text: str | bytes) -> JSONValue:
+    value = json.loads(text, parse_constant=_reject_constant)
+    if not is_json_value(value):
+        raise ValueError("value is not finite UTF-8 JSON")
+    return cast(JSONValue, value)
 
 def canonical_json_bytes(v: Any) -> bytes:
     if not is_json_value(v):
         raise ValueError("value is not finite JSON")
     return json.dumps(v, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
 
+def json_equal(actual: JSONValue, expected: JSONValue) -> bool:
+    if isinstance(expected, dict):
+        return isinstance(actual, dict) and actual.keys() == expected.keys() and json_fields_match(actual, expected)
+    if isinstance(expected, list):
+        return isinstance(actual, list) and len(actual) == len(expected) and all(
+            json_equal(a, b) for a, b in zip(actual, expected, strict=True))
+    if type(expected) in (int, float):
+        return type(actual) in (int, float) and is_json_value(actual) and actual == expected
+    return type(actual) is type(expected) and is_json_value(actual) and actual == expected
+
+def json_fields_match(actual: Mapping[str, JSONValue], expected: Mapping[str, JSONValue]) -> bool:
+    return is_json_value(dict(actual)) and all(is_json_value(key) and key in actual and json_equal(actual[key], value)
+                                               for key, value in expected.items())
 
 def success_observation(data: JSONValue) -> ToolObservation:
     return {"ok": True, "data": data, "error": None}
-
 
 def failure_observation(code: str, message: str, details: JSONValue | None = None) -> ToolObservation:
     err: ToolError = {"code": code, "message": message}
@@ -80,11 +101,9 @@ def failure_observation(code: str, message: str, details: JSONValue | None = Non
         err["details"] = details
     return {"ok": False, "data": None, "error": err}
 
-
 def is_contract_observation(obs: ToolObservation) -> bool:
     err = obs.get("error")
     return not obs.get("ok") and isinstance(err, dict) and str(err.get("code", "")).startswith(CONTRACT_ERROR_PREFIX)
-
 
 def validate_schema(schema: Any, *, require_object: bool = False, role: str) -> None:
     if not is_json_object(schema):
@@ -96,12 +115,10 @@ def validate_schema(schema: Any, *, require_object: bool = False, role: str) -> 
     if require_object and schema.get("type") != "object":
         raise EnvironmentContractError(f"{role} schema must have root type 'object'")
 
-
 def validate_instance(instance: Any, schema: JSONObject, *, role: str) -> None:
     err = next(Draft202012Validator(schema).iter_errors(instance), None)
     if err is not None:
         raise EnvironmentContractError(f"{role} schema mismatch: {err.message}")
-
 
 def validate_tool_catalog(specs: Any) -> dict[str, ToolSpec]:
     if not isinstance(specs, tuple):
@@ -118,8 +135,7 @@ def validate_tool_catalog(specs: Any) -> dict[str, ToolSpec]:
         index[name] = cast(ToolSpec, spec)
     return index
 
-
-def validate_observation(obs: Any, spec: ToolSpec | None = None, *, role: str = "invoke") -> None:
+def validate_observation(obs: Any, spec: ToolSpec | None = None, *, role: str = "invoke", allow_contract_errors: bool = False) -> None:
     if not isinstance(obs, dict) or set(obs) != {"ok", "data", "error"} or not isinstance(obs["ok"], bool):
         raise EnvironmentRuntimeError(f"{role} returned malformed ToolObservation")
     if obs["ok"]:
@@ -135,9 +151,9 @@ def validate_observation(obs: Any, spec: ToolSpec | None = None, *, role: str = 
     if obs["data"] is not None or not isinstance(err, dict) or not set(err) <= _TOOL_ERROR_KEYS:
         raise EnvironmentRuntimeError(f"{role} invalid ok=False observation")
     code, msg = err.get("code"), err.get("message")
-    if not isinstance(code, str) or not code or code.startswith(CONTRACT_ERROR_PREFIX) or not isinstance(msg, str):
+    if (not isinstance(code, str) or not code or not isinstance(msg, str)
+            or not allow_contract_errors and code.startswith(CONTRACT_ERROR_PREFIX)):
         raise EnvironmentRuntimeError(f"{role} invalid or reserved error {err!r}")
-
 
 class ValidatedEnvironment:
     def __init__(self, inner: Environment) -> None:

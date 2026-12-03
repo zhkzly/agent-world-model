@@ -31,9 +31,10 @@ from foundry_v2.env_gen.backend import CodeGenBackend, CodeGenResponse, OpenAIJS
 from foundry_v2.env_gen.discovery import _facts
 from foundry_v2.env_gen.loader import LoadedEnvironment, episode_workspace, load_generated_env
 from foundry_v2.episodes import EpisodeRecord, TurnCall
+from foundry_v2.openai_driver import OpenAIChatDriver
 from foundry_v2.proxy import FaultMode, FaultProxy, FaultRule, LedgerEntry
 from foundry_v2.rsi.dataset import _lengths, episode_to_chat_messages, export_verified_sft, prepare_sft
-from foundry_v2.runner import DriverDecision, OpenAIChatDriver, chat_tools
+from foundry_v2.runner import DriverDecision, chat_tools
 from foundry_v2.snapshot import (
     RowChange,
     WorkspaceChange,
@@ -56,6 +57,8 @@ from foundry_v2.task_gen.screen import (
     seed_id_values,
 )
 from foundry_v2.task_gen.synthesizer import SynthesisUsage, complete_packet
+from foundry_v2.task_spec import artifact_payload
+from foundry_v2.task_spec.replay import replay_writes
 from foundry_v2.types import Environment, JSONObject, JSONValue, ToolObservation, ValidatedEnvironment
 from foundry_v2.verifier import parse_neutral_output
 
@@ -577,7 +580,7 @@ def _coverage_cells(loaded: LoadedEnvironment, catalog: Catalog) -> list[Coverag
         text = "Matched and reviewed." if fault else f"Reviewed for the current service request: {dest.title}."
         cells[kind].append(CoverageCell(
             family, kind, subject, target, tuple(t.name for t in actions), source, dest,
-            WorkspaceRule(dest.path, frozenset({"update"})), bp.WorkspaceMatch(dest.path, contains=(text,)),
+            WorkspaceRule(dest.path, frozenset({"update"})), bp.WorkspaceMatch(dest.path, exact=text),
             cluster, refused, actions[0].policy_ids[0] if refused else None, fault.name if fault else None,
             downstream.name if downstream else None))
 
@@ -1018,7 +1021,10 @@ def _synthesize_instruction(bundle: LoadedEnvironment, catalog: Catalog, cell: C
 
 def _compile_cell(bundle: LoadedEnvironment, catalog: Catalog, cell: CoverageCell, exploration: Exploration,
                   witness: list[ScenarioCall], snapshot: WitnessState, instruction: str) -> list[bp.TaskBlueprint]:
-    rule, assertions = bp.obligations(bundle, snapshot["db_changes"])
+    creation_args = {(change.table, change.pk): entry.arguments
+                     for entry, changes, _, _ in replay_writes(bundle, bundle.seed_db, None, snapshot["ledger"])
+                     for change in changes if change.op == "insert"}
+    rule, assertions = bp.obligations(bundle, snapshot["db_changes"], creation_args=creation_args)
     readers = set().union(*(g.keys() for g in exploration.facts))
     writes = dict(Counter(cell.actions))
     process = bp.ProcessSpec("normal_write", cell.actions, tuple(sorted(readers)), writes,
@@ -1042,7 +1048,8 @@ def _compile_cell(bundle: LoadedEnvironment, catalog: Catalog, cell: CoverageCel
         bp.bundle_digest(bundle), bp.digest(bundle.seed_db), None, None,
         instruction, "operations request", (), rule, assertions, process, output, entities,
         tuple(sorted(readers | writes.keys())), pattern, (frozenset(writes), pattern, "l4_composite", complexity),
-        allowed_workspace_writes=(cell.workspace_rule,), workspace_assertions=(cell.workspace_assertion,))
+        allowed_workspace_writes=(cell.workspace_rule,), workspace_assertions=(cell.workspace_assertion,),
+        policy_id=cell.refusal_policy)
     if not cell.fault_write:
         return [core]
 
@@ -1095,7 +1102,8 @@ def _audit_evidence(bundle: LoadedEnvironment, catalog: Catalog, cell: CoverageC
     if _REDACTED.search(_wire(obs_trace)):
         raise ValueError("gateway redaction in blind episode")
     parsed, _ = parse_neutral_output(
-        episode.final_text, allow_extended=bool(task.output_spec.expected_outcomes or task.workspace_assertions)
+        episode.final_text,
+        allow_extended=bool(task.output_spec.expected_outcomes or task.workspace_assertions or task.output_spec.checks_summary),
     )
     packet: dict[str, object] = {
         "instruction": task.instruction, "reset_observation": reset, "policy_doc": bundle.spec_pack.policy_text(),
@@ -1320,7 +1328,7 @@ def discover_v3_tasks(
     def publish() -> dict[str, Any]:
         flat = [(family, task, episode, reason) for family in admitted for task, episode, reason in
                 zip(family.blueprints, family.episodes, family.audit_reasons, strict=True)]
-        tasks = previous_tasks | {task.task_id: asdict(task) for _, task, _, _ in flat}
+        tasks = previous_tasks | {task.task_id: artifact_payload(task) for _, task, _, _ in flat}
         episodes = [*previous_episodes, *(episode.to_public_view() for _, _, episode, _ in flat)]
         train = out_dir / "v3_train.jsonl"
         with tokenize_lock:

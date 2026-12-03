@@ -12,8 +12,6 @@ from subprocess import run
 from time import perf_counter
 from typing import Protocol
 
-from openai import OpenAI, omit
-
 from foundry_v2.types import JSONObject
 
 DEFAULT_MODEL = "gpt-6.2-sol-fast"
@@ -64,11 +62,15 @@ class OpenAIJSONBackend:
     def __init__(
         self, model: str = DEFAULT_MODEL, *, base_url: str | None = None, api_key: str | None = None,
     ) -> None:
+        from openai import OpenAI
+
         self.model = model
         self.usage = Usage()
         self._client = OpenAI(base_url=base_url, api_key=api_key)
 
     def _complete(self, system: str, user: str, *, as_json: bool, max_completion_tokens: int | None = None) -> CodeGenResponse:
+        from openai import omit
+
         start = perf_counter()
         client = self._client if max_completion_tokens is None else self._client.with_options(max_retries=0)
         response = client.chat.completions.create(

@@ -90,29 +90,17 @@ class SpecPack:
                 raise SpecPackError(f"tool {t.name!r} mutates unknown table")
 
     def to_dict(self) -> JSONObject:
-        raw = asdict(self)
-        raw["entities"] = [
-            {**e, "primary_key": list(e["primary_key"])} for e in raw["entities"]
-        ]
-        raw["policies"] = list(raw["policies"])
-        for item in raw["entities"] + raw["policies"]:
-            for field in ("source_quotes", "columns", "natural_keys"):
-                if field in item:
-                    if item[field] == ():
-                        del item[field]
-                    else:
-                        item[field] = list(item[field])
-        for field in ("timeout_error_code", "timeout_error_message"):
-            if raw[field] is None:
-                del raw[field]
-        raw["tools"] = [
-            {**t, "policy_ids": list(t["policy_ids"]), "mutates_tables": list(t["mutates_tables"])}
-            for t in raw["tools"]
-        ]
-        for tool in raw["tools"]:
-            if paths := tool.pop("mutates_workspace_paths"):
-                tool["mutates_workspace_paths"] = list(paths)
-        return cast(JSONObject, raw)
+        def wire_fields(fields: list[tuple[str, Any]]) -> dict[str, Any]:
+            result = {}
+            for name, value in fields:
+                if value == () and name in {"source_quotes", "columns", "natural_keys", "mutates_workspace_paths"}:
+                    continue
+                if value is None and name in {"timeout_error_code", "timeout_error_message"}:
+                    continue
+                result[name] = list(value) if isinstance(value, tuple) else value
+            return result
+
+        return cast(JSONObject, asdict(self, dict_factory=wire_fields))
 
     @property
     def digest(self) -> str:

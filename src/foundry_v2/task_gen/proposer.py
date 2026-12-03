@@ -15,11 +15,12 @@ from typing import Literal, NotRequired, TypedDict, cast, get_args
 from foundry_v2.env_gen.backend import CodeGenBackend
 from foundry_v2.env_gen.loader import LoadedEnvironment
 from foundry_v2.proxy import FaultRule
-from foundry_v2.snapshot import RowChange, backup_sqlite, diff_sqlite, ident, open_readonly_sqlite
+from foundry_v2.snapshot import RowChange, backup_sqlite, diff_sqlite, ident, open_readonly_sqlite, workspace_digest
 from foundry_v2.task_gen import blueprint as bp
 from foundry_v2.task_gen.blueprint import RefusalFact, ScenarioCall
 from foundry_v2.task_gen.diversity import load_seed_rows, relevant_seed_rows, stratified_sample, timestamp
 from foundry_v2.task_gen.synthesizer import REGISTERS, SynthesisUsage, TokenBudgetExhausted, complete_packet
+from foundry_v2.task_spec import effective_workspace_path, seed_override_relpath
 from foundry_v2.types import JSONObject, JSONValue, ToolObservation, ValidatedEnvironment
 from foundry_v2.verifier import ComplexityTier
 
@@ -82,7 +83,8 @@ Use {{$prev.field}} to copy a full argument value from the prior write or last r
 m1_fault_twin uses one non-idempotent write and a public read that distinguishes pre- and post-write state.
 m2_boundary_twin uses one write, expected_policy_id and outside (overrides reset_clock_utc, target_calls or instruction).
 Use the exact boundary clock or operand value on the allowed side and a clock or value just outside it on the refusal side.
-Supply refusal_facts [{"table": "...", "where": {full primary key}, "fields": ["column", ...]}] with the decisive existing row facts that prove the refusal.
+Supply refusal_facts [{"table": "...", "where": {full primary key or parent foreign key}, "fields": ["column", ...]}] with the decisive existing row facts that prove the refusal.
+For a balance based on detail rows, use the parent selector and list every decisive numeric column with aggregate "sum".
 Provide reachable reads. The two sides share the entity, action and style.
 Only omit an operand or ID if a public read tool in tools can uniquely look it up from public facts given in instruction.
 Put every other required operand and ID, including IDs for related entities, explicitly in instruction.
@@ -229,6 +231,7 @@ def _run_case(loaded: LoadedEnvironment, recipe: ScenarioRecipe, seed: Path,
                         unique[key] = call, read(call)
                 before = list(unique.values())
             executed: list[ScenarioCall] = []
+            creation_args: dict[tuple[str, tuple[JSONValue, ...]], JSONObject] = {}
             first: tuple[RowChange, ...] = ()
             previous = explicit[-1][1]["data"] if explicit else None
             error = ""
@@ -244,6 +247,8 @@ def _run_case(loaded: LoadedEnvironment, recipe: ScenarioRecipe, seed: Path,
                 elif not result["ok"] or not step or any(c.table not in tools[tool].mutates_tables for c in step):
                     raise GroundingError(f"expected_in_scope_write:{tool}:{error or 'empty_or_out_of_scope_diff'}")
                 for change in step:
+                    if change.op == "insert":
+                        creation_args[change.table, change.pk] = args
                     for col in change.changed_columns:
                         if change.after is not None and col.endswith("_utc") and (value := change.after[col]) is not None:
                             written = timestamp(value)
@@ -302,7 +307,7 @@ def _run_case(loaded: LoadedEnvironment, recipe: ScenarioRecipe, seed: Path,
                     raise GroundingError("idempotent_write")
                 relevant = [c for c in changes if c.op == "insert" or (c.table, c.pk) == identity]
                 after = [(call, read(call, post)) for call, _ in before]
-                recovery = bp.bind_fault_recovery(loaded, before, after, relevant, base, executed[0]["arguments"])
+                recovery = bp.bind_fault_recovery(loaded, before, after, relevant, base, executed[0]["arguments"], seed=seed)
                 if recovery is None:
                     raise GroundingError("no_entity_bound_recovery")
                 processes = recovery
@@ -322,13 +327,19 @@ def _run_case(loaded: LoadedEnvironment, recipe: ScenarioRecipe, seed: Path,
              "reset_clock_utc": clock, "target_calls": executed,
              **({"error_code": error} if refused else {"observed_diff": [
                  {"table": c.table, "op": c.op, "pk": c.pk, "before": c.before, "after": c.after} for c in changes]})}
-    rules, assertions = bp.obligations(loaded, changes)
+    rules, assertions = bp.obligations(loaded, changes, seed=seed, creation_args=creation_args)
     domain = loaded.spec_pack.domain_id
     entities = {f"{domain}/{identity[0]}/{list(identity[1])!r}"}
     entities.update(f"{domain}/{c.table}/{list(c.pk)!r}" for c in changes)
-    entities.update(f"{domain}/{f['table']}/{[f['where'][k] for k in loaded.primary_keys[f['table']]]!r}"
-                    for f in recipe.get("refusal_facts", []) if refused)
+    if refused:
+        for fact in recipe.get("refusal_facts", []):
+            table, where = fact["table"], fact["where"]
+            pk = loaded.primary_keys[table]
+            selector = [where[k] for k in pk] if set(pk) <= where.keys() else sorted(where.items())
+            entities.add(f"{domain}/{table}/{selector!r}")
     hashes = bp.bundle_digest(loaded), bp.digest(seed)
+    override = seed_override_relpath(seed, loaded.bundle_dir) if seed.resolve() != loaded.seed_db else None
+    ws = effective_workspace_path(seed, loaded) if override else None
     result_cases: list[GroundedRecipe] = []
     for tag, process in zip(tags, processes, strict=True):
         tiers: dict[bp.MechanismTag, ComplexityTier] = {"l1_direct": "L1", "l2_chain": "L2", "l4_composite": "L4"}
@@ -342,11 +353,13 @@ def _run_case(loaded: LoadedEnvironment, recipe: ScenarioRecipe, seed: Path,
             pattern = (*writes, *reads, *(writes if process.mode == "pre_commit_drop" else ()))
         policy = recipe.get("expected_policy_id")
         task = bp.TaskBlueprint(f"{family}-{tag}", family, domain, tag if tag in bp.BUCKETS else bp.BUCKETS[0], tier, tag,
-            policies, *hashes, str(seed.resolve()) if seed != loaded.seed_db else None, reset, recipe["instruction"],
+            policies, *hashes, override,
+            reset, recipe["instruction"],
             recipe["style_register"], faults, rules, assertions, process,
             bp.OutputSpec("refused" if refused else "completed", policy if refused else None, str(row[target["column"]])),
             tuple(sorted(entities)), tuple(sorted(set(process.read_tools + writers))), pattern,
-            (frozenset(process.expected_write_counts), pattern, tag, policy or tier))
+            (frozenset(process.expected_write_counts), pattern, tag, policy or tier), policy_id=policy or None,
+            effective_workspace_digest=workspace_digest(ws) if ws is not None else None)
         result_cases.append(GroundedRecipe(task, audit,
             frozenset(fact["table"] for fact in recipe.get("refusal_facts", ())) if refused else frozenset()))
     return result_cases

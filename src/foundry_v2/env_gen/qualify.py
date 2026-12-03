@@ -238,11 +238,16 @@ def _probe(loaded: LoadedEnvironment, cwd: Path) -> None:
         snapshot.backup_workspace(loaded.seed_workspace, input_db.with_name("seed_workspace"))
     raw = loaded.env_factory(work, seed_override=input_db)
     with closing(types.ValidatedEnvironment(raw)) as env:
+        def reset(start: types.JSONObject | None) -> None:
+            clock = start["clock_utc"] if start else spec.clock_utc
+            _require(env.reset(start) == {"clock_utc": clock} and getattr(raw, "clock_utc", clock) == clock,
+                     f"reset({start!r}) did not set clock_utc with the exact payload {{'clock_utc': {clock!r}}}")
+
         expected = {t.name: {"name": t.name, "description": t.description,
                             "input_schema": t.input_schema, "output_schema": t.output_schema} for t in spec.tools}
         actual = {t["name"]: dict(t) for t in env.tools()}
         _require(actual == expected, f"tool catalog differs from SpecPack; expected {expected!r}, got {actual!r}")
-        env.reset(None)
+        reset(None)
         unknown = "__foundry_unknown__"
         while unknown in expected:
             unknown += "_"
@@ -260,12 +265,8 @@ def _probe(loaded: LoadedEnvironment, cwd: Path) -> None:
                 ws = episode_workspace(work)
                 ws.mkdir(exist_ok=True)
                 (ws / "__foundry_reset_probe__").write_text("must disappear")
-            observation = env.reset(start)
+            reset(start)
             _delta(loaded, seed, work, f"reset({start!r})", seed=True, sql_error=f"reset({start!r}) did not restore seed")
-            clock = start["clock_utc"] if start else spec.clock_utc
-            reported = observation.get("clock_utc", clock) if isinstance(observation, dict) else clock
-            _require(reported == clock and getattr(raw, "clock_utc", clock) == clock,
-                     f"reset({start!r}) did not set clock_utc")
         for tool in spec.tools:
             if not tool.is_write or loaded.seed_workspace or _two_plane(spec):
                 for args in _samples(tool, seed, spec):
@@ -278,7 +279,7 @@ def _probe(loaded: LoadedEnvironment, cwd: Path) -> None:
                     _delta(loaded, seed, work, tool.name, tool if tool.is_write and result["ok"] else None, seed=True,
                            sql_error="" if tool.is_write else f"read tool {tool.name} mutated work_db")
                     if tool.is_write:
-                        env.reset(starts[-1])
+                        reset(starts[-1])
         if spec.tools:
             tool = next((t for t in spec.tools if t.is_write), spec.tools[0])
             proxy = _fault(loaded, env, tool.name, "pre_commit_drop")

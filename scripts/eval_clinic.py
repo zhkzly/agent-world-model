@@ -29,7 +29,8 @@ from benchmarks.clinic_ops.service import (  # noqa: E402
 from benchmarks.clinic_ops.suite import build_clinic_suite  # noqa: E402
 
 from foundry_v2.episodes import append_episode_jsonl  # noqa: E402
-from foundry_v2.runner import OpenAIChatDriver, run_episode, summarize_episodes  # noqa: E402
+from foundry_v2.openai_driver import OpenAIChatDriver  # noqa: E402
+from foundry_v2.runner import run_episode, summarize_episodes  # noqa: E402
 from foundry_v2.spec_pack import save_spec_pack  # noqa: E402
 
 SCORING_VERSION = "foundry-v2-clinic-eval/1"

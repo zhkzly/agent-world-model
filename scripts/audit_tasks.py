@@ -18,69 +18,27 @@ from tempfile import TemporaryDirectory
 from typing import Any
 
 from foundry_v2.env_gen.loader import LoadedEnvironment, load_generated_env
-from foundry_v2.proxy import FaultRule
-from foundry_v2.runner import DriverCall, DriverDecision, ScriptedDriver
-from foundry_v2.snapshot import WorkspaceRule, WriteRule, diff_workspace
-from foundry_v2.task_gen.blueprint import (
-    BUCKETS,
-    AggregateCheck,
-    OutcomeSpec,
-    OutputSpec,
-    ProcessSpec,
-    RowMatch,
-    TaskBlueprint,
-    WorkspaceMatch,
-    effective_seed_path,
-)
+from foundry_v2.snapshot import diff_workspace
 from foundry_v2.task_gen.diversity import (
     load_seed_rows,
     relevant_seed_rows,
 )
-from foundry_v2.task_gen.screen import COMPACT_CONTEXT_PROMPT, screen_task
+from foundry_v2.task_spec import (
+    BUCKETS,
+    TaskBlueprint,
+    decode_blueprint,
+    effective_seed_path,
+    replay_driver,
+    screen_task,
+)
+from foundry_v2.task_spec.replay import replay_decision as replay_decision
+from foundry_v2.task_spec.screen import COMPACT_CONTEXT_PROMPT
 from foundry_v2.types import JSONObject
 
+read_blueprint = decode_blueprint
 
 def read_jsonl(path: Path) -> list[dict[str, Any]]:
     return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
-
-
-def read_blueprint(raw: dict[str, Any]) -> TaskBlueprint:
-    raw = dict(raw)
-    raw["fault_rules"] = tuple(FaultRule(**r) for r in raw["fault_rules"])
-    raw["allowed_writes"] = tuple(WriteRule(r["table"], frozenset(r["ops"]),
-        None if r["allowed_columns"] is None else frozenset(r["allowed_columns"]),
-        None if r["allowed_pks"] is None else frozenset(map(tuple, r["allowed_pks"]))) for r in raw["allowed_writes"])
-    raw["state_assertions"] = tuple(AggregateCheck(**a) if "agg" in a else RowMatch(
-        a["table"], a["where"], {k: tuple(v) for k, v in a["expected"].items()}, a["count"]) for a in raw["state_assertions"])
-    process = raw["process_spec"]
-    raw["process_spec"] = ProcessSpec(**{**process, **{key: tuple(process.get(key, ()))
-                                         for key in ("write_tools", "read_tools", "absent_error_codes",
-                                                     "required_fact_groups", "required_fact_keys", "forbidden_writes")}})
-    output = dict(raw["output_spec"])
-    output["expected_outcomes"] = tuple(OutcomeSpec(**item) for item in output.get("expected_outcomes", ()))
-    raw["output_spec"] = OutputSpec(**output)
-    raw["allowed_workspace_writes"] = tuple(
-        WorkspaceRule(r["path_prefix"], frozenset(r["ops"])) for r in raw.get("allowed_workspace_writes", ()))
-    raw["workspace_assertions"] = tuple(
-        WorkspaceMatch(item["path"], item.get("exists", True), tuple(item.get("contains", ())))
-        for item in raw.get("workspace_assertions", ()))
-    for field in ("policy_ids", "primary_entities", "tool_subgraph", "read_write_pattern"):
-        raw[field] = tuple(raw[field])
-    tools, pattern, mechanism, tier = raw["signature_4d"]
-    raw["signature_4d"] = frozenset(tools), tuple(pattern), mechanism, tier
-    return TaskBlueprint(**raw)
-
-
-def replay_decision(turn: dict[str, Any]) -> DriverDecision:
-    calls = tuple(DriverCall(call["call_id"], call["tool_name"], call.get("raw_arguments", call["arguments"]))
-                  for call in turn["calls"])
-    return DriverDecision(calls, None if calls else turn["raw_text"], turn["prompt_tokens"], turn["completion_tokens"],
-                          assistant_text=turn["raw_text"] if calls else None)
-
-
-def replay_driver(witness: dict[str, Any]) -> ScriptedDriver:
-    decisions = [replay_decision(turn) for turn in witness["turns"]]
-    return ScriptedDriver(decisions, max_turns=witness["policy"]["max_turns"])
 
 
 BRIEF_SYSTEM_PREFIX = "Follow these operational policies. Ground every ID in prior tool observations."
@@ -91,8 +49,8 @@ def brief_system_prompt(task: TaskBlueprint, bundle: LoadedEnvironment) -> str:
     clock = (task.reset_start or {}).get("clock_utc") or pack.clock_utc
     format_text = ('Return only JSON with status ("completed" or "refused"), entity_id and policy_id '
                    '(strings or null), and a nonempty summary.')
-    if task.output_spec.expected_outcomes or task.workspace_assertions:
-        format_text += " An optional summary_facts value is an object."
+    if task.output_spec.checks_summary:
+        format_text += " Include a summary_facts object with the requested facts."
     if task.output_spec.expected_outcomes:
         format_text += (" Include an outcomes array of objects with status, entity_id, policy_id, "
                         "and optional item_key (string or null).")

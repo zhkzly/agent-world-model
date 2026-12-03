@@ -5,9 +5,12 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import sys
 from collections.abc import Callable, Sequence
+from contextlib import ExitStack, closing, redirect_stdout
 from importlib import import_module
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 COMMANDS = {
     "build-env": "build_env",
@@ -28,12 +31,31 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command == "verify-freeze":
         return _verify_freeze(args.args)
     if args.command == "serve-mcp":
-        from foundry_v2.mcp.server import main as serve_mcp
-
-        return serve_mcp(args.args)
+        return _serve_mcp(args.args)
 
     script_main: Callable[[Sequence[str]], int | None] = import_module(f"scripts.{COMMANDS[args.command]}").main
     return script_main(args.args) or 0
+
+
+def _serve_mcp(argv: Sequence[str]) -> int:
+    from foundry_v2.env_gen.loader import load_generated_env
+    from foundry_v2.mcp.server import serve_mcp_stdio
+    from foundry_v2.types import ValidatedEnvironment
+
+    parser = argparse.ArgumentParser(prog="foundry serve-mcp", description="Serve a validated environment over JSON-RPC.")
+    parser.add_argument("--bundle", type=Path, required=True)
+    parser.add_argument("--work-db", type=Path)
+    parser.add_argument("--clock-utc")
+    args = parser.parse_args(argv)
+    stdout = sys.stdout
+    with ExitStack() as stack:
+        stack.enter_context(redirect_stdout(sys.stderr))
+        work_db = args.work_db or Path(stack.enter_context(TemporaryDirectory())) / "work.db"
+        loaded = load_generated_env(args.bundle)
+        env = stack.enter_context(closing(ValidatedEnvironment(loaded.env_factory(work_db))))
+        env.reset({"clock_utc": args.clock_utc} if args.clock_utc else None)
+        serve_mcp_stdio(env, sys.stdin, stdout)
+    return 0
 
 
 def _verify_freeze(argv: Sequence[str]) -> int:

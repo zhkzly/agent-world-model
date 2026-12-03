@@ -12,12 +12,13 @@ from types import SimpleNamespace
 import pytest
 
 from foundry_v2.env_gen.loader import LoadedEnvironment, load_generated_env
+from foundry_v2.openai_driver import OpenAIChatDriver
 from foundry_v2.proxy import FaultRule, LedgerEntry
-from foundry_v2.runner import DriverCall, DriverDecision, OpenAIChatDriver, ScriptedDriver, run_episode
+from foundry_v2.runner import DriverCall, DriverDecision, ScriptedDriver, run_episode
 from foundry_v2.snapshot import WriteRule, backup_sqlite, open_readonly_sqlite
 from foundry_v2.spec_pack import ToolContract, save_spec_pack
 from foundry_v2.task_gen import AggregateCheck, OutputSpec, ProcessSpec, RowMatch, TaskBlueprint, compile_blueprint
-from foundry_v2.task_gen.blueprint import digest
+from foundry_v2.task_gen.blueprint import bundle_digest, digest
 from foundry_v2.task_gen.proposer import GroundingError, ScenarioRecipe, ground_recipe
 from foundry_v2.task_gen.screen import check_static, mutation_checks, prompt_is_clean, screen_task
 from foundry_v2.types import CONTRACT_INVALID_ARGUMENTS
@@ -66,7 +67,7 @@ def blueprint(loaded: LoadedEnvironment, *, mode: str = "pre_commit_drop") -> Ta
                           expected_retry_args=ARGS)
     return TaskBlueprint("task", "family", loaded.spec_pack.domain_id, mechanism if fault else "normal_l1_l2",
                          "L3" if fault else "L1", mechanism, ("POL-WH-01",),
-                         loaded.spec_pack.digest, digest(loaded.seed_db), None, {"clock_utc": CLOCK},
+                         bundle_digest(loaded), digest(loaded.seed_db), None, {"clock_utc": CLOCK},
                          "Create hold hold-NEW in slot-1. Report the hold ID.", "operations ticket", fault,
                          (WriteRule("holds", frozenset({"insert"}), frozenset({"slot_id", "status", "hold_id"}),
                                     frozenset({("hold-NEW",)})),),
@@ -150,6 +151,7 @@ def test_not_found_at_parent_only_is_not_hold_absence(tmp_path: Path) -> None:
 
     with closing(sqlite3.connect(loaded.seed_db)) as conn, conn:
         conn.execute("DELETE FROM holds WHERE slot_id=?", (parent_args["slot_id"],))
+    loaded = load_generated_env(tmp_path)
     recipe = ScenarioRecipe(kind="m1_fault_twin", instruction=bp.instruction, style_register="dispatch note",
                             reset_clock_utc=CLOCK, expected_outcome="succeed",
                             target_entity={"table": "holds", "column": "hold_id", "where": FIND},
@@ -208,7 +210,8 @@ def test_effective_seed_aggregate_and_output_query(tmp_path: Path) -> None:
     backup_sqlite(loaded.seed_db, override)
     with closing(sqlite3.connect(override)) as conn, conn:
         conn.execute("UPDATE slots SET free_units=97 WHERE slot_id='slot-1'")
-    bp = replace(bp, state_assertions=(AggregateCheck("slots", {"slot_id": "slot-1"}, "sum", "free_units", delta_vs_seed=0),),
+    bp = replace(bp, seed_override_path=override.name, seed_digest=digest(override),
+                 state_assertions=(AggregateCheck("slots", {"slot_id": "slot-1"}, "sum", "free_units", delta_vs_seed=0),),
                  output_spec=OutputSpec("completed", entity_id_query={"table": "slots", "column": "slot_id", "where": {"free_units": 97}}))
     task = compile_blueprint(bp, loaded, effective_seed=override)
     with closing(open_readonly_sqlite(override)) as conn:
@@ -261,7 +264,7 @@ def test_refusal_requires_decisive_fact_and_no_write(
     assert episode.axes is not None and episode.axes.state_ok and not episode.axes.process_ok
     assert ledger[-1] == LedgerEntry(2, 2, 0, "reserve", {}, True, False, None,
                                     False, None, False, None, False, CONTRACT_INVALID_ARGUMENTS, None)
-    monkeypatch.setattr("foundry_v2.task_gen.screen.compile_blueprint",
+    monkeypatch.setattr("foundry_v2.task_spec.screen.compile_blueprint",
                         lambda *args, **kwargs: replace(task, process_check=lambda _: (True, "weak")))
     assert screen_task(bp, loaded, lambda: ScriptedDriver([])).rejection == "anti_triviality:refused"
 
@@ -301,7 +304,7 @@ def test_chat_driver_keeps_tool_turn_text_without_altering_wire(monkeypatch: pyt
                 usage=SimpleNamespace(prompt_tokens=10, completion_tokens=4))
 
     fake = SimpleNamespace(chat=SimpleNamespace(completions=Provider()))
-    monkeypatch.setattr("foundry_v2.runner.OpenAI", lambda **kwargs: fake)
+    monkeypatch.setattr("foundry_v2.openai_driver.OpenAI", lambda **kwargs: fake)
     driver = OpenAIChatDriver(model_id="test", base_url="http://localhost", api_key="dummy")
     driver.start("policy", "instruction", {}, ())
     decision = driver.next_decision(())

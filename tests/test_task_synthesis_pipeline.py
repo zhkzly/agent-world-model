@@ -7,7 +7,7 @@ import re
 import sqlite3
 from collections import Counter
 from contextlib import closing
-from dataclasses import asdict, replace
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -17,7 +17,8 @@ from scripts.synthesize_tasks import synthesize
 
 from foundry_v2.env_gen.backend import CodeGenResponse, FakeBackend, OpenAIJSONBackend
 from foundry_v2.env_gen.loader import LoadedEnvironment, load_generated_env
-from foundry_v2.runner import DriverDecision, OpenAIChatDriver, ScriptedDriver, run_episode
+from foundry_v2.openai_driver import OpenAIChatDriver
+from foundry_v2.runner import DriverDecision, ScriptedDriver, run_episode
 from foundry_v2.snapshot import RowChange, backup_sqlite
 from foundry_v2.spec_pack import EntitySpec, PolicyClause, SpecPack, ToolContract, save_spec_pack
 from foundry_v2.task_gen import BUCKETS, SynthesisRequest, compile_blueprint
@@ -33,6 +34,7 @@ from foundry_v2.task_gen.proposer import (
 )
 from foundry_v2.task_gen.screen import screen_task
 from foundry_v2.task_gen.synthesizer import REGISTERS, SynthesisUsage, clarify_instruction
+from foundry_v2.task_spec import artifact_payload, effective_seed_path
 from foundry_v2.types import success_observation
 from test_task_blueprint_and_mutations import answer, blueprint, call, make_bundle
 
@@ -353,7 +355,7 @@ def test_unseen_library_full_pipeline_and_replay(tmp_path: Path) -> None:
     witnesses = {doc["task_id"]: doc for doc in read_jsonl(out / "teacher_episodes.jsonl")}
     assert len(tasks) == len(witnesses) == manifest["sft_eligible"] == 10
     assert manifest["realized_by_split"] == {"train": 8, "dev_holdout": 2}
-    assert all(json.loads(json.dumps(asdict(task), default=lambda v: sorted(v, key=repr))) == doc
+    assert all(artifact_payload(task) == doc
                for task, doc in zip(tasks, docs, strict=True))
     keys = {name: {entity for task in tasks if task.split == name for entity in task.primary_entities}
             for name in ("train", "dev_holdout")}
@@ -535,7 +537,8 @@ def test_effective_seed_is_used_by_proposal_grounding_and_verifier(tmp_path: Pat
     assert len({row["accession"] for row in books["sample_rows"]}) == 25
     assert {1, 37} <= {row["copies"] for row in books["sample_rows"]}
     grounded, = ground_recipe(loaded, renewal(1), seed_override=seed)
-    assert grounded.blueprint.seed_digest == digest(seed) and grounded.blueprint.seed_override_path == str(seed)
+    assert grounded.blueprint.seed_digest == digest(seed) and grounded.blueprint.seed_override_path == "../override.db"
+    assert effective_seed_path(grounded.blueprint, loaded) == seed
     assert grounded.audit_case["observed_diff"][0]["after"]["term_days"] == 62
     assert screen_task(grounded.blueprint, loaded, LibraryTeacher).rejection is None
     assert digest(loaded.seed_db) == original
@@ -719,8 +722,8 @@ def test_provider_requires_both_token_counts_for_metering(monkeypatch, prompt, c
     message = SimpleNamespace(content="{}", tool_calls=[])
     response = SimpleNamespace(choices=[SimpleNamespace(message=message)], usage=usage, model="fixture")
     fake = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=lambda **_: response)))
-    monkeypatch.setattr("foundry_v2.env_gen.backend.OpenAI", lambda **_: fake)
-    monkeypatch.setattr("foundry_v2.runner.OpenAI", lambda **_: fake)
+    monkeypatch.setattr("openai.OpenAI", lambda **_: fake)
+    monkeypatch.setattr("foundry_v2.openai_driver.OpenAI", lambda **_: fake)
     backend = OpenAIJSONBackend(api_key="dummy")
     driver = OpenAIChatDriver(model_id="fixture", base_url="http://localhost", api_key="dummy")
     driver.start("policy", "instruction", {}, ())
@@ -739,8 +742,8 @@ def test_unmetered_provider_response_reaches_synthesis_manifest(tmp_path: Path, 
         return SimpleNamespace(choices=[SimpleNamespace(message=output)], usage=None, model="fixture")
     fake = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=complete)),
                            with_options=lambda **kwargs: fake, close=lambda: None)
-    monkeypatch.setattr("foundry_v2.env_gen.backend.OpenAI", lambda **kwargs: fake)
-    monkeypatch.setattr("foundry_v2.runner.OpenAI", lambda **kwargs: fake)
+    monkeypatch.setattr("openai.OpenAI", lambda **kwargs: fake)
+    monkeypatch.setattr("foundry_v2.openai_driver.OpenAI", lambda **kwargs: fake)
     backend = OpenAIJSONBackend(api_key="dummy") if stage == "proposal" else FakeBackend([draft])
     driver_factory = LibraryTeacher if stage == "proposal" else lambda: OpenAIChatDriver(
         model_id="fixture", base_url="http://localhost", api_key="dummy")

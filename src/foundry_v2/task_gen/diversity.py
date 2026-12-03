@@ -57,7 +57,7 @@ def relevant_seed_rows(
                 relevant[table][tuple(row[k] for k in keys[table])] = dict(row)
         for table, selectors in anchors.items():
             for selector in selectors:
-                include(table, {k: selector[k] for k in keys[table]})
+                include(table, {k: selector[k] for k in keys[table]} if set(keys[table]) <= selector.keys() else selector)
         direct = {table: [*selectors, *relevant[table].values()] for table, selectors in anchors.items()}
         names = {table.casefold(): table for table in keys}
         fks = []

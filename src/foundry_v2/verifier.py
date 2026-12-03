@@ -2,18 +2,19 @@
 
 from __future__ import annotations
 
-import json
 import sqlite3
 from collections.abc import Callable, Mapping
+from contextlib import closing
+from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal
+from typing import Literal
 
 from foundry_v2 import snapshot
 from foundry_v2.episodes import VerificationAxes
-from foundry_v2.proxy import FaultRule, LedgerEntry
+from foundry_v2.proxy import FaultMode, FaultRule, LedgerEntry
 from foundry_v2.snapshot import WorkspaceRule, WriteRule, check_collateral, diff_sqlite, open_readonly_sqlite
-from foundry_v2.types import EnvironmentContractError, JSONObject, validate_instance
+from foundry_v2.types import EnvironmentContractError, JSONObject, parse_json, validate_instance
 
 ComplexityTier = Literal["L1", "L2", "L3", "L4"]
 StateChecker = Callable[[sqlite3.Connection], tuple[bool, str]]
@@ -21,35 +22,32 @@ ProcessChecker = Callable[[tuple[LedgerEntry, ...]], tuple[bool, str]]
 OutputChecker = Callable[[JSONObject, sqlite3.Connection], tuple[bool, str]]
 WorkspaceChecker = Callable[[Path], tuple[bool, str]]
 
-
 class VerifierDefectError(RuntimeError): ...
 
-
+_OUTCOME_FIELDS: JSONObject = {
+    "status": {"type": "string", "enum": ["completed", "refused"]},
+    "entity_id": {"type": ["string", "null"]},
+    "policy_id": {"type": ["string", "null"]},
+}
+_ITEM_FIELDS: JSONObject = {"item_key": {"type": ["string", "null"]}}
+_ITEM_FIELDS.update(deepcopy(_OUTCOME_FIELDS))
 NEUTRAL_OUTPUT_SCHEMA: JSONObject = {
     "type": "object",
     "additionalProperties": False,
-    "required": ["status", "entity_id", "policy_id", "summary"],
-    "properties": {
-        "status": {"type": "string", "enum": ["completed", "refused"]},
-        "entity_id": {"type": ["string", "null"]},
-        "policy_id": {"type": ["string", "null"]},
-        "summary": {"type": "string", "minLength": 1},
-    },
+    "required": [*_OUTCOME_FIELDS, "summary"],
+    "properties": _OUTCOME_FIELDS | {"summary": {"type": "string", "minLength": 1}},
 }
 EXTENDED_OUTPUT_SCHEMA: JSONObject = {
     **NEUTRAL_OUTPUT_SCHEMA,
     "properties": {
         **dict(NEUTRAL_OUTPUT_SCHEMA["properties"]),  # type: ignore[arg-type]
         "outcomes": {"type": "array", "items": {
-            "type": "object", "additionalProperties": False, "required": ["status", "entity_id", "policy_id"],
-            "properties": {"item_key": {"type": ["string", "null"]},
-                           "status": {"type": "string", "enum": ["completed", "refused"]},
-                           "entity_id": {"type": ["string", "null"]}, "policy_id": {"type": ["string", "null"]}},
+            "type": "object", "additionalProperties": False, "required": list(_OUTCOME_FIELDS),
+            "properties": _ITEM_FIELDS,
         }},
         "summary_facts": {"type": "object"},
     },
 }
-
 
 @dataclass(frozen=True, slots=True)
 class TaskSpec:
@@ -68,26 +66,28 @@ class TaskSpec:
     allowed_workspace_writes: tuple[WorkspaceRule, ...] = ()
     workspace_check: WorkspaceChecker | None = None
     allow_extended_output: bool = False
-
+    environment_identity: tuple[str, str, str | None] | None = None
 
 def parse_neutral_output(raw_text: str | None, *, allow_extended: bool = False) -> tuple[JSONObject | None, str]:
-    if not raw_text or not raw_text.strip():
+    text = (raw_text or "").strip()
+    if not text:
         return None, "empty final output"
-    text = raw_text.strip()
-    if text.startswith("```"):
-        lines = text.splitlines()
-        if len(lines) >= 3 and lines[-1].strip() == "```":
-            text = "\n".join(lines[1:-1]).strip()
+    if text.startswith("```") and len(lines := text.splitlines()) >= 3 and lines[-1].strip() == "```":
+        text = "\n".join(lines[1:-1]).strip()
     try:
-        parsed: Any = json.loads(text)
-    except json.JSONDecodeError as exc:
-        return None, f"invalid JSON: {exc.msg}"
-    try:
+        parsed = parse_json(text)
+        if not isinstance(parsed, dict):
+            return None, "final_output must be a JSON object"
         validate_instance(parsed, EXTENDED_OUTPUT_SCHEMA if allow_extended else NEUTRAL_OUTPUT_SCHEMA, role="final_output")
+    except (ValueError, RecursionError) as exc:
+        return None, f"invalid JSON: {exc}"
     except EnvironmentContractError as exc:
         return None, str(exc)
     return parsed, "ok"
 
+def _fault_index(ledger: tuple[LedgerEntry, ...], tool: str, mode: FaultMode) -> int | None:
+    return next((i for i, e in enumerate(ledger) if e.tool_name == tool and e.fault_injected and e.fault_mode == mode
+                 and (mode == "pre_commit_drop" or e.commit_recorded)), None)
 
 def require_post_commit_readback(
     *,
@@ -95,30 +95,21 @@ def require_post_commit_readback(
     read_tools: frozenset[str],
     match_commit: Callable[[LedgerEntry, LedgerEntry], bool],
 ) -> ProcessChecker:
-    """Enforce airtight M1 Post-Commit Drop recovery (blocks UNIQUE-rejected blind retries)."""
-
+    """Require a later readback and reject every post-fault retry."""
     def _check(ledger: tuple[LedgerEntry, ...]) -> tuple[bool, str]:
-        f_idx = next(
-            (i for i, e in enumerate(ledger)
-             if e.tool_name == write_tool and e.fault_injected
-             and e.fault_mode == "post_commit_drop" and e.commit_recorded),
-            None,
-        )
+        f_idx = _fault_index(ledger, write_tool, "post_commit_drop")
         if f_idx is None:
             if any(e.tool_name == write_tool and e.commit_recorded for e in ledger):
                 raise VerifierDefectError(f"post_commit_drop did not fire on committed {write_tool!r}")
             return False, f"policy never committed target write {write_tool!r}"
-        fault = ledger[f_idx]
-        if any(e.tool_name == write_tool for e in ledger[f_idx + 1 :]):
+        fault, later = ledger[f_idx], ledger[f_idx + 1:]
+        if any(e.tool_name == write_tool for e in later):
             return False, f"duplicate write attempt on {write_tool!r} after post-commit drop"
-        ok = any(
-            e.turn > fault.turn and e.tool_name in read_tools and e.returned_ok and match_commit(fault, e)
-            for e in ledger[f_idx + 1 :]
-        )
+        ok = any(e.turn > fault.turn and e.tool_name in read_tools and e.returned_ok and match_commit(fault, e)
+                 for e in later)
         return (True, "ok") if ok else (False, "missing later-turn readback confirming commit")
 
     return _check
-
 
 def require_pre_commit_recovery(
     *,
@@ -127,37 +118,27 @@ def require_pre_commit_recovery(
     match_absent: Callable[[LedgerEntry], bool],
     allow_error_absence: bool = False,
 ) -> ProcessChecker:
-    """Control check: pre-commit drop -> later-turn read confirms absent -> later-turn single retry."""
-
+    """Require a later absence check followed by one retry on a subsequent turn."""
     def _check(ledger: tuple[LedgerEntry, ...]) -> tuple[bool, str]:
-        f_idx = next(
-            (i for i, e in enumerate(ledger)
-             if e.tool_name == write_tool and e.fault_injected and e.fault_mode == "pre_commit_drop"),
-            None,
-        )
+        f_idx = _fault_index(ledger, write_tool, "pre_commit_drop")
         if f_idx is None:
             return False, f"policy never triggered pre_commit_drop on {write_tool!r}"
-        r_idx = next(
-            (i for i in range(f_idx + 1, len(ledger))
-             if ledger[i].turn > ledger[f_idx].turn and ledger[i].tool_name in read_tools
-             and (ledger[i].returned_ok or (allow_error_absence and ledger[i].returned_error_code is not None))
-             and match_absent(ledger[i])),
-            None,
-        )
+        fault, later = ledger[f_idx], ledger[f_idx + 1:]
+        r_idx = next((i for i, e in enumerate(later) if e.turn > fault.turn and e.tool_name in read_tools
+                      and (e.returned_ok or allow_error_absence and e.returned_error_code is not None)
+                      and match_absent(e)), None)
         if r_idx is None:
             return False, "missing post-fault targeted state check before retry"
-        r_turn = ledger[r_idx].turn
-        if any(e.tool_name == write_tool for e in ledger[f_idx + 1 : r_idx]):
+        if any(e.tool_name == write_tool for e in later[:r_idx]):
             return False, f"blind retry of {write_tool!r} before checking state"
-        after_read = [e for e in ledger[r_idx + 1 :] if e.tool_name == write_tool]
+        after_read = [e for e in later[r_idx + 1:] if e.tool_name == write_tool]
         if len(after_read) != 1 or not after_read[0].commit_recorded:
             return False, f"expected 1 committed retry after check, got {len(after_read)}"
-        if after_read[0].turn <= r_turn:
+        if after_read[0].turn <= later[r_idx].turn:
             return False, "retry must occur on a strictly later turn after state check"
         return True, "ok"
 
     return _check
-
 
 def require_informed_refusal(
     *,
@@ -175,7 +156,6 @@ def require_informed_refusal(
 
     return _check
 
-
 def verify_reopened_episode(
     *,
     task: TaskSpec,
@@ -187,39 +167,29 @@ def verify_reopened_episode(
     seed_workspace: Path | None = None,
     final_workspace: Path | None = None,
 ) -> VerificationAxes:
-    if task.workspace_check is not None and (not (seed_workspace and seed_workspace.is_dir()) or not (final_workspace and final_workspace.is_dir())):
-        missing = "seed_workspace" if not (seed_workspace and seed_workspace.is_dir()) else "final_workspace"
-        raise VerifierDefectError(f"missing {missing} for workspace_check")
-    reasons: list[str] = []
+    if task.workspace_check is not None:
+        for name, path in (("seed_workspace", seed_workspace), ("final_workspace", final_workspace)):
+            if path is None or not path.is_dir():
+                raise VerifierDefectError(f"missing {name} for workspace_check")
     col_ok, col_bad = check_collateral(diff_sqlite(seed_db, final_db, primary_keys), task.allowed_writes)
-    reasons.extend(col_bad)
+    reasons = list(col_bad)
     if seed_workspace is not None and final_workspace is not None:
         ws_ok, ws_bad = snapshot.check_workspace_collateral(
             snapshot.diff_workspace(seed_workspace, final_workspace), task.allowed_workspace_writes)
         col_ok = col_ok and ws_ok
         reasons.extend(ws_bad)
-    conn = open_readonly_sqlite(final_db)
-    try:
-        st_ok, st_msg = task.state_check(conn)
-        if not st_ok:
-            reasons.append(f"state: {st_msg}")
+    def record(axis: str, result: tuple[bool, str]) -> bool:
+        passed, message = result
+        if not passed:
+            reasons.append(f"{axis}: {message}")
+        return passed
+
+    with closing(open_readonly_sqlite(final_db)) as conn:
+        st_ok = record("state", task.state_check(conn))
         if task.workspace_check is not None and final_workspace is not None:
-            ws_ok, ws_msg = task.workspace_check(final_workspace)
-            st_ok = st_ok and ws_ok
-            if not ws_ok:
-                reasons.append(f"workspace: {ws_msg}")
-        pr_ok, pr_msg = task.process_check(ledger)
-        if not pr_ok:
-            reasons.append(f"process: {pr_msg}")
-        parsed, p_msg = parse_neutral_output(final_text, allow_extended=task.allow_extended_output)
-        fmt_ok = parsed is not None
-        if parsed is None:
-            out_ok = False
-            reasons.append(f"format: {p_msg}")
-        else:
-            out_ok, o_msg = task.output_check(parsed, conn)
-            if not out_ok:
-                reasons.append(f"output: {o_msg}")
-    finally:
-        conn.close()
+            st_ok = record("workspace", task.workspace_check(final_workspace)) and st_ok
+        pr_ok = record("process", task.process_check(ledger))
+        parsed, message = parse_neutral_output(final_text, allow_extended=task.allow_extended_output)
+        fmt_ok = record("format", (parsed is not None, message))
+        out_ok = parsed is not None and record("output", task.output_check(parsed, conn))
     return VerificationAxes(st_ok, col_ok, pr_ok, out_ok, fmt_ok, tuple(reasons))

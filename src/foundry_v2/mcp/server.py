@@ -2,29 +2,16 @@
 
 from __future__ import annotations
 
-import argparse
 import json
-import sys
-from collections.abc import Sequence
-from contextlib import ExitStack, closing, redirect_stdout
-from pathlib import Path
-from tempfile import TemporaryDirectory
 from typing import Any, TextIO
 
-from foundry_v2.env_gen.loader import load_generated_env
 from foundry_v2.runner import _strip_examples
-from foundry_v2.types import EnvironmentRuntimeError, ValidatedEnvironment, canonical_json_bytes
+from foundry_v2.types import EnvironmentRuntimeError, ValidatedEnvironment, canonical_json_bytes, parse_json
 
 _CONTROL_TOOLS = frozenset({"reset", "snapshot", "diff", "faults", "reward"})
 
-
-def _reject_constant(token: str) -> None:
-    raise ValueError(f"{token} is not a JSON number")
-
-
 def _error(code: int, message: str) -> dict[str, Any]:
     return {"error": {"code": code, "message": message}}
-
 
 def _dispatch(env: ValidatedEnvironment, request: dict[str, Any]) -> dict[str, Any]:
     method, params = request["method"], request.get("params", {})
@@ -56,13 +43,12 @@ def _dispatch(env: ValidatedEnvironment, request: dict[str, Any]) -> dict[str, A
         return _error(-32603, str(exc))
     return {"result": {"content": content, "structuredContent": obs, "isError": not obs["ok"]}}
 
-
 def serve_mcp_stdio(env: ValidatedEnvironment, stdin: TextIO, stdout: TextIO) -> None:
     for line in stdin:
         request_id = None
         try:
-            request = json.loads(line, parse_constant=_reject_constant)
-        except ValueError:
+            request = parse_json(line)
+        except (ValueError, RecursionError):
             response = _error(-32700, "Parse error")
         else:
             if isinstance(request, dict) and ("id" not in request or request.get("method") == "notifications/initialized"):
@@ -75,20 +61,3 @@ def serve_mcp_stdio(env: ValidatedEnvironment, stdin: TextIO, stdout: TextIO) ->
                 response = _dispatch(env, request)
         stdout.write(json.dumps({"jsonrpc": "2.0", "id": request_id, **response}, separators=(",", ":")) + "\n")
         stdout.flush()
-
-
-def main(argv: Sequence[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="foundry serve-mcp", description=__doc__)
-    parser.add_argument("--bundle", type=Path, required=True)
-    parser.add_argument("--work-db", type=Path)
-    parser.add_argument("--clock-utc")
-    args = parser.parse_args(argv)
-    stdout = sys.stdout
-    with ExitStack() as stack:
-        stack.enter_context(redirect_stdout(sys.stderr))
-        work_db = args.work_db or Path(stack.enter_context(TemporaryDirectory())) / "work.db"
-        loaded = load_generated_env(args.bundle)
-        env = stack.enter_context(closing(ValidatedEnvironment(loaded.env_factory(work_db))))
-        env.reset({"clock_utc": args.clock_utc} if args.clock_utc else None)
-        serve_mcp_stdio(env, sys.stdin, stdout)
-    return 0

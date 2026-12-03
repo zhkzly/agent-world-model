@@ -31,14 +31,15 @@ from benchmarks.clinic_ops.suite import build_clinic_suite
 from scripts.audit_tasks import read_blueprint, read_jsonl
 from scripts.eval_clinic import verify_freeze_manifest
 
-from foundry_v2.env_gen.loader import LoadedEnvironment, episode_workspace, load_generated_env
+from foundry_v2.env_gen.loader import LoadedEnvironment, load_generated_env
 from foundry_v2.episodes import EpisodeRecord, PolicySpec, TurnCall
 from foundry_v2.rsi.dataset import QWEN_MODEL, prepare_chat_messages
 from foundry_v2.rsi.diagnose import Row, check_domains, task_index
 from foundry_v2.runner import DriverCall, DriverDecision, PolicyDriver, chat_tools, run_episode, summarize_episodes
 from foundry_v2.spec_pack import load_spec_pack
 from foundry_v2.task_gen.blueprint import TaskBlueprint, compile_blueprint, effective_seed_path
-from foundry_v2.task_gen.screen import check_static
+from foundry_v2.task_spec import check_static
+from foundry_v2.task_spec.replay import run_witness
 from foundry_v2.types import JSONValue, ToolSpec, canonical_json_bytes, is_json_object
 
 _TOOL_START = re.compile(r"<tool_call\s*>\s*")
@@ -165,14 +166,11 @@ def _generated_episodes(tasks: Sequence[TaskBlueprint], bundles: dict[str, Loade
         if reason := check_static(task, bundle, seed):
             raise ValueError(f"task {task.task_id}: {reason}")
         final = work_dir / f"{index}.db"
-        seed_ws = seed.with_name("seed_workspace") if seed.with_name("seed_workspace").is_dir() else bundle.seed_workspace
-        final_ws = episode_workspace(final) if seed_ws is not None else None
         clock = cast(str | None, (task.reset_start or {}).get("clock_utc"))
-        yield run_episode(
-            env=bundle.env_factory(final, seed_override=seed), write_tools=bundle.write_tools,
-            task=compile_blueprint(task, bundle, effective_seed=seed), driver=driver,
-            seed_db=seed, final_db=final, primary_keys=bundle.primary_keys, policy_doc=bundle.spec_pack.policy_text(clock),
-            seed_workspace=seed_ws, final_workspace=final_ws, include_outcomes=bool(task.output_spec.expected_outcomes),
+        yield run_witness(
+            compile_blueprint(task, bundle, effective_seed=seed), bundle, driver, seed, final,
+            policy_doc=bundle.spec_pack.policy_text(clock),
+            include_outcomes=bool(task.output_spec.expected_outcomes or task.output_spec.checks_summary),
         )
 
 

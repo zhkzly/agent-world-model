@@ -32,7 +32,8 @@ invoke(tool_name, arguments) and close(). tools() returns a tuple of dicts with 
 input_schema and output_schema copied from SpecPack. Use foundry_v2.types.success_observation(data) and
 failure_observation(code, message). Preserve output schemas, domain errors, policy boundaries and argument checks.
 Construction uses the spec clock and preserves existing work_db. On reset call foundry_v2.snapshot.backup_sqlite
-with the passed paths. Set self.clock_utc to start["clock_utc"] or the spec clock. Return no seeded IDs.
+with the passed paths. Set self.clock_utc to start["clock_utc"] or the spec clock.
+reset(self, start=None) must return exactly {"clock_utc": self.clock_utc}. Its only key is clock_utc.
 Use the effective clock for comparisons and no wall clock, random IDs or nondeterminism. Use only stdlib and
 foundry_v2. Close SQLite connections per call and commit writes within transactions with foreign keys enabled.
 Writes may change only mutates_tables. Reads and rejected calls may not change state.

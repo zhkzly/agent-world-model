@@ -16,6 +16,7 @@ from scripts.run_rsi_e2e import choose_training_groups
 from scripts.synthesize_tasks import write_synthesis
 from scripts.train_qlora_3060 import training_examples
 
+from foundry_v2.openai_driver import OpenAIChatDriver
 from foundry_v2.rsi import (
     SEALED_OOD_DOMAINS,
     DeficitSpec,
@@ -32,7 +33,7 @@ from foundry_v2.rsi import (
     wilson_lower_bound,
 )
 from foundry_v2.rsi.dataset import QWEN_MODEL, _lengths, encode_chat
-from foundry_v2.runner import DriverDecision, OpenAIChatDriver, ScriptedDriver, chat_tools
+from foundry_v2.runner import DriverDecision, ScriptedDriver, chat_tools
 from foundry_v2.spec_pack import save_spec_pack
 from foundry_v2.task_gen import BUCKETS
 from foundry_v2.task_gen.proposer import ground_recipe
@@ -174,7 +175,7 @@ def test_wire_trace_matches_openai_driver_exactly(tmp_path, monkeypatch, max_tur
         return SimpleNamespace(usage=SimpleNamespace(prompt_tokens=4, completion_tokens=3),
                                choices=[SimpleNamespace(message=SimpleNamespace(content=text, tool_calls=calls))])
     client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=completion)), close=lambda: None)
-    monkeypatch.setattr("foundry_v2.runner.OpenAI", lambda **_: client)
+    monkeypatch.setattr("foundry_v2.openai_driver.OpenAI", lambda **_: client)
     driver = OpenAIChatDriver(model_id="offline", base_url="http://localhost", api_key="fake", max_turns=max_turns)
     _, episodes = witnessed(bundle, [renewal(2, lookup=True)], factory=lambda: driver)
     episode, = episodes

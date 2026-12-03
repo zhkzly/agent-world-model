@@ -14,10 +14,10 @@ from typing import Any, Literal, cast
 from foundry_v2.env_gen import qualify
 from foundry_v2.env_gen.backend import CodeGenBackend, CodeGenResponse, CodexBuilderBackend, Usage, unwrap_fence
 from foundry_v2.env_gen.ingest import _PROMPTS, ingest_documents
+from foundry_v2.env_gen.loader import compute_bundle_digest
 from foundry_v2.env_gen.qualify import TEST_FILE, FrozenTestError, QualificationError, frozen_test_bytes
 from foundry_v2.snapshot import diff_sqlite, diff_workspace, ident, open_readonly_sqlite
 from foundry_v2.spec_pack import SpecPack, save_spec_pack
-from foundry_v2.types import canonical_json_bytes
 
 _SEED_FILES = ("schema.sql", "seeder.py")
 _MODULES = ("tools_read.py", "tools_write.py")
@@ -177,13 +177,10 @@ class _Compiler:
         else:
             self.build_api(spec)
         frozen_test_bytes(self.bundle, self.test_hash)
-        files = [*(self.bundle / name for name in ("spec_pack.json", *_SEED_FILES, "seed.db", "service.py", TEST_FILE)), *sources,
-                 *self.bundle.glob("tools_*.py"), *(p for p in (self.bundle / "seed_workspace").rglob("*") if p.is_file())]
-        hashes = {p.relative_to(self.bundle).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest() for p in files}
         self.report.update(
             qualified=True,
             one_shot_passed=not self.report["repair_rounds"] and ingest_metrics["attempts"] == 1,
-            bundle_digest=hashlib.sha256(canonical_json_bytes(hashes)).hexdigest(),
+            bundle_digest=compute_bundle_digest(self.bundle),
         )
         if builder == "codex" or qualify._two_plane(spec):
             self.report["gate_results"] = dict.fromkeys(("seed_and_runtime", "public_discovery", "hidden_sensitivity", "business_flows"), True)

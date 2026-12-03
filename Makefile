@@ -10,10 +10,7 @@ verify:
 	$(UV) run --locked mypy src benchmarks scripts
 	HF_HUB_OFFLINE=1 $(UV) run --locked pytest -v
 	$(UV) run --locked foundry verify-freeze
-	@files=$$(find src/foundry_v2 -type f -name '*.py') && test -n "$$files" && \
-		loc=$$(cat $$files | wc -l) && \
-		printf 'Core LOC %s (limit 5000)\n' "$$loc" && \
-		test "$$loc" -le 5000
+	$(UV) run --locked python scripts/check_architecture.py
 
 report:
 	@$(UV) run --locked python scripts/summarize_gpu_results.py \

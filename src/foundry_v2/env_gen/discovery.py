@@ -199,8 +199,10 @@ def hidden_sensitivity(loaded: LoadedEnvironment, cwd: Path) -> dict[str, Any]:
     for reverse in (False, True):
         directory = cwd / f"_foundry_rekeyed_{reverse}"
         _copy_runtime(loaded.bundle_dir, directory)
+        # Rekey the disposable fixture before loading its new identity.
         clone = _mount(directory, loaded.spec_pack)
         twin = _rekey(clone, reverse)
+        clone = _mount(directory, loaded.spec_pack)
         clones.append(clone)
         with closing(ValidatedEnvironment(clone.env_factory(directory / "work.db"))) as env:
             graphs.append(_discover(clone, env, env.reset()))
@@ -221,6 +223,7 @@ def hidden_sensitivity(loaded: LoadedEnvironment, cwd: Path) -> dict[str, Any]:
             db.execute(f"UPDATE {ident(table)} SET {ident(field)}=? WHERE {ident(key)}='_foundry_rekeyed_extra_0'",
                        (_ATTRIBUTES[field][2],))
     for clone, variant, content in ((left, 0, changed_doc), (right, 2, original_doc)):
+        clone = _mount(clone.bundle_dir, loaded.spec_pack)
         with closing(ValidatedEnvironment(clone.env_factory(clone.bundle_dir / "flip.db"))) as env:
             env.reset()
             if twin:

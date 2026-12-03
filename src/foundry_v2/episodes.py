@@ -4,15 +4,15 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Literal, cast
+from typing import Any, Literal, cast
 
-from foundry_v2.types import JSONObject, JSONValue, ToolObservation, ToolSpec, canonical_json_bytes
+from foundry_v2.types import JSONObject, JSONValue, ToolObservation, ToolSpec, is_json_value
 
 DefectOwner = Literal["provider", "infrastructure", "environment", "proxy", "verifier", "adapter"]
 RewardDisposition = Literal["verified_success", "verified_failure", "abstain"]
-
 
 @dataclass(frozen=True, slots=True)
 class PolicySpec:
@@ -20,7 +20,6 @@ class PolicySpec:
     driver_id: str
     system_prompt_digest: str
     max_turns: int
-
 
 @dataclass(frozen=True, slots=True)
 class TurnCall:
@@ -30,7 +29,6 @@ class TurnCall:
     observation: ToolObservation
     raw_arguments: str | None = None
 
-
 @dataclass(frozen=True, slots=True)
 class PolicyTurn:
     turn_index: int
@@ -38,7 +36,6 @@ class PolicyTurn:
     raw_text: str | None
     prompt_tokens: int = 0
     completion_tokens: int = 0
-
 
 @dataclass(frozen=True, slots=True)
 class VerificationAxes:
@@ -52,7 +49,6 @@ class VerificationAxes:
     @property
     def passed(self) -> bool:
         return self.state_ok and self.collateral_ok and self.process_ok and self.output_ok
-
 
 @dataclass(frozen=True, slots=True)
 class EpisodeRecord:
@@ -85,30 +81,43 @@ class EpisodeRecord:
 
     @property
     def episode_id(self) -> str:
-        return hashlib.sha256(canonical_json_bytes(self.to_public_view())).hexdigest()
+        return hashlib.sha256(_episode_json(self.to_public_view(), canonical=True)).hexdigest()
 
     def to_public_view(self) -> JSONObject:
-        axes_doc: JSONObject | None = None
+        public = asdict(self)
+        del public["unmetered"]
+        public["format"] = "foundry-v2-episode/1"
+        public["tool_specs"] = list(public["tool_specs"])
+        public["turns"] = list(public["turns"])
+        _archive_raw_text(public, "final_text")
+        for turn in public["turns"]:
+            _archive_raw_text(turn, "raw_text")
+            turn["calls"] = list(turn["calls"])
+            for call in turn["calls"]:
+                if call["raw_arguments"] is None:
+                    del call["raw_arguments"]
+                _archive_raw_text(call, "raw_arguments")
         if self.axes is not None:
-            axes_doc = cast(JSONObject, {**asdict(self.axes), "passed": self.axes.passed, "reasons": list(self.axes.reasons)})
-        return cast(JSONObject, {
-            "format": "foundry-v2-episode/1",
-            "task_id": self.task_id, "domain_id": self.domain_id, "bucket": self.bucket,
-            "policy": asdict(self.policy), "system_prompt": self.system_prompt,
-            "instruction": self.instruction, "reset_observation": self.reset_observation,
-            "tool_specs": [dict(t) for t in self.tool_specs],
-            "turns": [{"turn_index": t.turn_index, "calls": [
-                {k: v for k, v in asdict(c).items() if k != "raw_arguments" or v is not None} for c in t.calls],
-                       "raw_text": t.raw_text, "prompt_tokens": t.prompt_tokens,
-                       "completion_tokens": t.completion_tokens} for t in self.turns],
-            "final_text": self.final_text, "axes": axes_doc,
-            "disposition": self.disposition, "reward": self.reward,
-            "defect_owner": self.defect_owner, "defect_code": self.defect_code,
-            "tool_parse_errors": self.tool_parse_errors, "max_tokens_seen": self.max_tokens_seen,
-        })
+            public["axes"].update(passed=self.axes.passed, reasons=list(self.axes.reasons))
+        return cast(JSONObject, public)
 
+def _archive_raw_text(fields: dict[str, Any], name: str) -> None:
+    # JSON decoders combine escaped surrogate pairs. Preserve the original code units alongside the text.
+    if (raw := fields.get(name)) is not None and not is_json_value(raw):
+        fields[f"{name}_surrogate_utf8"] = raw.encode(errors="surrogatepass").hex()
+
+def restore_raw_text(fields: Mapping[str, Any], name: str) -> str | None:
+    encoded = fields.get(f"{name}_surrogate_utf8")
+    return bytes.fromhex(encoded).decode(errors="surrogatepass") if encoded is not None else cast(str | None, fields.get(name))
+
+def _episode_json(public: JSONObject, *, canonical: bool = False) -> bytes:
+    separators = (",", ":") if canonical else None
+    try:
+        return json.dumps(public, ensure_ascii=False, sort_keys=canonical, separators=separators, allow_nan=False).encode()
+    except UnicodeEncodeError:
+        return json.dumps(public, ensure_ascii=True, sort_keys=canonical, separators=separators, allow_nan=False).encode()
 
 def append_episode_jsonl(path: Path, record: EpisodeRecord) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a", encoding="utf-8") as handle:
-        handle.write(json.dumps(record.to_public_view(), ensure_ascii=False) + "\n")
+        handle.write(_episode_json(record.to_public_view()).decode() + "\n")

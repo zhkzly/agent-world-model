@@ -8,7 +8,7 @@ from math import isclose, sqrt
 from typing import Any, Literal, cast, get_args
 
 from foundry_v2.episodes import EpisodeRecord
-from foundry_v2.task_gen.blueprint import BUCKETS, MechanismTag, TaskBlueprint
+from foundry_v2.task_spec import BUCKETS, MechanismTag, TaskBlueprint
 from foundry_v2.verifier import parse_neutral_output
 
 SEALED_OOD_DOMAINS = frozenset({"clinic_ops"})
