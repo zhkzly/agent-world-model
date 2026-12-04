@@ -78,8 +78,8 @@ def prepare_sft(episodes: Iterable[Row], tasks_by_id: TaskManifest, *, allowed_d
                 token_counter: Any = None) -> tuple[list[SFTGroup], int]:
     allowed, tasks = tuple(allowed_domains), task_index(tasks_by_id)
     check_domains((), allowed)
-    if allowed_split != "train" or not 0 < max_seq_tokens <= 4096:
-        raise ValueError("SFT requires the train split and a positive context limit of at most 4096")
+    if allowed_split != "train" or not 0 < max_seq_tokens <= 8192:
+        raise ValueError("SFT requires the train split and a positive context limit of at most 8192")
     families: dict[TaskKey, SFTGroup] = defaultdict(list)
     seen: set[TaskKey] = set()
     for episode in episodes:

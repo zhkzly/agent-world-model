@@ -197,9 +197,13 @@ def build_report(results_dir: Path, r1_dir: Path, dev_tasks: Path) -> Row:
     training: dict[str, Row | None] = {"r0": _read_object(results_dir / "r0_train_metadata.json")}
     training.update({f"{arm}_s{seed}": _optional_metadata(r1_dir / f"ckpt_{arm}_s{seed}/train_metadata.json")
                      for seed in SEEDS for arm in ARMS})
+    recorded_gpus = sorted({str(m["gpu_name"]) for m in training.values() if isinstance(m, dict) and m.get("gpu_name")})
+    hardware: Row = {"target_gpu": "NVIDIA GeForce RTX 3060", "target_vram_gb": 12}
+    if recorded_gpus:
+        hardware["recorded_gpus"] = recorded_gpus
     return {
         "schema_version": "foundry-v2-gpu-scorecard/1",
-        "hardware": {"target_gpu": "NVIDIA GeForce RTX 3060", "target_vram_gb": 12},
+        "hardware": hardware,
         "training": training,
         "datasets": {
             "clinic_ops": _dataset(results_dir, r1_dir),
@@ -262,8 +266,10 @@ def _paired_rows(comparisons: Iterable[Row]) -> Iterable[Sequence[object]]:
 
 def render_markdown(report: Row) -> str:
     hardware = report["hardware"]
-    sections = ["# Foundry V2 GPU scorecard", "## Training metadata",
-                f"Target hardware is {hardware['target_gpu']} with {hardware['target_vram_gb']} GB VRAM."]
+    hw_line = f"Target hardware is {hardware['target_gpu']} with {hardware['target_vram_gb']} GB VRAM."
+    if recorded := hardware.get("recorded_gpus"):
+        hw_line += f" Recorded execution GPU(s): {', '.join(recorded)}."
+    sections = ["# Foundry V2 GPU scorecard", "## Training metadata", hw_line]
     training_fields = ("base_model", "gpu_name", "global_step", "max_steps", "peak_vram_mb", "sample_count", "assistant_loss_tokens")
     sections.append(_table(("Run", "Status", "Base model", "Recorded GPU", "Step", "Max steps", "Peak VRAM (MB)",
                             "Samples", "Assistant loss tokens"), (

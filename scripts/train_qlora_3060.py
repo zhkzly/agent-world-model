@@ -20,7 +20,9 @@ MICRO_BATCH = 1
 GRAD_ACCUM = 8
 
 
-def examples(source: Path, tokenizer: Any) -> list[dict[str, list[int]]]:
+def examples(source: Path, tokenizer: Any, *, max_seq_len: int = MAX_SEQUENCE) -> list[dict[str, list[int]]]:
+    if not 0 < max_seq_len <= 8192:
+        raise ValueError("max_seq_len must be between 1 and 8192")
     samples = []
     with source.open(encoding="utf-8") as stream:
         for line_number, line in enumerate(stream, 1):
@@ -32,7 +34,7 @@ def examples(source: Path, tokenizer: Any) -> list[dict[str, list[int]]]:
             if row.get("split", "train") != "train":
                 raise ValueError(f"{source}:{line_number}: SFT requires the train split")
             ids, labels = encode_chat(row["messages"], row.get("tools", []), tokenizer)
-            if not 0 < len(ids) <= MAX_SEQUENCE or all(label == -100 for label in labels):
+            if not 0 < len(ids) <= max_seq_len or all(label == -100 for label in labels):
                 raise ValueError(f"{source}:{line_number}: invalid sequence length or missing assistant labels")
             samples.append({"input_ids": ids, "attention_mask": [1] * len(ids), "labels": labels})
     if not samples:
@@ -96,7 +98,8 @@ def train(args: argparse.Namespace) -> None:
     tokenizer = transformers.AutoTokenizer.from_pretrained(args.base_model, use_fast=True)
     if tokenizer.pad_token_id is None or tokenizer.pad_token_id == tokenizer.eos_token_id:
         raise ValueError("tokenizer must have a padding token distinct from its EOS token")
-    samples = examples(args.train, tokenizer)
+    max_seq_len = getattr(args, "max_seq_len", MAX_SEQUENCE)
+    samples = examples(args.train, tokenizer, max_seq_len=max_seq_len)
     epochs = getattr(args, "epochs", 1)
     max_steps = getattr(args, "max_steps", None)
     warmup_ratio = getattr(args, "warmup_ratio", 0.05)
@@ -212,6 +215,9 @@ def train(args: argparse.Namespace) -> None:
             "seed": args.seed,
             "epochs": epochs,
             "learning_rate": args.learning_rate,
+            "token_lr": token_lr,
+            "max_seq_len": max_seq_len,
+            "gpu_name": (torch.cuda.get_device_name(0) if hasattr(torch.cuda, "get_device_name") else None),
             "max_steps": steps,
             "global_step": getattr(trainer.state, "global_step", steps) if hasattr(trainer, "state") else steps,
             "sample_count": len(samples),
@@ -233,6 +239,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                         help="Optional higher LR for unfrozen <tool_call> token embeddings.")
     parser.add_argument("--epochs", type=int, default=1)
     parser.add_argument("--max-steps", type=int, default=None, help="Override the epoch-derived optimizer steps.")
+    parser.add_argument("--max-seq-len", type=int, default=MAX_SEQUENCE)
     parser.add_argument("--warmup-ratio", type=float, default=0.05)
     parser.add_argument("--lr-scheduler", default="cosine")
     parser.add_argument("--seed", type=int, default=0)

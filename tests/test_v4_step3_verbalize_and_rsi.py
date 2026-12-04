@@ -77,7 +77,10 @@ def warehouse_gold(tmp_path_factory):
 @pytest.fixture(scope="module")
 def transfer_twin(warehouse_gold):
     _, _, families, _ = warehouse_gold
-    return families["c3f28d5188ae7e9cc7cdc5ba"]
+    return next(f for f in families.values() if f.source_kind == "boundary_twin"
+                and f.members[0].metadata["action"] == "start_transfer"
+                and any(c.arguments.get("destination_warehouse_id") == "wh_harbor_04" and c.arguments.get("qty") == 18
+                        for g in f.members[0].turn_groups for c in g.calls if c.tool_name == "start_transfer"))
 
 
 @pytest.fixture(scope="module")

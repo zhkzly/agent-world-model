@@ -42,6 +42,15 @@ def records(data: JSONValue, path: str = "$", parent: JSONObject | None = None
         for i, value in enumerate(data):
             yield from records(value, f"{path}[{i}]", parent)
 
+def table_rows(data: JSONValue, table: str, tables: Mapping[str, Table], pk: tuple[JSONValue, ...] | None = None) -> list[JSONObject]:
+    """Return record dicts in `data` genuinely owned by `table` (optionally matching `pk`)."""
+    tbl = tables[table]
+    pk_cols, cols = tbl.pk, set(tbl.columns)
+    foreign_pks = [set(s.pk) for other, s in tables.items() if other != table and s.pk and not (set(s.pk) <= cols)]
+    return [row for _, row, _ in records(data) if pk_cols and set(pk_cols) <= row.keys()
+            and (pk is None or all(row[k] == v for k, v in zip(pk_cols, pk, strict=True)))
+            and len(row.keys() & cols) > len(pk_cols) and not any(fp <= row.keys() for fp in foreign_pks)]
+
 def merge_calls(*chains: Sequence[CallStep]) -> tuple[CallStep, ...]:
     return tuple({(call.tool_name, canonical_json_bytes(call.arguments)): call for chain in chains for call in chain}.values())
 

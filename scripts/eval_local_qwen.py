@@ -239,6 +239,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     with TemporaryDirectory(prefix="foundry-local-qwen-") as temp:
         records = list(evaluate(driver, Path(temp)))
     summary = summarize_episodes(records)
+    malformed = sum(1 for r in records if r.final_text and _TOOL_START.search(r.final_text))
+    summary["malformed_tool_tags"] = malformed
+    metadata["malformed_tool_tags"] = malformed
     args.out.mkdir(parents=True, exist_ok=True)
     with (args.out / "episodes.jsonl").open("w", encoding="utf-8") as stream:
         for record in records:

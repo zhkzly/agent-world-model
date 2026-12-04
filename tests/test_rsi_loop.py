@@ -490,6 +490,7 @@ def test_qlora_cli_honors_epochs_and_max_steps(tmp_path, monkeypatch, steps, smo
     metadata = json.loads(metadata_path.read_text())
     assert metadata == {
         "base_model": QWEN_MODEL, "start_adapter": str(adapter), "seed": 21, "epochs": 3, "learning_rate": 0.0003,
+        "token_lr": None, "max_seq_len": 4096, "gpu_name": None,
         "max_steps": expected, "global_step": expected - 1, "sample_count": 9,
         "assistant_loss_tokens": 9 * sum(label != -100 for label in labels), "peak_vram_mb": 1250.0,
     }

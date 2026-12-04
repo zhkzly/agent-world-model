@@ -410,33 +410,34 @@ def test_dynamic_fingerprint_is_invariant_to_independent_reads_and_names():
 def test_prepared_warehouse_reservation_reads_are_interchangeable(discoveries, tmp_path, monkeypatch, same_turn):
     loaded, path, _ = discoveries[WAREHOUSE]
     families, trusted, tasks = read_run(path)
-    task = tasks["fb006629cfc7eda2d6ca09a4-inside"]
+    task = next(t for t in tasks.values() if t.bucket == "m2_just_inside" and t.process_spec.write_tools == ("reserve_stock",))
     member = next(m for m in families[task.scenario_family].members if m.member_id == task.task_id)
     record = trusted[task.task_id]
-    find_skus, find_warehouses, stock, movements, *tail = (g.calls[0] for g in member.turn_groups)
-    assert (stock.tool_name, movements.tool_name) == ("get_stock", "list_movements")
+    find_skus, find_warehouses, *tail = (g.calls[0] for g in member.turn_groups)
+    assert (find_skus.tool_name, find_warehouses.tool_name, tail[0].tool_name) == ("find_skus", "find_warehouses", "get_stock")
     seed_ids = seed_id_values(loaded.seed_db, loaded.primary_keys)
 
     def run(order, out):
         bound = {}
-        prepared = DriverDecision()
 
         def choose(*calls):
             return DriverDecision(tuple(DriverCall(c.tool_name, c.tool_name, {
                 key: bound.get(key, value) for key, value in c.arguments.items()
             }) for c in calls))
 
-        def discover_warehouse(prior):
-            sku, = [row for row in prior[0].observation["data"]["skus"] if row["name"] == "Hex Bolt M8"]
-            bound["sku_id"] = sku["sku_id"]
-            return choose(find_warehouses)
+        def record_obs(prior):
+            for call in prior:
+                data = call.observation["data"]
+                if "skus" in data:
+                    sku, = [row for row in data["skus"] if row["name"] in task.instruction]
+                    bound["sku_id"] = sku["sku_id"]
+                if "warehouses" in data:
+                    wh, = [row for row in data["warehouses"] if row["name"] in task.instruction]
+                    bound["warehouse_id"] = wh["warehouse_id"]
 
-        def prepare_reads(prior):
-            nonlocal prepared
-            warehouse, = [row for row in prior[0].observation["data"]["warehouses"] if row["name"] == "River Fulfillment"]
-            bound["warehouse_id"] = warehouse["warehouse_id"]
-            prepared = choose(*order)
-            return prepared if same_turn else DriverDecision(prepared.calls[:1])
+        def next_call(call, prior):
+            record_obs(prior)
+            return choose(call)
 
         def finish(prior):
             return DriverDecision(final_text=json.dumps({
@@ -444,10 +445,9 @@ def test_prepared_warehouse_reservation_reads_are_interchangeable(discoveries, t
                 "policy_id": None, "summary": "Request assessed under the public policy.",
             }))
 
-        steps = [choose(find_skus), discover_warehouse, prepare_reads]
-        if not same_turn:
-            steps.append(lambda _: DriverDecision(prepared.calls[1:]))
-        steps.extend(lambda _, call=call: choose(call) for call in tail)
+        steps = ([lambda _: choose(*order)] if same_turn else
+                 [lambda _: choose(order[0]), lambda prior: next_call(order[1], prior)])
+        steps.extend(lambda prior, call=call: next_call(call, prior) for call in tail)
         steps.append(finish)
         ledger = []
         out.mkdir()
@@ -462,9 +462,9 @@ def test_prepared_warehouse_reservation_reads_are_interchangeable(discoveries, t
         assert (sql, files) == (record.sql_diff, record.workspace_diff)
         return Execution(tuple(ledger), sql, files, ("scalar_edge",))
 
-    original = run((stock, movements), tmp_path / "original")
-    swapped = run((movements, stock), tmp_path / "swapped")
-    reordered = (*original.ledger[:2], original.ledger[3], original.ledger[2], *original.ledger[4:])
+    original = run((find_skus, find_warehouses), tmp_path / "original")
+    swapped = run((find_warehouses, find_skus), tmp_path / "swapped")
+    reordered = (original.ledger[1], original.ledger[0], *original.ledger[2:])
     assert [replace(e, seq=0, turn=0, batch_index=0) for e in reordered] == [
         replace(e, seq=0, turn=0, batch_index=0) for e in swapped.ledger
     ]
@@ -477,11 +477,12 @@ def test_prepared_warehouse_reservation_reads_are_interchangeable(discoveries, t
     edges = named_links(original)
     assert edges == named_links(swapped)
     assert ("find_skus", "get_stock", "dataflow", 1) in edges
-    assert not any(i == "list_movements" and j == "get_stock" and kind == "dataflow" for i, j, kind, _ in edges)
-    assert (("get_stock", "list_movements", "same_turn", 0) in edges) == same_turn
+    assert ("find_warehouses", "get_stock", "dataflow", 1) in edges
+    assert not any(i == "find_warehouses" and j == "find_skus" and kind == "dataflow" for i, j, kind, _ in edges)
+    assert (("find_skus", "find_warehouses", "same_turn", 0) in edges) == same_turn
 
 
-@pytest.mark.parametrize(("name", "expected_swaps"), [(ORDER, 25), (WAREHOUSE, 56)])
+@pytest.mark.parametrize(("name", "expected_swaps"), [(ORDER, 6), (WAREHOUSE, 15)])
 def test_all_interchangeable_published_adjacent_reads_preserve_topology(discoveries, name, expected_swaps, tmp_path):
     loaded, path, _ = discoveries[name]
     families, trusted, tasks = read_run(path)
@@ -539,25 +540,31 @@ def test_dynamic_fingerprint_preserves_a_warehouse_read_permutation(discoveries)
     loaded, path, _ = discoveries[WAREHOUSE]
     families, trusted, tasks = read_run(path)
     member = next(m for family in families.values() for m in family.members if m.member_id in tasks
-                  and m.role == "just_inside" and m.metadata["action"] == "receive_transfer")
+                  and m.role == "just_inside" and m.metadata["action"] == "start_transfer")
     record = trusted[member.member_id]
     groups = list(member.turn_groups)
     left, right = (next(i for i, group in enumerate(groups) if group.calls[0].tool_name == tool)
-                   for tool in ("list_transfers", "list_movements"))
+                   for tool in ("find_skus", "find_warehouses"))
     before = capture(loaded, groups, member.reset_clock_utc, record.fault_schedule)
-    assert groups[left].calls[0].arguments == groups[right].calls[0].arguments
-    groups[left], groups[right] = replace(groups[right], turn=groups[left].turn), replace(groups[left], turn=groups[right].turn)
-    after = capture(loaded, groups, member.reset_clock_utc, record.fault_schedule)
+    swapped_top = list(groups)
+    swapped_top[left], swapped_top[right] = replace(groups[right], turn=groups[left].turn), replace(groups[left], turn=groups[right].turn)
+    after = capture(loaded, swapped_top, member.reset_clock_utc, record.fault_schedule)
     assert (before.sql, before.files) == (after.sql, after.files)
     assert {(e.tool_name, canonical_json_bytes(e.arguments)): e.observation_data for e in before.ledger} == {
         (e.tool_name, canonical_json_bytes(e.arguments)): e.observation_data for e in after.ledger
     }
-    consumer = next(i for i, e in enumerate(before.ledger) if e.tool_name == "receive_transfer")
+    consumer = next(i for i, e in enumerate(before.ledger) if e.tool_name == "start_transfer")
     providers = {before.ledger[i].tool_name for i, j, kind, _ in causal_links(before.ledger)
                  if j == consumer and kind == "dataflow"}
-    assert {"list_transfers", "list_movements"} <= providers
-    trace = Execution(before.ledger, before.sql, before.files, ("time_edge",))
+    assert {"find_skus", "find_warehouses"} <= providers
+    trace = Execution(before.ledger, before.sql, before.files, ("scalar_edge",))
     assert extract_dynamic_topologies([trace]) == extract_dynamic_topologies([replace(trace, ledger=after.ledger)])
+    s0, s1 = [i for i, group in enumerate(groups) if group.calls[0].tool_name == "get_stock"][:2]
+    assert groups[s0].calls[0].arguments != groups[s1].calls[0].arguments
+    swapped_stock = list(groups)
+    swapped_stock[s0], swapped_stock[s1] = replace(groups[s1], turn=groups[s0].turn), replace(groups[s0], turn=groups[s1].turn)
+    after_stock = capture(loaded, swapped_stock, member.reset_clock_utc, record.fault_schedule)
+    assert extract_dynamic_topologies([trace]) == extract_dynamic_topologies([replace(trace, ledger=after_stock.ledger)])
 
 
 @pytest.mark.parametrize("role", ["source_warehouse_id", "destination_warehouse_id"])

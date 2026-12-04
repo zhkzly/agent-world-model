@@ -385,7 +385,7 @@ def _process(bp: TaskBlueprint, loaded: LoadedEnvironment, conn: sqlite3.Connect
                 return False, "missing decisive facts"
             if not bp.output_spec.expected_outcomes and not _has_required_facts(prior, readers, groups, bindings):
                 return False, "missing prior decisive facts"
-        if recoveries:
+        if recoveries or groups:
             return True, "ok"
         if spec.allow_partial_order:
             ready = bool(groups) or readers <= {e.tool_name for e in prior}
