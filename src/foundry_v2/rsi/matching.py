@@ -7,7 +7,7 @@ from itertools import accumulate
 from operator import mul
 
 from foundry_v2.rsi.dataset import SFTGroup, loss_tokens, select_sft_groups
-from foundry_v2.rsi.diagnose import TWIN_PAIRS
+from foundry_v2.rsi.diagnose import NORMAL_TAGS, TWIN_PAIRS
 
 MIX_TOLERANCE = 0.02
 ARMS = ("targeted", "random")
@@ -80,7 +80,7 @@ def choose_training_groups(
     boundary: list[SFTGroup] = []
     for group in replay:
         tags = {row["mechanism_tag"] for row in group}
-        if tags <= {"l1_direct", "l2_chain"}:
+        if tags <= set(NORMAL_TAGS):
             normal.append(group)
         elif len(group) == 2 and tags == set(TWIN_PAIRS[1]):
             boundary.append(group)

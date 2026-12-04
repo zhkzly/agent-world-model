@@ -587,6 +587,14 @@ def test_replay_planner_matches_unequal_fresh_pools_without_splitting_families()
     assert normal == replay[:1] and boundary == replay[1:]
 
 
+def test_replay_planner_includes_l4_composite_in_normal_replay():
+    replay = [sft_group(30, "comp", "l4_composite"),
+              sft_group(15, "twins", "m2_just_inside") + sft_group(15, "twins", "m2_must_refuse")]
+    _, normal, boundary = choose_training_groups(
+        {"targeted": [sft_group(90, "t")], "random": [sft_group(90, "r")]}, replay, (0.6, 0.2, 0.2), 0)
+    assert normal == replay[:1] and boundary == replay[1:]
+
+
 def test_replay_planner_searches_equal_count_subsets_with_the_same_token_total():
     many = [sft_group(10, str(i)) for i in range(6)]
     one, control = sft_group(60, "6"), sft_group(60, "control")
