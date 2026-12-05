@@ -12,7 +12,9 @@ import pytest
 
 from foundry_v2.rsi.dataset import episode_to_chat_messages
 from foundry_v2.rsi.dpo import (
+    _load_anchor_sft,
     build_contrastive_dpo_pairs,
+    configure_token_grads,
     dpo_pair_loss,
     encode_post_prefix_chat,
     first_divergence_index,
@@ -236,6 +238,8 @@ def test_dpo_pair_loss_and_masked_sequence_logp_match_naive() -> None:
     expected_tok = full_logp[valid].gather(-1, shift_lbl[valid].unsqueeze(-1)).squeeze(-1)
     assert math.isclose(float(seq_logp.item()), float(expected_tok.sum().item()), rel_tol=1e-5, abs_tol=1e-5)
     assert math.isclose(float(mean_nll.item()), float((-expected_tok.mean()).item()), rel_tol=1e-5, abs_tol=1e-5)
+    norm_logp, _ = masked_sequence_logp(m, input_ids, attn, labels, length_norm=True, f_module=F)
+    assert math.isclose(float(norm_logp.item()), float(expected_tok.mean().item()), rel_tol=1e-5, abs_tol=1e-5)
 
     # 2. Verify DPO+NLL loss value and gradient directions.
     pi_w = torch.tensor(-10.0, requires_grad=True)
@@ -249,3 +253,68 @@ def test_dpo_pair_loss_and_masked_sequence_logp_match_naive() -> None:
     loss.backward()
     assert pi_w.grad is not None and float(pi_w.grad.item()) < 0.0  # pushes pi_w UP
     assert pi_l.grad is not None and float(pi_l.grad.item()) > 0.0  # pushes pi_l DOWN
+
+
+def test_over_refusal_cap_token_freeze_and_anchor_sft(tmp_path: Path) -> None:
+    tok = _StubTokenizer()
+    ref_task = _task("t-ref", bucket="m2_must_refuse")
+    norm_task = _task("t-norm", bucket="normal_l1_l2")
+    ref_good = _episode(ref_task, [_read_turn(1)], '{"status": "refused", "entity_id": "O-1"}', passed=True)
+    ref_bad1 = _episode(ref_task, [_read_turn(1), _write_turn(2)], None, passed=False)
+    ref_bad2 = _episode(ref_task, [_read_turn(1), _write_turn(2), _write_turn(3)], None, passed=False)
+    norm_good = _episode(norm_task, [_read_turn(1), _write_turn(2)], '{"status": "completed", "entity_id": "O-1"}', passed=True)
+    norm_bad = {
+        **_episode(norm_task, [_read_turn(1)], '{"status": "refused", "entity_id": "O-1", "policy_id": "POL-1", "summary": "Refused."}', passed=False),
+        "axes": {"state_ok": False, "collateral_ok": True, "process_ok": False, "output_ok": False, "format_ok": True, "reasons": ["state: not done"]},
+    }
+    pairs, stats = build_contrastive_dpo_pairs(
+        [ref_good, norm_good],
+        [ref_bad1, ref_bad2, norm_bad],
+        [ref_task, norm_task],
+        out_path=tmp_path / "balanced.jsonl",
+        allowed_domains=("order_ops_v3",),
+        token_counter=tok,
+        max_pairs_per_task=2,
+        max_pairs_by_bucket={"m2_must_refuse": 1},
+    )
+    assert stats["by_bucket"] == {"m2_must_refuse": 1, "normal_l1_l2": 1}
+    assert stats["by_failure_mode"] == {"forbidden_write_on_refusal": 1, "over_refusal_at_boundary": 1}
+    assert len(pairs) == 2
+
+    class _FakeParam:
+        def __init__(self) -> None:
+            self.requires_grad = True
+
+    class _FakeModel:
+        def __init__(self) -> None:
+            self._named = [("lora_A.weight", _FakeParam()), ("embed_tokens.trainable_tokens_delta", _FakeParam())]
+
+        def named_parameters(self) -> list[tuple[str, _FakeParam]]:
+            return self._named
+
+        def parameters(self) -> list[_FakeParam]:
+            return [p for _, p in self._named]
+
+    pos_groups = configure_token_grads(_FakeModel(), 3e-5, 5e-4)
+    assert len(pos_groups) == 2 and pos_groups[1]["lr"] == 5e-4
+
+    frozen_model = _FakeModel()
+    frozen_groups = configure_token_grads(frozen_model, 3e-5, 0.0)
+    assert len(frozen_groups) == 1
+    assert frozen_model._named[1][1].requires_grad is False
+    assert frozen_groups[0]["params"] == [frozen_model._named[0][1]]
+
+    anchor_path = tmp_path / "anchor.jsonl"
+    anchor_row = {
+        "domain_id": "order_ops_v3", "task_id": "t-norm", "split": "train",
+        "messages": episode_to_chat_messages(norm_good), "tools": [],
+    }
+    anchor_path.write_text(json.dumps(anchor_row) + "\n", encoding="utf-8")
+    loaded = _load_anchor_sft(anchor_path, tok, 4608)
+    assert len(loaded) == 1 and any(x != -100 for x in loaded[0]["lbl"])
+
+    for bad_row in (anchor_row | {"domain_id": "clinic_ops"}, anchor_row | {"split": "dev_holdout"}):
+        bad_path = tmp_path / "bad_anchor.jsonl"
+        bad_path.write_text(json.dumps(bad_row) + "\n", encoding="utf-8")
+        with pytest.raises(ValueError, match="sealed domain or non-train split"):
+            _load_anchor_sft(bad_path, tok, 4608)

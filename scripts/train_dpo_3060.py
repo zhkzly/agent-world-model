@@ -19,6 +19,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--start-adapter", type=Path, required=True, help="Shared Round-0 LoRA adapter.")
     parser.add_argument("--beta", type=float, default=0.1)
     parser.add_argument("--nll-weight", type=float, default=0.1)
+    parser.add_argument("--anchor-sft", type=Path, default=None, help="Optional full-trajectory SFT replay anchor JSONL.")
+    parser.add_argument("--anchor-weight", type=float, default=0.0)
     parser.add_argument("--length-norm", action="store_true")
     parser.add_argument("--learning-rate", type=float, default=5e-5)
     parser.add_argument("--token-lr", type=float, default=None)
