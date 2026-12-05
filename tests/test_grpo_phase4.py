@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import inspect
 import math
+import resource
 import threading
 from types import SimpleNamespace
 from typing import Any
@@ -13,8 +15,10 @@ from experiments.grpo_rlvr import (
     build_round_schedule,
     dr_grpo_advantages,
     enforce_grpo_adapter_grads,
+    ensure_nofile_limit,
     grpo_token_loss,
     is_mixed_group,
+    make_hf_batch_generator,
     masked_token_logps,
 )
 
@@ -212,3 +216,28 @@ def test_grpo_loss_masked_logps_and_adapter_grad_freeze() -> None:
     assert fake._named[1][1].requires_grad is False
     assert fake._named[2][1].requires_grad is False
     assert fake._named[3][1].requires_grad is False
+
+
+def test_ensure_nofile_limit_and_gen_batch_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[tuple[int, int]] = []
+    monkeypatch.setattr(resource, "getrlimit", lambda _k: (1024, 65536))
+    monkeypatch.setattr(resource, "setrlimit", lambda _k, lim: calls.append(lim))
+    assert ensure_nofile_limit(65536) == (1024, 65536)
+    assert calls == [(65536, 65536)]
+
+    calls.clear()
+    monkeypatch.setattr(resource, "getrlimit", lambda _k: (1024, 4096))
+    assert ensure_nofile_limit(65536) == (1024, 4096)
+    assert calls == [(4096, 4096)]
+
+    calls.clear()
+    monkeypatch.setattr(resource, "getrlimit", lambda _k: (65536, 1048576))
+    assert ensure_nofile_limit(65536) == (65536, 65536)
+    assert calls == []
+
+    with pytest.raises(ValueError):
+        ensure_nofile_limit(0)
+
+    assert inspect.signature(make_hf_batch_generator).parameters["gen_batch_size"].default == 4
+    with pytest.raises(ValueError):
+        make_hf_batch_generator(SimpleNamespace(device="cpu"), SimpleNamespace(), gen_batch_size=0)

@@ -9,6 +9,7 @@ import json
 import math
 import os
 import random
+import resource
 import shutil
 import sys
 import threading
@@ -41,6 +42,20 @@ from foundry_v2.verifier import parse_neutral_output
 
 _MASKED_TYPES = frozenset({"qwen2", "qwen3", "llama", "mistral"})
 _ALLOWED_DOMAINS = ("order_ops_v3", "warehouse_ops_v4")
+
+
+def ensure_nofile_limit(target: int = 65536) -> tuple[int, int]:
+    """Raise soft RLIMIT_NOFILE toward target (capped at hard limit) so concurrent SQLite rollouts avoid EMFILE."""
+    if target < 1:
+        raise ValueError("target must be >= 1")
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    if soft >= target:
+        return (soft, soft)
+    new_soft = target if hard == resource.RLIM_INFINITY else min(target, hard)
+    if new_soft > soft:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (new_soft, hard))
+        return (soft, new_soft)
+    return (soft, soft)
 
 
 def dr_grpo_advantages(rewards: Sequence[float]) -> list[float]:
@@ -383,6 +398,7 @@ def run_batched_episodes(
     model_id: str = QWEN_MODEL,
 ) -> list[EpisodeRecord]:
     """Run all (task, bundle) episodes concurrently via main-thread batched prompt generation."""
+    ensure_nofile_limit()
     coordinator = BatchedPromptCoordinator(len(work_items), generate_batch_fn)
     results: list[EpisodeRecord | None] = [None] * len(work_items)
 
@@ -437,9 +453,11 @@ def make_hf_batch_generator(
     max_new_tokens: int = 512,
     temperature: float = 0.7,
     top_p: float = 0.95,
-    gen_batch_size: int = 8,
+    gen_batch_size: int = 4,
 ) -> Callable[[list[str]], list[tuple[str, int, int]]]:
     """Create a chunked left-padded stochastic generator keeping generation VRAM within 12GB."""
+    if gen_batch_size < 1:
+        raise ValueError("gen_batch_size must be >= 1")
     torch = import_module("torch")
 
     def _generate_batch(prompts: list[str]) -> list[tuple[str, int, int]]:
@@ -479,8 +497,11 @@ def make_hf_batch_generator(
                     else:
                         c_tok = int(comp_mask.sum().item())
                     results.append((text, p_tok, c_tok))
+                del inputs, outputs, gen_tokens, attn
         finally:
             tokenizer.padding_side = orig_side
+            if hasattr(torch, "cuda") and torch.cuda.is_available():
+                torch.cuda.empty_cache()
         return results
 
     return _generate_batch
@@ -565,6 +586,7 @@ def _eval_dev_snapshot(
 
 
 def train_grpo(args: argparse.Namespace) -> None:
+    ensure_nofile_limit()
     os.environ["CUDA_VISIBLE_DEVICES"] = os.environ.get("CUDA_VISIBLE_DEVICES", "0").split(",", 1)[0]
     os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
     torch = import_module("torch")
@@ -719,6 +741,7 @@ def train_grpo(args: argparse.Namespace) -> None:
             gen_batch_size=args.gen_batch_size,
         )
         episodes = run_batched_episodes(work_items, tokenizer, gen_fn, max_turns=args.max_turns, model_id=args.base_model)
+        torch.cuda.empty_cache()
         public_eps: list[Row] = [cast(Row, ep.to_public_view()) for ep in episodes]
         with rollouts_log.open("a", encoding="utf-8") as fh:
             for pub in public_eps:
@@ -821,6 +844,7 @@ def train_grpo(args: argparse.Namespace) -> None:
             if n_grpo > 0 or (n_anc > 0 and args.anchor_weight > 0.0):
                 torch.nn.utils.clip_grad_norm_(trainable, 1.0)
                 optimizer.step()
+                torch.cuda.empty_cache()
             scheduler.step()
             global_step += 1
             for k, v in ep_stats.items():
@@ -939,7 +963,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--rounds", type=int, default=12)
     parser.add_argument("--batch-size", type=int, default=8)
     parser.add_argument("--group-size", type=int, default=4)
-    parser.add_argument("--gen-batch-size", type=int, default=8)
+    parser.add_argument("--gen-batch-size", type=int, default=4)
     parser.add_argument("--mu", type=int, default=2)
     parser.add_argument("--learning-rate", type=float, default=2e-5)
     parser.add_argument("--kl-beta", type=float, default=0.04)
@@ -957,7 +981,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--vram-smoke-test", action="store_true")
     args = parser.parse_args(argv)
-    if args.rounds < 1 or args.batch_size < 1 or args.group_size < 2 or not math.isfinite(args.kl_beta):
+    if args.rounds < 1 or args.batch_size < 1 or args.group_size < 2 or args.gen_batch_size < 1 or not math.isfinite(args.kl_beta):
         parser.error("invalid GRPO schedule or KL hyperparameter")
     train_grpo(args)
     return 0
