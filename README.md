@@ -4,7 +4,7 @@
 
 Foundry V2 compiles traceable business specifications (Markdown PRDs, policy documents, or OpenAPI 3.0 + Policy FAQ prose) into stateful SQLite tool-use environments, synthesizes complexity-tiered (`L1–L4`) tasks through a **domain-agnostic 4-stage funnel**, verifies trajectories across 4 orthogonal axes (`state_ok`, `collateral_ok`, `process_ok`, `output_ok`) with fail-closed `abstain (null)` infrastructure isolation, and closes a single-GPU (`RTX 3060 12GB`) QLoRA recursive synthesis loop (`FailureClassifier -> DeficitSpec -> Paired Targeted vs Random SFT`) evaluated on a **frozen, separately implemented OOD benchmark (`benchmarks/clinic_ops/`, 40 tasks)**.
 
-Core source code under `src/foundry_v2/` was **`4,208 LOC`** through M4 (82.8% deletion from V1's `24,527 LOC`) and is now **`4,996 LOC`** after **V3 Slice-1** (`order_ops_v3` automated Codex env generation, outbound stdio MCP layer, 2-plane SQLite + WorkspaceFS verification, and evidence-first long-horizon task discovery), enforced at **`<= 5,000 LOC`** by `make verify`. See [docs/V3_SLICE1_REPORT.md](docs/V3_SLICE1_REPORT.md).
+Core source code under `src/foundry_v2/` was **`4,208 LOC`** through M4 (82.8% deletion from V1's `24,527 LOC`), **`4,996 LOC`** after **V3 Slice-1** ([docs/V3_SLICE1_REPORT.md](docs/V3_SLICE1_REPORT.md)), and is currently **`8,561` physical lines** across V4 subsystems (see subsystem LOC/AST limits in [scripts/check_architecture.py](scripts/check_architecture.py)). Active refactoring governance and clean-break milestone criteria live in [CHARTER.md](CHARTER.md) and [MILESTONES.md](MILESTONES.md).
 
 ---
 
@@ -55,7 +55,7 @@ Key architectural invariants:
 ### Prerequisites
 
 - Python `>= 3.12` and [`uv`](https://docs.astral.sh/uv/)
-- For running the `2` tokenizer boundary tests in `tests/test_rsi_loop.py` offline: cached `Qwen/Qwen2.5-Coder-3B-Instruct` tokenizer (`HF_HUB_OFFLINE=1 HF_HUB_CACHE=/path/to/cache`) + `transformers` importable (`pytest` runs `219 passed, 2 skipped` in the default locked env without `transformers`, and **`221 passed, 0 skipped`** when both are available).
+- For running the `2` tokenizer boundary tests in `tests/test_rsi_loop.py` offline: cached `Qwen/Qwen2.5-Coder-3B-Instruct` tokenizer (`HF_HUB_OFFLINE=1 HF_HUB_CACHE=/path/to/cache`) + `transformers` importable (`HF_HUB_OFFLINE=1 pytest -v` runs **`412 passed, 4 skipped`** in the default locked env without `torch`/`transformers` at M0 baseline).
 - GPU training/eval (`scripts/train_qlora_3060.py`, `scripts/eval_local_qwen.py`) uses a CUDA environment with `torch`, `transformers`, `peft`, and `bitsandbytes` (not pinned in `pyproject.toml`).
 
 ### Verify Checkout, Frozen Benchmark & LOC Cap
@@ -68,11 +68,11 @@ git diff --exit-code 7df5e8c -- benchmarks/clinic_ops/
 ```
 
 `make verify` runs:
-1. `uv run --locked ruff check src benchmarks scripts tests`
-2. `uv run --locked mypy src benchmarks scripts` (strict mode across `43` source files)
+1. `uv run --locked ruff check src benchmarks scripts experiments tests`
+2. `uv run --locked mypy src benchmarks scripts experiments` (strict mode across `59` source files)
 3. `HF_HUB_OFFLINE=1 uv run --locked pytest -v`
 4. `uv run --locked foundry verify-freeze` (checks `benchmarks/clinic_ops/FREEZE.json` internal file digests/task count and prints the manifest SHA-256)
-5. Core LOC guard enforcing `src/foundry_v2/**/*.py <= 5,000` LOC (currently **`4,996 LOC`**).
+5. AST dependency & subsystem physical-line guard ([scripts/check_architecture.py](scripts/check_architecture.py)).
 
 ### Serve an Environment over Outbound Stdio MCP
 
@@ -96,16 +96,18 @@ The `foundry` CLI dispatches `verify-freeze`, `serve-mcp`, `build-env`, `synthes
 
 ---
 
-## Core Codebase & LOC Map (`4,996 LOC`)
+## Core Codebase & LOC Map (`8,561` physical lines across `44` core files)
 
-| Package / Module | LOC | Responsibility |
-|---|---:|---|
-| Runtime Core (`src/foundry_v2/*.py`) | **`1,388`** | `types.py` (182), `spec_pack.py` (168), `snapshot.py` (172), `proxy.py` (151), `episodes.py` (114), `verifier.py` (225), `runner.py` (302), `cli.py` (56), `__init__.py` (18) |
-| Env Compiler (`src/foundry_v2/env_gen/*.py`) | **`1,494`** | `ingest.py` (206), `compiler.py` (313), `qualify.py` (478), `discovery.py` (236), `loader.py` (117), `backend.py` (131), `__init__.py` (13) |
-| MCP Transport (`src/foundry_v2/mcp/*.py`) | **`95`** | `server.py` (94), `__init__.py` (1) |
-| Task Funnel (`src/foundry_v2/task_gen/*.py`) | **`1,457`** | `blueprint.py` (455), `screen.py` (355), `diversity.py` (131), `proposer.py` (428), `synthesizer.py` (72), `__init__.py` (16) |
-| RSI Loop (`src/foundry_v2/rsi/*.py`) | **`562`** | `diagnose.py` (203), `compile_req.py` (42), `dataset.py` (207), `metrics.py` (91), `__init__.py` (19) |
-| **Total Core `src/foundry_v2/`** | **`4,996`** | **Makefile limit `<= 5,000` (`4` headroom; `79.6%` below V1's `24,527 LOC`)** |
+| Layer / Package | Files | Physical Lines | Configured Limit (`check_architecture.py`) |
+|---|---:|---:|---:|
+| Runtime Core + MCP (`runtime`) | 9 | **`1,250`** | Counts toward `trust_core <= 3,000` |
+| Task Spec (`src/foundry_v2/task_spec/`) | 6 | **`1,739`** | Counts toward `trust_core <= 3,000` (**`2,989` total**) |
+| Env Compiler (`src/foundry_v2/env_gen/`) | 8 | **`1,786`** | `<= 2,000` |
+| Task Discovery (`src/foundry_v2/task_gen/`, zero-LLM) | 10 | **`1,994`** | `<= 2,000` |
+| Live Verbalizer (`src/foundry_v2/task_gen/verbalize.py`) | 1 | **`550`** | `<= 550` |
+| RSI Loop (`src/foundry_v2/rsi/`) | 7 | **`996`** | `<= 1,000` |
+| Entrypoints (`cli.py`, `__init__.py`, `openai_driver.py`*) | 3 | **`246`** | `<= 300` (*`openai_driver.py` moves out of entrypoints in M1*) |
+| **Total Core `src/foundry_v2/`** | **44** | **`8,561`** | *(Plus `scripts/`: `1,980 / 2,000`; `experiments/`: `991`)* |
 
 ---
 
@@ -119,7 +121,9 @@ The `foundry` CLI dispatches `verify-freeze`, `serve-mcp`, `build-env`, `synthes
 
 ## Documentation Index
 
-- [PROJECT.md](PROJECT.md) — Stable product intent & 5-milestone roadmap
+- [CHARTER.md](CHARTER.md) — **Active engineering charter** (Option B mission, `C-01..C-12`, `NO-01..NO-09`, anti-drift protocol)
+- [MILESTONES.md](MILESTONES.md) — **Clean-break refactoring & verification ledger** (`M0–M4` + `Inbox`)
+- [PROJECT.md](PROJECT.md) — Original V2 product intent & 5-milestone background
 - [docs/V3_SLICE1_REPORT.md](docs/V3_SLICE1_REPORT.md) — **V3 Slice-1 empirical report** (`order_ops_v3` 2-plane env, stdio MCP parity, 12 long-horizon tasks, RTX 3060 `3,712`-tok VRAM smoke test)
 - [docs/M3_GPU_RESULTS.md](docs/M3_GPU_RESULTS.md) — Full RTX 3060 12GB empirical report, `<tool_call>` token fix & reproducible tables
 - [docs/V1_TO_V2_POSTMORTEM.md](docs/V1_TO_V2_POSTMORTEM.md) — V1 (`24,527 LOC`) → V2 (`4,208 LOC`) deletion ledger & bug chronology
