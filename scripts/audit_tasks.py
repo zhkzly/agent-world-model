@@ -13,7 +13,7 @@ from functools import partial
 from pathlib import Path
 from typing import Any
 
-from foundry_v2.env_gen.loader import LoadedEnvironment, load_generated_env
+from foundry_v2.env_gen.loader import LoadedEnvironment, load_env_package
 from foundry_v2.task_gen.verbalize import blind_case as public_blind_case
 from foundry_v2.task_spec import (
     BUCKETS,
@@ -134,14 +134,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     manifest = json.loads((args.input / name).read_text())
     bundles: dict[str, LoadedEnvironment] = {}
     for path in args.bundle or ():
-        bundle = load_generated_env(path)
+        bundle = load_env_package(path)
         bundles[bundle.spec_pack.domain_id] = bundle
     if v4 and not bundles:
-        bundle = load_generated_env(Path(manifest["bundle"]))
+        bundle = load_env_package(Path(manifest["bundle"]))
         bundles[bundle.spec_pack.domain_id] = bundle
     for domain, path in manifest.get("request", {}).get("domain_bundles", {}).items():
         if domain not in bundles:
-            bundles[domain] = load_generated_env(Path(path))
+            bundles[domain] = load_env_package(Path(path))
     tasks = [read_blueprint(doc) for doc in read_jsonl(args.input / "tasks.jsonl")]
     witnesses = {doc["task_id"]: doc for doc in read_jsonl(args.input / "teacher_episodes.jsonl")}
     args.out.mkdir(parents=True, exist_ok=True)

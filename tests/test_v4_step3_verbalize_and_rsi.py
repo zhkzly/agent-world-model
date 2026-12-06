@@ -17,7 +17,7 @@ from scripts.check_architecture import _violations
 from scripts.run_rsi_e2e import TapeDriver, verify_disjoint
 
 from foundry_v2.env_gen.backend import CodeGenResponse, FakeBackend
-from foundry_v2.env_gen.loader import load_generated_env
+from foundry_v2.env_gen.loader import load_env_package
 from foundry_v2.rsi import episode_to_chat_messages, parse_prescription
 from foundry_v2.rsi.dataset import _lengths, prepare_sft
 from foundry_v2.runner import build_system_prompt, chat_tools
@@ -67,7 +67,7 @@ def discover(loaded, out, request=None, **options):
 
 @pytest.fixture(scope="module")
 def warehouse_gold(tmp_path_factory):
-    loaded = load_generated_env(ROOT / ".artifacts/envs/warehouse_ops_v4")
+    loaded = load_env_package(ROOT / ".artifacts/envs/warehouse_ops_v4")
     out = tmp_path_factory.mktemp("live-gold") / "discovery"
     summary, selected, families, admitted = discover(loaded, out)
     assert summary["llm_calls"] == 0 and summary["pass_at_k"] == "unmeasured"
@@ -264,19 +264,26 @@ def test_scalar_twin_allows_natural_directions_and_keeps_fixed_quantity(warehous
     assert not verbalize._contrast(price_twin, prices, {k: v.replace("quantity of 2", "quantity of 1") for k, v in prices.items()})
 
 
-@pytest.mark.parametrize("family_id", ["1828ce07ba206dbf68d48702", "4a8027c4fff25f7f2c8ceba4"])
-def test_pooled_transfer_reference_is_shared_across_directional_roles(warehouse_gold, tmp_path, family_id):
+def test_pooled_transfer_reference_is_shared_across_directional_roles(warehouse_gold, tmp_path):
     loaded, _, families, admitted = warehouse_gold
-    family, (case,) = families[family_id], admitted[family_id]
-    draft = case[2].instruction
-    assert not rewritten_targets_are_unique(loaded, case, draft)
-    text = draft.replace("Then start transfer with", "Then start transfer from Lake Distribution to River Fulfillment with")
-    assert text != draft and rewritten_targets_are_unique(loaded, case, text)
-    backend = JsonTape(lambda system, payload: copy_draft(system, payload) | {"instructions": {case[2].task_id: text}})
-    auditor = JsonTape(lambda *_: PASS)
-    selection, _, _, report = refine(
-        warehouse_gold, tmp_path, [family], verbalizer_backend=backend, auditor_backend=auditor, check_gateway=False)
-    assert selection.selected == (family,) and report["audit_verdicts"] == {family_id: PASS}
+    targets = [
+        (fid, f, admitted[fid][0])
+        for fid, f in sorted(families.items())
+        if len(admitted.get(fid, ())) == 1
+        and "Then start transfer with" in admitted[fid][0][2].instruction
+        and not rewritten_targets_are_unique(loaded, admitted[fid][0], admitted[fid][0][2].instruction)
+    ]
+    assert len(targets) >= 2
+    for family_id, family, case in targets:
+        draft = case[2].instruction
+        text = draft.replace("Then start transfer with", "Then start transfer from Lake Distribution to River Fulfillment with")
+        assert text != draft and rewritten_targets_are_unique(loaded, case, text)
+        backend = JsonTape(lambda system, payload, tid=case[2].task_id, txt=text: copy_draft(system, payload) | {"instructions": {tid: txt}})
+        auditor = JsonTape(lambda *_: PASS)
+        sub_out = tmp_path / family_id
+        selection, _, _, report = refine(
+            warehouse_gold, sub_out, [family], verbalizer_backend=backend, auditor_backend=auditor, check_gateway=False)
+        assert selection.selected == (family,) and report["audit_verdicts"] == {family_id: PASS}
 
 
 def test_teacher_rolls_back_both_twin_members_and_skips_audit(warehouse_gold, tmp_path):

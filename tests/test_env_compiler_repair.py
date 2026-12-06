@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from foundry_v2.env_gen import CodeGenResponse, FakeBackend, compile_environment, load_generated_env
+from foundry_v2.env_gen import CodeGenResponse, FakeBackend, compile_environment, load_env_package
 from foundry_v2.env_gen.qualify import TEST_FILE, FrozenTestError, QualificationError, qualify_stage3
 from foundry_v2.proxy import FaultProxy, FaultRule
 from foundry_v2.snapshot import backup_sqlite, diff_sqlite
@@ -70,7 +70,7 @@ def _documents(tmp_path: Path) -> list[Path]:
 class ObservingBackend(FakeBackend):
     def __init__(self, bundle: Path, *, tamper: bool = False) -> None:
         self.bundle, self.tamper, self.frozen_at_repair = bundle, tamper, b""
-        seed_files = CodeGenResponse(json.dumps({"schema.sql": SCHEMA, "seeder.py": SEEDER}), 17, 38, 0.125, "fake")
+        seed_files = CodeGenResponse(json.dumps({"seed/schema.sql": SCHEMA, "seed/seeder.py": SEEDER}), 17, 38, 0.125, "fake")
         super().__init__([example_pack().to_dict(), seed_files, SERVICE, STAGE2_BUG, STRICT_SERVICE, FLOWS, SERVICE])
 
     def complete_code(self, system: str, user: str) -> CodeGenResponse:
@@ -87,32 +87,36 @@ def test_full_compiler_repairs_with_frozen_blind_tests_and_overlay(tmp_path: Pat
     backend = ObservingBackend(bundle)
     report = compile_environment(_documents(tmp_path), bundle, backend, parent_bundle_digest="parent-generation")
     assert report["qualified"], report
-    assert report == json.loads((bundle / "env_gen_report.json").read_text())
+    assert report == json.loads((bundle / "qualification" / "report.json").read_text())
+    assert len((bundle / "qualification" / "report.json").read_text().splitlines()) < 200
     assert report["parent_bundle_digest"] == "parent-generation"
     assert len(report["bundle_digest"]) == 64
     assert not report["one_shot_passed"] and report["repair_rounds"] == 2
     assert report["tokens"] == {"prompt": 17, "completion": 38, "total": 55}
     assert report["latency_s"] == 0.125
     assert (report["tool_count"], report["table_count"], report["seed_row_count"], report["fk_depth"]) == (3, 3, 67, 2)
-    assert report["policy_index"] == {"POL-WH-01": {"tools": ["reserve"], "tables": ["holds"]}}
+    assert report["policy_count"] == 1 and report["policy_index_path"] == "qualification/policy_index.json"
+    assert json.loads((bundle / "qualification" / "policy_index.json").read_text()) == {
+        "POL-WH-01": {"tools": ["reserve"], "tables": ["holds"]},
+    }
     assert report["write_readback_ready_tools"] == ["release", "reserve"]
     stages = report["stage_results"]
     assert stages["stage1"]["attempts"] == 1
     assert stages["stage2"]["attempts"] == stages["stage3"]["attempts"] == 2
     assert "datetime.now" in stages["stage2"]["errors"][0]
     assert "test_pol_wh_01_positive" in stages["stage3"]["errors"][0]
-    assert (bundle / "service.py").read_text() == SERVICE
-    assert (bundle / "seeder.py").read_text() == SEEDER
+    assert (bundle / "runtime" / "service.py").read_text() == SERVICE
+    assert (bundle / "seed" / "seeder.py").read_text() == SEEDER
     frozen = (bundle / TEST_FILE).read_bytes()
     assert frozen == backend.frozen_at_repair == FLOWS.encode()
     assert hashlib.sha256(frozen).hexdigest() == stages["stage3"]["test_sha256"]
     (blind,) = [user for _, system, user in backend.calls if system.startswith("Stage 3: Write")]
-    assert all(name in blind for name in ("spec_pack.json", "schema.sql", "seed.db summary", '"min_max"'))
+    assert all(name in blind for name in ("spec_pack.json", "seed/schema.sql", "seed.db summary", '"min_max"'))
     assert all(leak not in blind for leak in ("service.py", "SERVICE_SOURCE_SENTINEL", "def build_environment", "seeder.py"))
     (_, _, repair) = backend.calls[-1]
-    assert "service.py" in repair and "schema.sql" in repair and "warehouse.unavailable" in repair
+    assert "runtime/service.py" in repair and "seed/schema.sql" in repair and "warehouse.unavailable" in repair
 
-    loaded = load_generated_env(bundle)
+    loaded = load_env_package(bundle)
     overlay = tmp_path / "overlay.db"
     backup_sqlite(loaded.seed_db, overlay)
     with closing(sqlite3.connect(overlay)) as conn, conn:
@@ -135,6 +139,7 @@ def test_full_compiler_repairs_with_frozen_blind_tests_and_overlay(tmp_path: Pat
 
 def test_stage3_rejects_test_hash_tamper_before_running_pytest(tmp_path: Path) -> None:
     test = tmp_path / TEST_FILE
+    test.parent.mkdir(parents=True, exist_ok=True)
     test.write_text("raise RuntimeError('should never execute')\n")
     with pytest.raises(FrozenTestError, match="SHA-256 differs"):
         qualify_stage3(tmp_path, example_pack(), hashlib.sha256(FLOWS.encode()).hexdigest())
@@ -145,14 +150,14 @@ def test_stage3_repair_cannot_overwrite_frozen_tests(tmp_path: Path) -> None:
     backend = ObservingBackend(bundle, tamper=True)
     with pytest.raises(FrozenTestError, match="SHA-256 differs"):
         compile_environment(_documents(tmp_path), bundle, backend)
-    report = json.loads((bundle / "env_gen_report.json").read_text())
+    report = json.loads((bundle / "qualification" / "report.json").read_text())
     assert not report["qualified"]
-    assert (bundle / "service.py").read_text() == STRICT_SERVICE
+    assert (bundle / "runtime" / "service.py").read_text() == STRICT_SERVICE
 
 
 def test_stage3_independent_replay_rejects_undeclared_table_writes(tmp_path: Path) -> None:
     bundle = tmp_path / "bundle"
-    backend = FakeBackend([example_pack().to_dict(), {"schema.sql": SCHEMA, "seeder.py": SEEDER}, SERVICE, SERVICE, FLOWS])
+    backend = FakeBackend([example_pack().to_dict(), {"seed/schema.sql": SCHEMA, "seed/seeder.py": SEEDER}, SERVICE, SERVICE, FLOWS])
     report = compile_environment(_documents(tmp_path), bundle, backend, max_repair_rounds=0)
     assert report["qualified"], report
     # Replay still catches a collateral write when pytest-side invocation has been replaced
@@ -176,7 +181,7 @@ def fixture_slot""")
     boot = boot.replace('flow.assert_paired_drop("release", {"hold_id": args["hold_id"]}, "get_hold", {"hold_id": args["hold_id"]})',
                         'flow._record(pair=["release", {"hold_id": args["hold_id"]}, "get_hold", {"hold_id": args["hold_id"]}])')
     (bundle / TEST_FILE).write_text(boot)
-    (bundle / "service.py").write_text(OUT_OF_SCOPE)
+    (bundle / "runtime" / "service.py").write_text(OUT_OF_SCOPE)
     with pytest.raises(QualificationError, match="mutated tables outside declared scope: \\['slots'\\]"):
         qualify_stage3(bundle, example_pack(), hashlib.sha256(boot.encode()).hexdigest())
 
@@ -187,7 +192,7 @@ def test_seed_gap_allows_one_additive_supplement_with_same_tests(tmp_path: Path)
     seed_extra = SEEDER + '''        conn.execute("INSERT INTO slots VALUES ('slot-gap', 'site-0', 70)")
 '''
     backend = FakeBackend([
-        example_pack().to_dict(), {"schema.sql": SCHEMA, "seeder.py": SEEDER}, SERVICE, SERVICE, frozen, seed_extra,
+        example_pack().to_dict(), {"seed/schema.sql": SCHEMA, "seed/seeder.py": SEEDER}, SERVICE, SERVICE, frozen, seed_extra,
     ])
     report = compile_environment(_documents(tmp_path), bundle, backend)
     assert report["qualified"], report
@@ -196,7 +201,7 @@ def test_seed_gap_allows_one_additive_supplement_with_same_tests(tmp_path: Path)
     assert stage3["seed_supplement_used"] and stage3["attempts"] == 2
     assert "SEED_GAP: slots.free_units = 70" in stage3["errors"][0]
     assert (bundle / TEST_FILE).read_text() == frozen
-    assert (bundle / "service.py").read_text() == SERVICE
+    assert (bundle / "runtime" / "service.py").read_text() == SERVICE
     assert stage3["test_sha256"] == hashlib.sha256(frozen.encode()).hexdigest()
 
 
@@ -209,7 +214,7 @@ def test_stage3_rejects_dirty_write_on_business_rejection(tmp_path: Path) -> Non
     )
     assert dirty_reject != SERVICE
     bundle = tmp_path / "bundle"
-    backend = FakeBackend([example_pack().to_dict(), {"schema.sql": SCHEMA, "seeder.py": SEEDER}, dirty_reject, dirty_reject, FLOWS])
+    backend = FakeBackend([example_pack().to_dict(), {"seed/schema.sql": SCHEMA, "seed/seeder.py": SEEDER}, dirty_reject, dirty_reject, FLOWS])
     report = compile_environment(_documents(tmp_path), bundle, backend, max_repair_rounds=0)
     assert not report["qualified"]
     assert "mutated tables outside declared scope: ['holds']" in report["stage_results"]["stage3"]["errors"][0]
@@ -223,7 +228,7 @@ def test_stage3_repair_rechecks_stage2_invariants(tmp_path: Path) -> None:
     assert broken_clock != SERVICE
     bundle = tmp_path / "bundle"
     backend = FakeBackend([
-        example_pack().to_dict(), {"schema.sql": SCHEMA, "seeder.py": SEEDER},
+        example_pack().to_dict(), {"seed/schema.sql": SCHEMA, "seed/seeder.py": SEEDER},
         SERVICE, STRICT_SERVICE, FLOWS, broken_clock,
     ])
     report = compile_environment(_documents(tmp_path), bundle, backend, max_repair_rounds=1)

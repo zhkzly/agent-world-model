@@ -122,21 +122,25 @@ def test_generated_bundle_loads_fresh_relative_imports(tmp_path: Path) -> None:
     service = SERVICE.replace("SPEC = ", "from .tools_read import hold_status\n\nSPEC = ", 1).replace(
         "def close(self):", "def close(self: Warehouse):",
     )
-    (tmp_path / "service.py").write_text(service.replace('"status": row[0]', '"status": hold_status(row[0])'))
-    sibling = tmp_path / "tools_read.py"
+    rt = tmp_path / "runtime"
+    rt.mkdir(parents=True, exist_ok=True)
+    (rt / "service.py").write_text(service.replace('"status": row[0]', '"status": hold_status(row[0])'))
+    sibling = rt / "tools_read.py"
     source = 'def hold_status(status):\n    return status + "-old"\n'
     sibling.write_text(source)
     py_compile.compile(str(sibling), doraise=True)
     before = sibling.stat()
+    loader.write_env_toml(tmp_path, seed_sources(tmp_path))
+    loader.write_env_manifest(tmp_path)
 
-    first = loader.load_generated_env(tmp_path)
+    first = loader.load_env_package(tmp_path)
     assert first.seed_workspace is None
     work = tmp_path / "first.db"
     assert loader.episode_workspace(work) == tmp_path / "first.workspace"
     with closing(first.env_factory(work)) as env:
         package, _, entry = type(env).__module__.rpartition(".")
         assert package.startswith("_foundry_generated_") and entry == "service"
-        assert sys.modules[package].__path__ == [str(tmp_path)]
+        assert sys.modules[package].__path__ == [str(rt)]
         assert sys.modules[type(env).__module__].__package__ == package
         env.reset()
         assert env.invoke("get_hold", {"hold_id": "hold-0"})["data"]["status"] == "active-old"
@@ -144,9 +148,11 @@ def test_generated_bundle_loads_fresh_relative_imports(tmp_path: Path) -> None:
     sibling.write_text(source.replace("-old", "-new"))
     os.utime(sibling, ns=(before.st_atime_ns, before.st_mtime_ns))
     assert sibling.stat().st_size == before.st_size
-    seed_workspace = tmp_path / "seed_workspace"
+    seed_workspace = tmp_path / "seed" / "seed_workspace"
     seed_workspace.mkdir()
-    second = loader.load_generated_env(tmp_path)
+    loader.write_env_toml(tmp_path, first.spec_pack, seed_workspace=True)
+    loader.write_env_manifest(tmp_path)
+    second = loader.load_env_package(tmp_path)
     assert second.seed_workspace == seed_workspace
     with closing(second.env_factory(tmp_path / "second.db")) as env:
         assert type(env).__module__ != f"{package}.service"
@@ -155,8 +161,9 @@ def test_generated_bundle_loads_fresh_relative_imports(tmp_path: Path) -> None:
 
     py_compile.compile(str(sibling), cfile=str(sibling.with_suffix(".pyc")), doraise=True)
     sibling.unlink()
+    loader.write_env_manifest(tmp_path)
     with pytest.raises(ModuleNotFoundError, match="tools_read"):
-        loader.load_generated_env(tmp_path)
+        loader.load_env_package(tmp_path)
 
 
 def test_chat_tools_strips_examples_recursively() -> None:

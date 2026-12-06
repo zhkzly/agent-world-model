@@ -83,6 +83,8 @@ def run_pipeline(loaded: LoadedEnvironment, out: Path, request: SynthesisRequest
                  auditor_backend: JsonBackend | None = None, cache_dir: Path | None = None, max_llm_tokens: int | None = None,
                  check_gateway: bool = True) -> JSONObject:
     request = request or SynthesisRequest()
+    if loaded.policy_role == "sealed_ood_eval":
+        raise ValueError(f"cannot synthesize tasks for sealed OOD environment {loaded.spec_pack.domain_id!r}")
     if limit < 1 or request.max_candidates < 1:
         raise ValueError("family and candidate limits must be positive")
     budget = budget or InvocationBudget()

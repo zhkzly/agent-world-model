@@ -12,9 +12,14 @@ from pathlib import Path
 
 import pytest
 from scripts.audit_tasks import automated_audit, brief_system_prompt, read_blueprint, read_jsonl
-from scripts.check_architecture import _violations, audit
+from scripts.check_architecture import MAX_FN_STMTS, STMT_LIMITS, _violations, audit
 
-from foundry_v2.env_gen.loader import compute_bundle_digest, load_generated_env
+from foundry_v2.env_gen.loader import (
+    compute_bundle_digest,
+    load_env_package,
+    write_env_manifest,
+    write_env_package,
+)
 from foundry_v2.env_gen.mechanism_graph import build_static_mechanism_graph
 from foundry_v2.env_gen.qualify import QualificationError, qualify_stage1, qualify_stage2
 from foundry_v2.episodes import append_episode_jsonl, restore_raw_text
@@ -28,7 +33,7 @@ from foundry_v2.snapshot import (
     open_readonly_sqlite,
     workspace_digest,
 )
-from foundry_v2.spec_pack import EntitySpec, ToolContract, save_spec_pack
+from foundry_v2.spec_pack import EntitySpec, ToolContract
 from foundry_v2.task_gen.admission import ground_candidate
 from foundry_v2.task_gen.boundaries import BoundaryCandidateSource
 from foundry_v2.task_gen.grounding import bind_fault_recovery, obligations
@@ -89,10 +94,12 @@ MOUNTS = ROOT / ".artifacts" / "envs"
 def test_stage2_rejects_missing_or_wrong_reset_clock(tmp_path: Path, result: str) -> None:
     spec = seed_sources(tmp_path)
     qualify_stage1(tmp_path, spec)
-    (tmp_path / "service.py").write_text(SERVICE.replace('return {"clock_utc": self.clock_utc}', f"return {result}"))
+    rt_dir = tmp_path / "runtime"
+    rt_dir.mkdir(exist_ok=True)
+    (rt_dir / "service.py").write_text(SERVICE.replace('return {"clock_utc": self.clock_utc}', f"return {result}"))
     with pytest.raises(QualificationError, match="clock_utc"):
         qualify_stage2(tmp_path, spec)
-    (tmp_path / "service.py").write_text(SERVICE)
+    (rt_dir / "service.py").write_text(SERVICE)
     assert qualify_stage2(tmp_path, spec) == {"tool_count": len(spec.tools)}
 
 
@@ -101,27 +108,33 @@ def test_strictly_requalifies_all_mounted_bundles() -> None:
     for name in sorted(names):
         path = MOUNTS / name
         assert (path / "spec_pack.json").is_file(), f"required mount is missing: {path}"
-        bundle = load_generated_env(path)
+        bundle = load_env_package(path)
         assert qualify_stage2(path, bundle.spec_pack) == {"tool_count": len(bundle.spec_pack.tools)}
-        report = path / "env_gen_report.json"
+        report = path / "qualification" / "report.json"
+        assert len(report.read_text().splitlines()) < 200
         assert bundle_digest(bundle) == json.loads(report.read_text())["bundle_digest"]
 
 
 def test_digest_reads_artifacts_and_ignores_report_and_work_db(tmp_path: Path) -> None:
+    from foundry_v2.env_gen.loader import write_env_toml
+
     bundle = make_bundle(tmp_path)
-    extra = tmp_path / "seed_workspace" / "docs" / "__long.hint"
+    extra = tmp_path / "seed" / "seed_workspace" / "docs" / "__long.hint"
     extra.parent.mkdir(parents=True)
-    (tmp_path / "tools_read.py").write_text("DATA = 1\n")
+    (tmp_path / "runtime" / "tools_read.py").write_text("DATA = 1\n")
     extra.write_text("first")
     with pytest.raises(ValueError, match="loaded bundle changed"):
         bundle.env_factory(tmp_path / "stale.db")
-    bundle = load_generated_env(tmp_path)
+    write_env_toml(tmp_path, bundle.spec_pack, seed_workspace=True)
+    write_env_manifest(tmp_path)
+    bundle = load_env_package(tmp_path)
     actual = compute_bundle_digest(tmp_path)
-    report = tmp_path / "env_gen_report.json"
+    report = tmp_path / "qualification" / "report.json"
+    report.parent.mkdir(exist_ok=True)
     report.write_text(json.dumps({"bundle_digest": "old"}))
     backup_sqlite(bundle.seed_db, tmp_path / "work.db")
     assert actual == bundle_digest(bundle) and actual != "old"
-    for path in [*map(tmp_path.joinpath, ("service.py", "spec_pack.json", "seed.db", "tools_read.py")), extra]:
+    for path in [*map(tmp_path.joinpath, ("env.toml", "spec_pack.json", "runtime/service.py", "seed/seed.db", "runtime/tools_read.py")), extra]:
         original = path.read_bytes()
         path.write_bytes(original + b"\n")
         assert compute_bundle_digest(tmp_path) != actual, path
@@ -189,7 +202,7 @@ def test_override_paths_relocate_with_bundle_and_read_abs_legacy(tmp_path: Path,
     right = tmp_path / "right"
     shutil.copytree(left, right)
     monkeypatch.chdir(tmp_path)
-    relocated = load_generated_env(right / "bundle")
+    relocated = load_env_package(right / "bundle")
     assert effective_seed_path(read_blueprint(payload), relocated) == right / "overrides" / "other.db"
     assert bundle_digest(relocated) == bundle_digest(loaded)
     with pytest.raises(ValueError, match="portable"):
@@ -200,7 +213,7 @@ def test_override_paths_relocate_with_bundle_and_read_abs_legacy(tmp_path: Path,
 def order_bundle():
     mount = MOUNTS / "order_ops_v3"
     assert (mount / "spec_pack.json").is_file(), f"required mount is missing: {mount}"
-    return load_generated_env(mount)
+    return load_env_package(mount)
 
 
 def _refund_args(loaded):
@@ -626,29 +639,36 @@ def test_ast_guard_keeps_import_aliases_in_their_lexical_scope(path: str, layer:
     assert len(violations) == 1 and violations[0].endswith("foundry_v2.OpenAIChatDriver")
 
 
-def test_layer_governance_counts_physical_lines_and_limits(tmp_path: Path) -> None:
+def test_layer_governance_counts_ast_statements_and_limits(tmp_path: Path) -> None:
     core = tmp_path / "src" / "foundry_v2"
-    files = {"runner.py": 1500, "task_spec/blueprint.py": 1501, "env_gen/loader.py": 2001,
-             "task_gen/verbalize.py": 551, "task_gen/pipeline.py": 2001, "rsi/diagnose.py": 1001, "cli.py": 301}
+    files = {
+        "runner.py": 1600, "task_spec/blueprint.py": 1601, "env_gen/loader.py": 2801, "openai_driver.py": 201,
+        "task_gen/verbalize.py": 651, "task_gen/pipeline.py": 2201, "rsi/diagnose.py": 1301, "cli.py": 251,
+    }
     for name, count in files.items():
         path = core / name
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text("# physical line\n" * count)
+        path.write_text("x = 1\n" * count)
     scripts = tmp_path / "scripts"
     scripts.mkdir()
-    (scripts / "train.py").write_text("\n" * 1200)
-    (scripts / "eval.py").write_text("# physical line\n" * 801)
+    (scripts / "train.py").write_text("\n" * 1200 + "x = 1\n" * 1200)
+    (scripts / "eval.py").write_text("y = 2\n" * 801)
     counts, errors = audit(tmp_path)
-    assert counts["trust_core"] == 3001 and counts["core"] == sum(files.values())
-    assert counts["task_gen_discovery"] == 2001 and counts["task_gen_live"] == 551 and counts["scripts"] == 2001
+    assert counts["trust_core"] == 3201 and counts["core"] == sum(files.values())
+    assert counts["task_gen_discovery"] == 2201 and counts["task_gen_live"] == 651 and counts["scripts"] == 2001
     assert {problem.split(":")[0] for problem in errors} == {
-        "trust_core", "env_gen", "task_gen_discovery", "task_gen_live", "rsi", "entrypoints", "scripts"}
+        "trust_core", "env_gen", "drivers", "task_gen_discovery", "task_gen_live", "rsi", "entrypoints", "scripts",
+    }
+    (scripts / "big.py").write_text("def bloated():\n" + "    x = 1\n" * (MAX_FN_STMTS + 1))
+    _, fn_errors = audit(tmp_path)
+    assert any("bloated" in err for err in fn_errors)
+
     command = subprocess.run([sys.executable, "scripts/check_architecture.py"], cwd=ROOT, capture_output=True, text=True, check=False)
     assert command.returncode == 0, command.stdout + command.stderr
-    counts, _ = audit(ROOT)
-    assert counts["trust_core"] <= 3000
-    assert counts["env_gen"] <= 2000 and counts["task_gen_discovery"] <= 2000
-    assert counts["task_gen_live"] <= 550 and counts["scripts"] <= 2000
+    counts, errors = audit(ROOT)
+    assert errors == []
+    for layer, limit in STMT_LIMITS.items():
+        assert counts[layer] <= 0.75 * limit, f"{layer}: {counts[layer]} exceeds 75% of {limit}"
 
 
 def test_cold_trust_core_and_loader_import_do_not_load_generators_or_openai() -> None:
@@ -656,11 +676,12 @@ def test_cold_trust_core_and_loader_import_do_not_load_generators_or_openai() ->
         [sys.executable, "-c", """
 import sys
 import foundry_v2.task_spec
-from foundry_v2.env_gen.loader import load_generated_env
-blocked = {'openai', *(f'foundry_v2.env_gen.{name}' for name in ('backend', 'compiler', 'ingest', 'qualify'))}
+from foundry_v2.env_gen.loader import load_env_package
+blocked = {'openai', 'benchmarks', 'foundry_v2.env_gen.clinic_adapter',
+           *(f'foundry_v2.env_gen.{name}' for name in ('backend', 'compiler', 'ingest', 'qualify'))}
 assert not (loaded := blocked & sys.modules.keys()), loaded
-from foundry_v2.env_gen import load_generated_env as package_loader
-assert package_loader is load_generated_env
+from foundry_v2.env_gen import load_env_package as package_loader
+assert package_loader is load_env_package
 assert not blocked & sys.modules.keys()
 from foundry_v2 import OpenAIChatDriver
 from foundry_v2.openai_driver import OpenAIChatDriver as driver
@@ -805,20 +826,22 @@ def test_v2_archive_preserves_unused_recovery_reader_scopes() -> None:
         "3e9350f0e58dbfe9bc62a58c", "f5459ee56faa5c231beb97a9", "bf9c26019d2aebe4c374bd5b",
     )}
     ids = post | pre
-    tasks = [read_blueprint(record) for record in read_jsonl(archive / "tasks.jsonl") if record["task_id"] in ids]
+    bundle = load_env_package(MOUNTS / "helpdesk_ops")
+    digest_now = bundle_digest(bundle)
+    tasks = [replace(read_blueprint(record), bundle_digest=digest_now)
+             for record in read_jsonl(archive / "tasks.jsonl") if record["task_id"] in ids]
     witnesses = {record["task_id"]: record for record in read_jsonl(archive / "teacher_episodes.jsonl") if record["task_id"] in ids}
     assert {task.task_id for task in tasks} == witnesses.keys() == ids
     assert all(not task.process_spec.absent_match_keys for task in tasks if task.task_id in post)
     assert all(task.process_spec.absent_match_keys["find_tickets"] == {} for task in tasks if task.task_id in pre)
-    bundle = load_generated_env(MOUNTS / "helpdesk_ops")
     result = automated_audit(tasks, witnesses, {bundle.spec_pack.domain_id: bundle})
     assert result["passed"] == result["count"] == 7, result["failures"]
 
 
 def test_composite_insert_retains_supplied_pk_and_rejects_sibling(tmp_path: Path) -> None:
     root = tmp_path / "bundle"
-    root.mkdir()
-    with closing(sqlite3.connect(root / "seed.db")) as db, db:
+    (root / "seed").mkdir(parents=True)
+    with closing(sqlite3.connect(root / "seed" / "seed.db")) as db, db:
         db.executescript("""
             CREATE TABLE parents(id TEXT PRIMARY KEY);
             INSERT INTO parents VALUES ('A'), ('B');
@@ -831,8 +854,7 @@ def test_composite_insert_retains_supplied_pk_and_rejects_sibling(tmp_path: Path
     properties = {"append_line": append, "edit_line": append | {"seq": {"type": "integer"}}}
     tools = tuple(ToolContract(name, name, {"type": "object", "properties": props, "required": list(props)},
                                {"type": "object"}, True, (), ("lines",)) for name, props in properties.items())
-    save_spec_pack(replace(example_pack(), entities=entities, tools=tools), root / "spec_pack.json")
-    (root / "service.py").write_text("""
+    service_src = """
 from contextlib import closing
 from pathlib import Path
 import sqlite3
@@ -843,7 +865,7 @@ from foundry_v2.types import success_observation
 class Service:
     def __init__(self, seed, work):
         self.seed, self.work = seed, work
-        self.pack = load_spec_pack(Path(__file__).with_name("spec_pack.json"))
+        self.pack = load_spec_pack(Path(__file__).resolve().parents[1] / "spec_pack.json")
     def reset(self, start):
         backup_sqlite(self.seed, self.work)
         return start or {"clock_utc": self.pack.clock_utc}
@@ -861,8 +883,9 @@ class Service:
     def close(self):
         pass
 build_environment = Service
-""")
-    loaded = load_generated_env(root)
+"""
+    write_env_package(root, replace(example_pack(), entities=entities, tools=tools), runtime_files={"service.py": service_src})
+    loaded = load_env_package(root)
     args = {"parent_id": "A", "qty": 2}
     final = tmp_path / "probe.db"
     with closing(loaded.env_factory(final)) as env:
@@ -902,7 +925,7 @@ build_environment = Service
     ("library_ops", "place_hold", {"holds"}),
 ])
 def test_open_insert_tables_follow_the_creating_mount_call(tmp_path: Path, domain, writer, expected) -> None:
-    loaded = load_generated_env(MOUNTS / domain)
+    loaded = load_env_package(MOUNTS / domain)
     with closing(open_readonly_sqlite(loaded.seed_db)) as db:
         if domain == "warehouse_ops":
             eligible = list(db.execute("""
@@ -1044,13 +1067,14 @@ def test_open_insert_receipt_cannot_bind_to_a_seeded_refund(order_bundle, tmp_pa
 def test_open_insert_seeded_literal_requires_existing_entity_opt_in(order_bundle, tmp_path: Path, literal: str) -> None:
     mount = tmp_path / "mount"
     shutil.copytree(order_bundle.bundle_dir, mount)
-    with closing(sqlite3.connect(mount / "seed.db")) as db, db:
+    with closing(sqlite3.connect(mount / "seed" / "seed.db")) as db, db:
         db.executescript("""
             ALTER TABLE refunds ADD COLUMN receipt_alias TEXT;
             CREATE UNIQUE INDEX receipt_alias ON refunds(receipt_alias);
             UPDATE refunds SET receipt_alias='previous-receipt-alias' WHERE refund_id='nqm-refund-001';
         """)
-    loaded = load_generated_env(mount)
+    write_env_manifest(mount)
+    loaded = load_env_package(mount)
     args = _refund_args(loaded)[-1]
     _, _, _, changes, _ = _probe_refund(loaded, tmp_path, args)
     process = ProcessSpec("normal_write", ("issue_refund",), expected_write_counts={"issue_refund": 1})
@@ -1075,7 +1099,7 @@ def test_open_insert_seeded_literal_requires_existing_entity_opt_in(order_bundle
 def test_existing_output_query_keeps_seed_identity_when_selector_moves(order_bundle, tmp_path: Path) -> None:
     mount = tmp_path / "mount"
     shutil.copytree(order_bundle.bundle_dir, mount)
-    with closing(sqlite3.connect(mount / "seed.db")) as db, db:
+    with closing(sqlite3.connect(mount / "seed" / "seed.db")) as db, db:
         db.executescript("""
             CREATE TRIGGER rotate_source BEFORE INSERT ON refunds
             WHEN NEW.request_key = 'keyboard-switch-check'
@@ -1084,7 +1108,8 @@ def test_existing_output_query_keeps_seed_identity_when_selector_moves(order_bun
                 WHERE refund_id = 'nqm-refund-001' AND request_key = NEW.request_key;
             END;
         """)
-    loaded = load_generated_env(mount)
+    write_env_manifest(mount)
+    loaded = load_env_package(mount)
     args = _refund_args(loaded)[-1] | {"request_key": "keyboard-switch-check"}
     final, _, _, changes, receipt = _probe_refund(loaded, tmp_path, args)
     process = ProcessSpec("normal_write", ("issue_refund",), expected_write_counts={"issue_refund": 1})

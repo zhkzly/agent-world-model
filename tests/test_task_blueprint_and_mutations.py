@@ -11,7 +11,14 @@ from types import SimpleNamespace
 
 import pytest
 
-from foundry_v2.env_gen.loader import LoadedEnvironment, load_generated_env
+from foundry_v2.env_gen.loader import (
+    LoadedEnvironment,
+    load_env_package,
+    load_source_module,
+    write_env_manifest,
+    write_env_package,
+    write_env_toml,
+)
 from foundry_v2.openai_driver import OpenAIChatDriver
 from foundry_v2.proxy import FaultRule, LedgerEntry
 from foundry_v2.runner import DriverCall, DriverDecision, ScriptedDriver, run_episode
@@ -41,20 +48,15 @@ FIND = {"hold_id": ARGS["hold_id"]}
 
 
 def make_bundle(path: Path) -> LoadedEnvironment:
-    from foundry_v2.env_gen.loader import _load_module
     from test_env_ingest_and_qualify import SCHEMA
 
-    path.mkdir(exist_ok=True)
     pack = example_pack()
     getter = pack.tools[0]
     find = ToolContract("find_hold", "Find a hold by slot", {
         "type": "object", "properties": {"slot_id": {"type": "string"}}, "required": ["slot_id"],
     }, getter.output_schema, False)
     pack = replace(pack, tools=(*pack.tools, find))
-    save_spec_pack(pack, path / "spec_pack.json")
-    (path / "schema.sql").write_text(SCHEMA)
-    (path / "seeder.py").write_text(SEEDER)
-    (path / "service.py").write_text(SERVICE.replace('            hold_id = args["hold_id"]', '''
+    service_src = SERVICE.replace('            hold_id = args["hold_id"]', '''
             if name == "find_hold":
                 row = conn.execute("SELECT hold_id, status FROM holds WHERE slot_id=?", (args["slot_id"],)).fetchone()
                 return success_observation(dict(zip(("hold_id", "status"), row))) if row else failure_observation(
@@ -63,9 +65,14 @@ def make_bundle(path: Path) -> LoadedEnvironment:
         '                conn.execute("INSERT INTO holds', '''
                 if conn.execute("SELECT 1 FROM holds WHERE hold_id=?", (hold_id,)).fetchone():
                     return failure_observation("warehouse.already_present", "Existing hold")
-                conn.execute("INSERT INTO holds'''))
-    _load_module(path / "seeder.py").seed_db(path / "seed.db")
-    return load_generated_env(path)
+                conn.execute("INSERT INTO holds''')
+    write_env_package(
+        path, pack, runtime_files={"service.py": service_src},
+        seed_files={"schema.sql": SCHEMA, "seeder.py": SEEDER}, seal=False,
+    )
+    load_source_module(path / "seed" / "seeder.py").seed_db(path / "seed" / "seed.db")
+    write_env_manifest(path)
+    return load_env_package(path)
 
 
 def blueprint(loaded: LoadedEnvironment, *, mode: str = "pre_commit_drop") -> TaskBlueprint:
@@ -169,7 +176,8 @@ def test_not_found_at_parent_only_is_not_hold_absence(tmp_path: Path) -> None:
 
     with closing(sqlite3.connect(loaded.seed_db)) as conn, conn:
         conn.execute("DELETE FROM holds WHERE slot_id=?", (parent_args["slot_id"],))
-    loaded = load_generated_env(tmp_path)
+    write_env_manifest(tmp_path)
+    loaded = load_env_package(tmp_path)
     parent = {"tool_name": "find_hold", "arguments": parent_args}
     bound, _ = recovery_from_mount(loaded, "reserve", ARGS, [parent, {"tool_name": "get_hold", "arguments": FIND}])
     post, pre = bound
@@ -184,8 +192,10 @@ def test_post_commit_release_needs_reservation_evidence(tmp_path: Path) -> None:
     tools = tuple(replace(tool, name="release_reservation", mutates_tables=("holds", "slots"))
                   if tool.name == "release" else tool for tool in pack.tools)
     get_stock = ToolContract("get_stock", "Read stock totals by slot", tools[-1].input_schema, {"type": "object"}, False)
-    save_spec_pack(replace(pack, tools=(*tools, get_stock)), loaded.bundle_dir / "spec_pack.json")
-    service = loaded.bundle_dir / "service.py"
+    updated_pack = replace(pack, tools=(*tools, get_stock))
+    save_spec_pack(updated_pack, loaded.bundle_dir / "spec_pack.json")
+    write_env_toml(loaded.bundle_dir, updated_pack)
+    service = loaded.bundle_dir / "runtime" / "service.py"
     service.write_text(service.read_text().replace('            hold_id = args["hold_id"]', '''
             if name == "get_stock":
                 slot_id = args["slot_id"]
@@ -196,7 +206,8 @@ def test_post_commit_release_needs_reservation_evidence(tmp_path: Path) -> None:
                 conn.execute("UPDATE slots SET free_units=free_units+1 WHERE slot_id="
                              "(SELECT slot_id FROM holds WHERE hold_id=?)", (hold_id,))
                 conn.execute("UPDATE holds'''))
-    loaded = load_generated_env(tmp_path)
+    write_env_manifest(tmp_path)
+    loaded = load_env_package(tmp_path)
     args = {"hold_id": "hold-1"}
     reads = [{"tool_name": tool, "arguments": operands}
              for tool, operands in (("get_stock", {"slot_id": "slot-1"}), ("get_hold", args))]

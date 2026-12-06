@@ -10,10 +10,10 @@ from itertools import chain, pairwise
 from pathlib import Path
 
 import pytest
-from scripts.check_architecture import _violations, audit
+from scripts.check_architecture import STMT_LIMITS, _violations, audit
 from scripts.eval_local_qwen import _generated_episodes
 
-from foundry_v2.env_gen.loader import episode_workspace, load_generated_env
+from foundry_v2.env_gen.loader import episode_workspace, load_env_package
 from foundry_v2.env_gen.mechanism_graph import (
     build_static_mechanism_graph,
     compare_static_mechanisms,
@@ -59,7 +59,7 @@ WAREHOUSE = "warehouse_ops_v4"
 def public_pools():
     result = {}
     for name in (ORDER, WAREHOUSE):
-        loaded = load_generated_env(ROOT / ".artifacts/envs" / name)
+        loaded = load_env_package(ROOT / ".artifacts/envs" / name)
         pool = ProvenanceEntityPool(loaded.spec_pack, build_static_mechanism_graph(loaded).tables)
         factory = make_public_env_factory(loaded, InvocationBudget())
         pool.bootstrap(factory)
@@ -71,7 +71,7 @@ def public_pools():
 def discoveries(tmp_path_factory):
     results = {}
     for name in (ORDER, WAREHOUSE):
-        loaded = load_generated_env(ROOT / ".artifacts/envs" / name)
+        loaded = load_env_package(ROOT / ".artifacts/envs" / name)
         out = tmp_path_factory.mktemp(name) / "discovery"
         budget = InvocationBudget()
         summary = pipeline.run_pipeline(loaded, out, budget=budget)
@@ -699,7 +699,7 @@ def test_step2_architecture_and_removed_entrypoint():
     assert not (ROOT / "scripts/synthesize_v3_tasks.py").exists()
     counts, errors = audit(ROOT)
     assert errors == []
-    assert counts["task_gen_discovery"] <= 2_000
+    assert counts["task_gen_discovery"] <= STMT_LIMITS["task_gen_discovery"]
     graph = Path("env_gen/mechanism_graph.py")
     for name in ("foundry_v2.task_spec", "foundry_v2.task_gen", "foundry_v2.rsi", "foundry_v2.cli", "scripts", "openai"):
         assert list(_violations(graph, f"import {name}".encode(), "env_gen"))
@@ -712,7 +712,7 @@ def test_schema_examples_do_not_ground_seeded_operands(discoveries, tmp_path):
     member = next(m for m in families[bp.scenario_family].members if m.member_id == bp.task_id)
     episode = run_witness(compile_blueprint(bp, loaded), loaded, witness_driver(member, bp),
                           loaded.seed_db, tmp_path / "example.db", policy_doc=loaded.spec_pack.policy_text())
-    legacy = load_generated_env(ROOT / ".artifacts/envs/warehouse_ops")
+    legacy = load_env_package(ROOT / ".artifacts/envs/warehouse_ops")
     tool = next(t for t in legacy.spec_pack.tools if t.name == "release_reservation")
     args = tool.input_schema["examples"][0]
     assert args["reservation_id"] in seed_id_values(legacy.seed_db, legacy.primary_keys)

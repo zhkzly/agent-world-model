@@ -43,7 +43,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 
 def _v4_discover(argv: Sequence[str]) -> int:
-    from foundry_v2.env_gen.loader import load_generated_env
+    from foundry_v2.env_gen.loader import load_env_package
     from foundry_v2.rsi.diagnose import DeficitSpec, check_domains
     from foundry_v2.task_gen.pipeline import run_pipeline
     from foundry_v2.task_gen.public_env import InvocationBudget
@@ -66,7 +66,7 @@ def _v4_discover(argv: Sequence[str]) -> int:
     parser.add_argument("--max-llm-tokens", type=int)
     parser.add_argument("--cache-dir", type=Path)
     args = parser.parse_args(argv)
-    loaded = load_generated_env(args.bundle)
+    loaded = load_env_package(args.bundle)
     domain = loaded.spec_pack.domain_id
     deficit = DeficitSpec.from_dict(json.loads(args.deficit.read_text())) if args.deficit else None
     check_domains((domain,), deficit.allowed_domains if deficit else (domain,))
@@ -96,7 +96,7 @@ def _v4_discover(argv: Sequence[str]) -> int:
 
 
 def _serve_mcp(argv: Sequence[str]) -> int:
-    from foundry_v2.env_gen.loader import load_generated_env
+    from foundry_v2.env_gen.loader import load_env_package
     from foundry_v2.mcp.server import serve_mcp_stdio
     from foundry_v2.types import ValidatedEnvironment
 
@@ -109,7 +109,7 @@ def _serve_mcp(argv: Sequence[str]) -> int:
     with ExitStack() as stack:
         stack.enter_context(redirect_stdout(sys.stderr))
         work_db = args.work_db or Path(stack.enter_context(TemporaryDirectory())) / "work.db"
-        loaded = load_generated_env(args.bundle)
+        loaded = load_env_package(args.bundle)
         env = stack.enter_context(closing(ValidatedEnvironment(loaded.env_factory(work_db))))
         env.reset({"clock_utc": args.clock_utc} if args.clock_utc else None)
         serve_mcp_stdio(env, sys.stdin, stdout)
@@ -117,14 +117,18 @@ def _serve_mcp(argv: Sequence[str]) -> int:
 
 
 def _verify_freeze(argv: Sequence[str]) -> int:
-    from scripts import eval_clinic
+    from foundry_v2.env_gen.clinic_adapter import verify_clinic_freeze
 
     parser = argparse.ArgumentParser(prog="foundry verify-freeze", description="Verify the frozen clinic_ops benchmark.")
     parser.parse_args(argv)
-    repo_root = Path(eval_clinic.__file__).resolve().parents[1]
-    bench_dir = repo_root / "benchmarks" / "clinic_ops"
+    here = Path(__file__).resolve()
+    bench_dir = next(
+        (cand / "benchmarks" / "clinic_ops" for cand in (here.parents[2], here.parents[1])
+         if (cand / "benchmarks" / "clinic_ops").is_dir()),
+        here.parents[2] / "benchmarks" / "clinic_ops",
+    )
     try:
-        manifest = eval_clinic.verify_freeze_manifest(bench_dir)
+        manifest = verify_clinic_freeze(bench_dir)
         digest = hashlib.sha256((bench_dir / "FREEZE.json").read_bytes()).hexdigest()
     except (OSError, ValueError) as exc:
         parser.exit(1, f"{parser.prog}: {exc}\n")

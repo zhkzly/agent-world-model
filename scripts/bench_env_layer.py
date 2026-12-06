@@ -16,7 +16,7 @@ from tempfile import TemporaryDirectory
 from time import perf_counter
 from typing import Any
 
-from foundry_v2.env_gen.loader import LoadedEnvironment, episode_workspace, load_generated_env
+from foundry_v2.env_gen.loader import LoadedEnvironment, episode_workspace, load_env_package
 from foundry_v2.snapshot import diff_sqlite, diff_workspace
 from foundry_v2.types import JSONObject, JSONValue, ToolObservation, ValidatedEnvironment, canonical_json_bytes
 
@@ -178,7 +178,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     start: JSONObject | None = {"clock_utc": args.clock_utc} if args.clock_utc else None
     with redirect_stdout(sys.stderr), TemporaryDirectory(prefix="foundry-mcp-bench-") as directory:
-        loaded = load_generated_env(args.bundle)
+        loaded = load_env_package(args.bundle)
         scratch = Path(directory)
         core_db = scratch / "core.db"
         with closing(ValidatedEnvironment(loaded.env_factory(core_db))) as env:

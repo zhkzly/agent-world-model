@@ -31,7 +31,7 @@ from benchmarks.clinic_ops.suite import build_clinic_suite
 from scripts.audit_tasks import read_blueprint, read_jsonl
 from scripts.eval_clinic import verify_freeze_manifest
 
-from foundry_v2.env_gen.loader import LoadedEnvironment, load_generated_env
+from foundry_v2.env_gen.loader import LoadedEnvironment, load_env_package
 from foundry_v2.episodes import EpisodeRecord, PolicySpec, TurnCall
 from foundry_v2.rsi.dataset import QWEN_MODEL, prepare_chat_messages
 from foundry_v2.rsi.diagnose import Row, check_domains, task_index
@@ -148,7 +148,7 @@ def _load_tasks(tasks_path: Path, bundle_paths: Sequence[Path],
         check_domains((domain,), (domain,))
         if domain in bundles:
             raise ValueError(f"duplicate bundle for domain {domain}")
-        bundle = load_generated_env(path)
+        bundle = load_env_package(path)
         check_domains((bundle.spec_pack.domain_id,), (domain,))
         bundles[domain] = bundle
     tasks = [read_blueprint(row) for row in indexed.values() if row.get("split", "train") == split]

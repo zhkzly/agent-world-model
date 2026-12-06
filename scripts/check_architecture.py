@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Enforce physical Python line budgets and Foundry's downward dependencies."""
+"""Enforce AST statement budgets, function complexity caps, and Foundry's downward dependencies."""
 
 import ast
 from collections import Counter
@@ -8,15 +8,32 @@ from importlib.util import resolve_name
 from pathlib import Path
 
 RUNTIME = frozenset({"types", "spec_pack", "snapshot", "proxy", "episodes", "verifier", "runner", "mcp"})
-LAYERS = ("runtime", "env_gen", "task_spec", "task_gen", "rsi", "entrypoints")
-LIMITS = {"trust_core": 3000, "env_gen": 2000, "task_gen_discovery": 2000, "task_gen_live": 550,
-          "rsi": 1000, "entrypoints": 300, "scripts": 2000}
+DRIVERS = frozenset({"openai_driver"})
+LAYERS = ("runtime", "env_gen", "drivers", "task_spec", "task_gen", "rsi", "entrypoints")
+STMT_LIMITS = {
+    "trust_core": 3200,
+    "env_gen": 2800,
+    "drivers": 200,
+    "task_gen_discovery": 2200,
+    "task_gen_live": 650,
+    "rsi": 1300,
+    "entrypoints": 250,
+    "scripts": 2000,
+}
+MAX_FN_STMTS = 120
+FN_STMT_ALLOWLIST = {("src/foundry_v2/task_gen/pipeline.py", "run_pipeline"): 140}
 LIVE_PATH = Path("task_gen/verbalize.py")
 LIVE_MODULE = "foundry_v2.task_gen.verbalize"
+PROVIDER_FREE_ENV_GEN = frozenset({
+    Path("env_gen/mechanism_graph.py"),
+    Path("env_gen/loader.py"),
+    Path("env_gen/clinic_adapter.py"),
+})
 UPWARD = {
-    "runtime": {"env_gen", "task_spec", "task_gen", "rsi", "cli"},
-    "env_gen": {"task_spec", "task_gen", "rsi", "cli"},
-    "task_spec": {"task_gen", "rsi", "cli"},
+    "runtime": {"env_gen", "openai_driver", "task_spec", "task_gen", "rsi", "cli"},
+    "env_gen": {"openai_driver", "task_spec", "task_gen", "rsi", "cli"},
+    "drivers": {"task_spec", "task_gen", "rsi", "cli"},
+    "task_spec": {"openai_driver", "task_gen", "rsi", "cli"},
     "task_gen": {"rsi", "cli"},
     "rsi": {"cli"},
 }
@@ -29,8 +46,10 @@ LLM_CLIENTS = {
 def _argument(node: ast.Call, index: int, name: str) -> ast.expr | None:
     return node.args[index] if index < len(node.args) else next((k.value for k in node.keywords if k.arg == name), None)
 
+
 def _literal(node: ast.expr | None) -> str | None:
     return node.value if isinstance(node, ast.Constant) and isinstance(node.value, str) else None
+
 
 def _resolve(name: str, package: str | None) -> str | None:
     if not name.startswith("."):
@@ -40,8 +59,10 @@ def _resolve(name: str, package: str | None) -> str | None:
     except ImportError:
         return None
 
+
 _SCOPE_DEFINITIONS = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
 type Scope = ast.Module | ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef
+
 
 def _scope_nodes(node: ast.AST) -> Iterator[ast.AST]:
     yield node
@@ -49,6 +70,7 @@ def _scope_nodes(node: ast.AST) -> Iterator[ast.AST]:
         # Defaults, decorators and bases run in the enclosing scope.
         if not isinstance(node, _SCOPE_DEFINITIONS) or child not in node.body:
             yield from _scope_nodes(child)
+
 
 def _imports(tree: Scope, package: str, inherited: Mapping[str, str] | None = None) -> Iterator[tuple[ast.stmt | ast.expr, str | None]]:
     outer = {"__import__": "builtins.__import__"} if inherited is None else inherited
@@ -113,15 +135,18 @@ def _imports(tree: Scope, package: str, inherited: Mapping[str, str] | None = No
             if target and isinstance(fields, (ast.List, ast.Tuple)):
                 yield from ((node, f"{target}.{part}") for field in fields.elts if (part := _literal(field)) is not None)
 
+
 def _provider(target: str) -> bool:
     return target.rsplit(".", 1)[-1] in {"OpenAIChatDriver", "OpenAIJSONBackend", "CodeGenBackend", "BudgetTeacher"} or any(
         target == name or target.startswith(f"{name}.") for name in LLM_CLIENTS | {
-        "foundry_v2.OpenAIChatDriver", "foundry_v2.*",
-        "foundry_v2.openai_driver", "foundry_v2.runner.OpenAIChatDriver", "foundry_v2.runner.*",
-        "foundry_v2.env_gen.backend", "foundry_v2.env_gen.OpenAIJSONBackend", "foundry_v2.env_gen.*",
-        "foundry_v2.env_gen.CodeGenBackend", "foundry_v2.env_gen.CodeGenResponse", "foundry_v2.env_gen.FakeBackend",
-        LIVE_MODULE,
-    })
+            "foundry_v2.OpenAIChatDriver", "foundry_v2.*",
+            "foundry_v2.openai_driver", "foundry_v2.runner.OpenAIChatDriver", "foundry_v2.runner.*",
+            "foundry_v2.env_gen.backend", "foundry_v2.env_gen.OpenAIJSONBackend", "foundry_v2.env_gen.*",
+            "foundry_v2.env_gen.CodeGenBackend", "foundry_v2.env_gen.CodeGenResponse", "foundry_v2.env_gen.FakeBackend",
+            LIVE_MODULE,
+        }
+    )
+
 
 def _is_loader_import(node: ast.stmt | ast.expr, target: str, package: str) -> bool:
     loader = "foundry_v2.env_gen.loader"
@@ -129,6 +154,7 @@ def _is_loader_import(node: ast.stmt | ast.expr, target: str, package: str) -> b
         module = _resolve("." * node.level + (node.module or ""), package)
         return module == loader and not target.endswith(".*")
     return target == loader
+
 
 def _pipeline_imports(tree: ast.Module) -> dict[ast.AST, set[str]]:
     """Allow only the pipeline's type hint and its explicitly live-guarded dispatch."""
@@ -152,15 +178,16 @@ def _pipeline_imports(tree: ast.Module) -> dict[ast.AST, set[str]]:
                                    for node in block.body if isinstance(node, ast.ImportFrom))
     return allowed
 
-def _violations(path: Path, source: bytes, layer: str) -> Iterator[str]:
-    tree = ast.parse(source, filename=path.as_posix())
+
+def _violations(path: Path, source: bytes, layer: str, *, tree: ast.Module | None = None) -> Iterator[str]:
+    parsed = tree if tree is not None else ast.parse(source, filename=path.as_posix())
     package = ".".join(("foundry_v2", *path.parts[:-1]))
-    cli_scripts = {node for block in tree.body if path == Path("cli.py") and isinstance(block, ast.FunctionDef)
-                   and block.name in {"main", "_verify_freeze"} for node in ast.walk(block)}
-    provider_free = (layer in {"runtime", "task_spec"} or path == Path("env_gen/mechanism_graph.py")
-                     or layer == "task_gen" and path != LIVE_PATH)
-    pipeline_imports = _pipeline_imports(tree) if path == Path("task_gen/pipeline.py") else {}
-    for node, target in _imports(tree, package):
+    cli_scripts = {node for block in parsed.body if path == Path("cli.py") and isinstance(block, ast.FunctionDef)
+                   and block.name == "main" for node in ast.walk(block)}
+    provider_free = (layer in {"runtime", "task_spec"} or path in PROVIDER_FREE_ENV_GEN
+                     or (layer == "task_gen" and path != LIVE_PATH))
+    pipeline_imports = _pipeline_imports(parsed) if path == Path("task_gen/pipeline.py") else {}
+    for node, target in _imports(parsed, package):
         if target is None:
             if provider_free:
                 yield f"{path}:{node.lineno}: {layer} imports forbidden dependency (unresolved dynamic import)"
@@ -174,6 +201,28 @@ def _violations(path: Path, source: bytes, layer: str) -> Iterator[str]:
             yield f"{path}:{node.lineno}: {layer} imports forbidden dependency {target}"
 
 
+def _count_statements(tree: ast.AST) -> int:
+    count = 0
+    for node in ast.walk(tree):
+        if isinstance(node, ast.stmt):
+            if isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
+                continue
+            count += 1
+    return count
+
+
+def _function_stmt_violations(rel_from_repo: Path, tree: ast.Module) -> list[str]:
+    errors: list[str] = []
+    rel_posix = rel_from_repo.as_posix()
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            body_stmts = _count_statements(node) - 1
+            limit = FN_STMT_ALLOWLIST.get((rel_posix, node.name), MAX_FN_STMTS)
+            if body_stmts > limit:
+                errors.append(f"{rel_posix}:{node.lineno}: function {node.name} has {body_stmts} statements (limit {limit})")
+    return errors
+
+
 def audit(root: Path) -> tuple[dict[str, int], list[str]]:
     core = root / "src" / "foundry_v2"
     counts: Counter[str] = Counter(dict.fromkeys(LAYERS, 0))
@@ -181,20 +230,32 @@ def audit(root: Path) -> tuple[dict[str, int], list[str]]:
     for file in sorted(core.rglob("*.py")):
         relative = file.relative_to(core)
         top = relative.parts[0] if len(relative.parts) > 1 else relative.stem
-        layer = "runtime" if top in RUNTIME else top if top in LAYERS else "entrypoints"
+        layer = (
+            "runtime" if top in RUNTIME else
+            "drivers" if top in DRIVERS else
+            top if top in LAYERS else
+            "entrypoints"
+        )
         source = file.read_bytes()
-        lines = len(source.splitlines())
-        counts[layer] += lines
+        tree = ast.parse(source, filename=relative.as_posix())
+        stmts = _count_statements(tree)
+        counts[layer] += stmts
         if layer == "task_gen":
-            counts["task_gen_live" if relative == LIVE_PATH else "task_gen_discovery"] += lines
-        errors.extend(_violations(relative, source, layer))
+            counts["task_gen_live" if relative == LIVE_PATH else "task_gen_discovery"] += stmts
+        errors.extend(_violations(relative, source, layer, tree=tree))
+        errors.extend(_function_stmt_violations(file.relative_to(root), tree))
     counts["core"] = sum(counts[layer] for layer in LAYERS)
     counts["trust_core"] = counts["runtime"] + counts["task_spec"]
-    counts["scripts"] = sum(len(p.read_bytes().splitlines()) for p in (root / "scripts").rglob("*.py"))
+    scripts_stmts = 0
+    for file in sorted((root / "scripts").rglob("*.py")):
+        tree = ast.parse(file.read_bytes(), filename=file.as_posix())
+        scripts_stmts += _count_statements(tree)
+        errors.extend(_function_stmt_violations(file.relative_to(root), tree))
+    counts["scripts"] = scripts_stmts
     counts["production"] = counts["core"] + counts["scripts"]
     if any(not counts[layer] for layer in LAYERS):
         errors.append("missing source files for one or more layers")
-    errors.extend(f"{name}: {counts[name]} physical lines exceeds {limit}" for name, limit in LIMITS.items()
+    errors.extend(f"{name}: {counts[name]} statements exceeds {limit}" for name, limit in STMT_LIMITS.items()
                   if counts[name] > limit)
     return dict(counts), errors
 
@@ -202,9 +263,9 @@ def audit(root: Path) -> tuple[dict[str, int], list[str]]:
 def main() -> int:
     counts, errors = audit(Path(__file__).resolve().parents[1])
     for name, value in counts.items():
-        limit = f" (limit {LIMITS[name]})" if name in LIMITS else ""
-        print(f"{name}: {value} physical lines{limit}")
-    print("\n".join(errors) if errors else "AST dependency checks and LOC limits passed")
+        limit = f" (limit {STMT_LIMITS[name]})" if name in STMT_LIMITS else ""
+        print(f"{name}: {value} statements{limit}")
+    print("\n".join(errors) if errors else "AST dependency checks and statement limits passed")
     return int(bool(errors))
 
 

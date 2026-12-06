@@ -16,28 +16,15 @@ GPU_PACKAGES = frozenset({"torch", "transformers", "peft", "bitsandbytes", "safe
 FORBIDDEN_TRAINING_DOMAINS = ("order_ops", "warehouse_ops", "helpdesk_ops", "library_ops")
 _LAZY_GPU_LAYERS = ("rsi/",)
 
-# Shrink-only coupling debt baselines captured at M0; any new violation fails immediately.
+# Shrink-only coupling debt baselines captured at M0 (13 env_gen entries + cli->eval_clinic burned at M1).
 _PREEXISTING_PRIVATE_IMPORTS = {
     ("experiments/grpo_rlvr.py", "foundry_v2.rsi.dpo._load_anchor_sft"),
     ("experiments/grpo_rlvr.py", "foundry_v2.rsi.dpo._next_idx"),
-    ("src/foundry_v2/env_gen/compiler.py", "foundry_v2.env_gen.ingest._PROMPTS"),
-    ("src/foundry_v2/env_gen/discovery.py", "foundry_v2.env_gen.loader._mount"),
-    ("src/foundry_v2/env_gen/discovery.py", "foundry_v2.env_gen.qualify._copy_runtime"),
-    ("src/foundry_v2/env_gen/discovery.py", "foundry_v2.env_gen.qualify._delta"),
-    ("src/foundry_v2/env_gen/discovery.py", "foundry_v2.env_gen.qualify._require"),
-    ("src/foundry_v2/env_gen/discovery.py", "foundry_v2.env_gen.qualify._samples"),
-    ("src/foundry_v2/env_gen/discovery.py", "foundry_v2.env_gen.qualify._snapshot"),
-    ("src/foundry_v2/env_gen/qualify.py", "foundry_v2.env_gen.loader._load_module"),
-    ("src/foundry_v2/env_gen/qualify.py", "foundry_v2.env_gen.loader._mount"),
     ("src/foundry_v2/mcp/server.py", "foundry_v2.runner._strip_examples"),
     ("src/foundry_v2/task_gen/grounding.py", "foundry_v2.task_spec.replay._visible"),
     ("src/foundry_v2/task_gen/topology.py", "foundry_v2.task_spec.replay._leaves"),
 }
 _PREEXISTING_PRIVATE_ATTR_ACCESSES = {
-    ("src/foundry_v2/env_gen/compiler.py", "foundry_v2.env_gen.qualify._frozen_bytes"),
-    ("src/foundry_v2/env_gen/compiler.py", "foundry_v2.env_gen.qualify._keys"),
-    ("src/foundry_v2/env_gen/compiler.py", "foundry_v2.env_gen.qualify._qualify_seed"),
-    ("src/foundry_v2/env_gen/compiler.py", "foundry_v2.env_gen.qualify._two_plane"),
     ("src/foundry_v2/rsi/dpo.py", "foundry_v2.rsi.diagnose._primary_failure"),
     ("src/foundry_v2/task_gen/admission.py", "foundry_v2.task_spec.replay._leaves"),
     ("src/foundry_v2/task_gen/admission.py", "foundry_v2.task_spec.replay._public_value"),
@@ -65,7 +52,6 @@ _PREEXISTING_SCRIPT_CROSS_IMPORTS = {
     ("scripts/summarize_gpu_results.py", "scripts.audit_tasks.read_jsonl"),
 }
 _PREEXISTING_SRC_TO_SCRIPTS = {
-    ("src/foundry_v2/cli.py", "scripts.eval_clinic"),
     ("src/foundry_v2/cli.py", "dynamic:scripts."),
 }
 _PREEXISTING_DOMAIN_LITERALS = {
@@ -139,15 +125,15 @@ def _imported_roots(node: ast.AST, aliases: dict[str, str]) -> list[str]:
 
 
 def _module_init_nodes(tree: ast.Module) -> list[ast.AST]:
-    """Return AST nodes evaluated at module import time (including if/try/with/loop blocks, excluding defs/classes)."""
+    """Return AST nodes evaluated at module import time (class bodies, decorators, defaults; excluding function bodies)."""
     nodes: list[ast.AST] = []
 
-    def _walk(stmt: ast.AST) -> None:
-        nodes.append(stmt)
-        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            return
-        for child in ast.iter_child_nodes(stmt):
-            _walk(child)
+    def _walk(node: ast.AST) -> None:
+        nodes.append(node)
+        body = set(node.body) if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) else ()
+        for child in ast.iter_child_nodes(node):
+            if child not in body:
+                _walk(child)
 
     for top in tree.body:
         _walk(top)
@@ -277,12 +263,14 @@ def test_cpu_import_and_gpu_isolation() -> None:
         aliases = _collect_aliases(tree, pkg)
         for init_node in _module_init_nodes(tree):
             for root in _imported_roots(init_node, aliases):
-                if root in GPU_PACKAGES:
+                norm = root.removeprefix("dynamic:").split(".")[0]
+                if norm in GPU_PACKAGES:
                     top_level_violations.append((rel, root))
         if not rel.startswith(_LAZY_GPU_LAYERS):
             for node in ast.walk(tree):
                 for root in _imported_roots(node, aliases):
-                    if root in GPU_PACKAGES:
+                    norm = root.removeprefix("dynamic:").split(".")[0]
+                    if norm in GPU_PACKAGES:
                         zero_gpu_violations.append((rel, root))
     assert not top_level_violations, f"Module-init GPU imports forbidden in src/: {top_level_violations}"
     assert not zero_gpu_violations, f"GPU imports forbidden outside {_LAZY_GPU_LAYERS}: {zero_gpu_violations}"
@@ -350,3 +338,19 @@ def test_ast_helpers_catch_bypass_patterns() -> None:
     assert ("scripts/tmp.py", "foundry_v2.task_spec.replay._leaves") in _scan_file_couplings(
         script_priv, folder="scripts", rel="scripts/tmp.py", pkg=""
     )["private"]
+
+    dyn_gpu = ast.parse("import importlib\nimportlib.import_module(f'torch.{x}')\n")
+    dyn_roots = [r.removeprefix("dynamic:").split(".")[0] for n in ast.walk(dyn_gpu)
+                 for r in _imported_roots(n, _collect_aliases(dyn_gpu, "foundry_v2"))]
+    assert "torch" in dyn_roots
+
+    for snippet in (
+        "class Bad:\n    import torch\n",
+        "import importlib\n@importlib.import_module('torch')\nclass Bad2: pass\n",
+        "import importlib\ndef f(x=importlib.import_module('torch')): pass\n",
+    ):
+        tree = ast.parse(snippet)
+        aliases_snippet = _collect_aliases(tree, "foundry_v2")
+        roots = [r.removeprefix("dynamic:").split(".")[0] for n in _module_init_nodes(tree)
+                 for r in _imported_roots(n, aliases_snippet)]
+        assert "torch" in roots, snippet

@@ -13,7 +13,14 @@ from pathlib import Path
 import pytest
 from scripts.audit_tasks import automated_audit, blind_case, brief_system_prompt, read_blueprint
 
-from foundry_v2.env_gen.loader import LoadedEnvironment, episode_workspace, file_sha256, load_generated_env
+from foundry_v2.env_gen.loader import (
+    LoadedEnvironment,
+    episode_workspace,
+    file_sha256,
+    load_env_package,
+    write_env_manifest,
+    write_env_toml,
+)
 from foundry_v2.episodes import EpisodeRecord, PolicySpec, PolicyTurn, TurnCall
 from foundry_v2.runner import DriverDecision, ScriptedDriver, run_episode
 from foundry_v2.snapshot import (
@@ -75,10 +82,12 @@ def _workspace_bundle(path: Path) -> LoadedEnvironment:
     base = make_bundle(path)
     writer = ToolContract("write_note", "Write a reviewed record", _object_schema("path", "body"),
                           _object_schema("path"), True, mutates_workspace_paths=("review/",))
-    seed_ws = path / "seed_workspace"
+    seed_ws = path / "seed" / "seed_workspace"
     (seed_ws / "review").mkdir(parents=True)
     (seed_ws / DOC["path"]).write_text("Pending review.", encoding="utf-8")
-    base = load_generated_env(path)
+    write_env_toml(path, base.spec_pack, seed_workspace=True)
+    write_env_manifest(path)
+    base = load_env_package(path)
     pack = replace(base.spec_pack, tools=(*base.spec_pack.tools, writer))
 
     def build(db, seed_override=None):

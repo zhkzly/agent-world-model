@@ -4,6 +4,7 @@ from collections.abc import Iterable, Mapping
 from dataclasses import replace
 from pathlib import Path
 
+from foundry_v2.env_gen.loader import parse_env_toml
 from foundry_v2.rsi.diagnose import TWIN_PAIRS, DeficitSpec, bucket_quotas, check_domains, coupled
 from foundry_v2.spec_pack import load_spec_pack
 from foundry_v2.task_spec import BUCKETS, Signature, SynthesisRequest
@@ -23,7 +24,10 @@ def compile_matched_requests(
         path_names = (path.name, path.resolve().name)
         check_domains(path_names, path_names)
         if path.exists():
-            check_domains((load_spec_pack(path / "spec_pack.json").domain_id,), (domain,))
+            meta = parse_env_toml(path / "env.toml")
+            if meta.policy_role == "sealed_ood_eval":
+                raise ValueError(f"sealed OOD domain forbidden in requests: {domain}")
+            check_domains((meta.domain_id, load_spec_pack(path / "spec_pack.json").domain_id), (domain,))
     if overrides.keys() - domain_bundles.keys() or min(max_llm_tokens, max_candidates) < 0 or not 0 <= dev_ratio <= 1:
         raise ValueError("invalid seed override, synthesis limit, or dev ratio")
     balanced = bucket_quotas(deficit.quota_total)

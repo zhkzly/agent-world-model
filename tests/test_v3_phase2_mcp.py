@@ -10,7 +10,7 @@ from io import StringIO
 import pytest
 
 from foundry_v2.cli import main
-from foundry_v2.env_gen.loader import episode_workspace, load_generated_env
+from foundry_v2.env_gen.loader import episode_workspace, load_env_package, write_env_manifest, write_env_toml
 from foundry_v2.env_gen.qualify import qualify_stage1
 from foundry_v2.snapshot import diff_sqlite, diff_workspace
 from foundry_v2.spec_pack import save_spec_pack
@@ -140,9 +140,12 @@ def mcp_bundle(tmp_path_factory):
     root = tmp_path_factory.mktemp("mcp_bundle")
     spec = fixture_pack()
     save_spec_pack(spec, root / "spec_pack.json")
+    write_env_toml(root, spec, seed_workspace=False)
     for name, source in FILES.items():
-        (root / name).write_text(source, encoding="utf-8")
-    service = root / "service.py"
+        dst = root / name
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        dst.write_text(source, encoding="utf-8")
+    service = root / "runtime" / "service.py"
     service.write_text(service.read_text(encoding="utf-8") + """
 class MCPFixtureService(Service):
     def reset(self, start=None):
@@ -158,7 +161,8 @@ class MCPFixtureService(Service):
 build_environment = MCPFixtureService
 """, encoding="utf-8")
     qualify_stage1(root, spec, min_seed_rows=12)
-    return load_generated_env(root)
+    write_env_manifest(root)
+    return load_env_package(root)
 
 
 def test_subprocess_observations_and_reopened_two_plane_state(tmp_path, mcp_bundle):

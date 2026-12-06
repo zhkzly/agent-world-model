@@ -27,13 +27,12 @@ if str(_REPO_ROOT) not in sys.path:
 from scripts.audit_tasks import read_blueprint, read_jsonl
 from scripts.eval_local_qwen import LocalQwenDriver, parse_reply
 
-from foundry_v2.env_gen.loader import LoadedEnvironment, load_generated_env
+from foundry_v2.env_gen.loader import LoadedEnvironment, load_env_package
 from foundry_v2.episodes import EpisodeRecord, PolicySpec, TurnCall
 from foundry_v2.rsi.dataset import QWEN_MODEL, encode_chat, episode_to_chat_messages, prepare_chat_messages
 from foundry_v2.rsi.diagnose import SEALED_OOD_DOMAINS, Row, check_domains, task_index
 from foundry_v2.rsi.dpo import _load_anchor_sft, _next_idx
 from foundry_v2.runner import DriverDecision, PolicyDriver, chat_tools, summarize_episodes
-from foundry_v2.spec_pack import load_spec_pack
 from foundry_v2.task_spec import check_static
 from foundry_v2.task_spec.blueprint import TaskBlueprint, compile_blueprint, effective_seed_path
 from foundry_v2.task_spec.replay import run_witness
@@ -510,11 +509,14 @@ def make_hf_batch_generator(
 def _load_bundles(bundle_paths: Sequence[Path]) -> dict[str, LoadedEnvironment]:
     bundles: dict[str, LoadedEnvironment] = {}
     for path in bundle_paths:
-        domain = load_spec_pack(path / "spec_pack.json").domain_id
+        loaded = load_env_package(path)
+        if loaded.policy_role == "sealed_ood_eval":
+            raise ValueError(f"sealed OOD environment forbidden in GRPO training: {loaded.spec_pack.domain_id}")
+        domain = loaded.spec_pack.domain_id
         check_domains((domain,), _ALLOWED_DOMAINS)
         if domain in bundles:
             raise ValueError(f"duplicate bundle for domain {domain}")
-        bundles[domain] = load_generated_env(path)
+        bundles[domain] = loaded
     return bundles
 
 

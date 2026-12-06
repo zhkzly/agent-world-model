@@ -1,6 +1,6 @@
 # Foundry V2 Milestones & Anti-Drift Ledger
 
-**Active Milestone**: `M1` *(Pending M1 Pre-Code Plan Audit)*  
+**Active Milestone**: `M2` *(Pending M2 Pre-Code Plan Audit)*  
 **Charter**: [`CHARTER.md`](CHARTER.md)  
 **Audit Rule (`C-12`)**: Every milestone requires BOTH an independent **Pre-Code Plan Audit (`PASS`)** before coding and a **Post-Code Delivery Audit (`PASS`)** before commit/closure.  
 **Clean-Break Rule (`C-10`, `NO-09`)**: Delete obsolete internal code/formats/wrappers outright with zero backward-compatibility shims; ONLY frozen `benchmarks/clinic_ops/` (`7df5e8c`) remains untouched.  
@@ -32,7 +32,7 @@
 
 ---
 
-### M1 — Architecture Unblock, Artifact 1 (`EnvPackage`) Contract & De-Hardcoded Env Factory *(CPU-only)*
+### M1 — Architecture Unblock, Artifact 1 (`EnvPackage`) Contract & De-Hardcoded Env Factory *(CPU-only, done)*
 - **Goal**:
   1. **Unblock physical-line bottlenecks first**: modernize `scripts/check_architecture.py` (fixing `openai_driver.py` classification out of `entrypoints`, replacing tight physical-line caps like `2,989/3,000` and `550/550` with generous AST logical-statement budgets + per-function complexity caps while preserving downward-DAG and 0-LLM checks; update obsolete physical-cap tests in `test_v4_step1_task_spec.py`).
   2. **Standardize Artifact 1 (`EnvPackage`)**: replace implicit flat bundle loading outright with `EnvPackage` (`env.toml` + `runtime/` + `seed/` + `qualification/` + `MANIFEST.sha256`), deleting legacy `load_generated_env` flat fallback loaders (`NO-09`) and updating **all** repo callers (`src/`, `scripts/`, `experiments/`, `tests/`) + `.artifacts/envs/` fixtures cleanly.
@@ -47,8 +47,8 @@
   4. `clinic_adapter.py` mounts `benchmarks/clinic_ops/` via the same `EnvPackage` API while `git diff --exit-code 7df5e8c -- benchmarks/clinic_ops/` and `verify-freeze` exit `0`.
   5. `qualification/report.json` stays concise (`< 200` lines) with `discovery_graph.json` stored separately.
   6. Both M1 **Pre-Code Plan Audit** and **Post-Code Delivery Audit** issue `PASS`.
-- **Plan Audit Verdict**: *Not Started*
-- **Delivery Audit Verdict**: *Not Started*
+- **Plan Audit Verdict**: `PASS` (2026-12-06, `M1 Round-3 Pre-Code Plan Auditor` — Rev 3)
+- **Delivery Audit Verdict**: `PASS` (2026-12-06, `M1 Post-Code Delivery Auditor`)
 
 ---
 

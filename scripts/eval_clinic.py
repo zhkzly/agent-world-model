@@ -10,7 +10,6 @@ import sys
 import tempfile
 from collections.abc import Sequence
 from pathlib import Path
-from typing import cast
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(_REPO_ROOT) not in sys.path:
@@ -28,6 +27,7 @@ from benchmarks.clinic_ops.service import (  # noqa: E402
 )
 from benchmarks.clinic_ops.suite import build_clinic_suite  # noqa: E402
 
+from foundry_v2.env_gen.clinic_adapter import verify_clinic_freeze  # noqa: E402
 from foundry_v2.episodes import append_episode_jsonl  # noqa: E402
 from foundry_v2.openai_driver import OpenAIChatDriver  # noqa: E402
 from foundry_v2.runner import run_episode, summarize_episodes  # noqa: E402
@@ -56,19 +56,7 @@ def write_freeze_manifest(bench_dir: Path) -> Path:
 
 
 def verify_freeze_manifest(bench_dir: Path) -> dict[str, object]:
-    freeze_path = bench_dir / "FREEZE.json"
-    manifest = json.loads(freeze_path.read_text(encoding="utf-8"))
-    for fname in _FROZEN_FILES:
-        actual = hashlib.sha256((bench_dir / fname).read_bytes()).hexdigest()
-        expected = manifest["file_sha256"].get(fname)
-        if actual != expected:
-            raise ValueError(f"frozen benchmark drift in {fname}: expected {expected}, got {actual}")
-    spec = build_clinic_spec_pack()
-    if manifest["spec_pack_digest"] != spec.digest:
-        raise ValueError("frozen spec_pack_digest mismatch")
-    if manifest["task_count"] != len(build_clinic_suite()):
-        raise ValueError("frozen task_count mismatch")
-    return cast(dict[str, object], manifest)
+    return verify_clinic_freeze(bench_dir)
 
 
 def main(argv: Sequence[str] | None = None) -> None:

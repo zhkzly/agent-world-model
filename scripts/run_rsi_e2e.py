@@ -25,7 +25,7 @@ from scripts.audit_tasks import read_blueprint, read_jsonl, replay_decision
 from scripts.train_qlora_3060 import GRAD_ACCUM, MICRO_BATCH
 
 from foundry_v2.env_gen.backend import CodeGenResponse, FakeBackend, OpenAIJSONBackend
-from foundry_v2.env_gen.loader import load_generated_env
+from foundry_v2.env_gen.loader import load_env_package
 from foundry_v2.episodes import TurnCall
 from foundry_v2.openai_driver import OpenAIChatDriver
 from foundry_v2.rsi import check_budget_match, compile_matched_requests, diagnose_episodes, parse_prescription
@@ -88,7 +88,12 @@ def tape_backend(responses: Iterable[Row]) -> FakeBackend:
 
 
 def evaluate_dev(tasks: list[Row], bundles: dict[str, str], args: argparse.Namespace, fixture: Row) -> list[Row]:
-    loaded = {domain: load_generated_env(Path(location)) for domain, location in bundles.items()}
+    loaded = {}
+    for domain, location in bundles.items():
+        env_pkg = load_env_package(Path(location))
+        if env_pkg.policy_role == "sealed_ood_eval":
+            raise ValueError(f"sealed OOD environment forbidden in dev evaluation/RSI: {domain}")
+        loaded[domain] = env_pkg
     episodes = []
     with TemporaryDirectory(prefix="foundry-rsi-dev-") as temp:
         for index, data in enumerate(tasks):
@@ -140,7 +145,9 @@ def generate(request: SynthesisRequest, args: argparse.Namespace, fixture: Row, 
     for i, (domain, bundle) in enumerate(domains):
         if (maximum := candidates + int(i < remainder)) == 0 or unmetered:
             break
-        loaded = load_generated_env(Path(bundle))
+        loaded = load_env_package(Path(bundle))
+        if loaded.policy_role == "sealed_ood_eval":
+            raise ValueError(f"sealed OOD environment forbidden in RSI generation: {domain}")
         check_domains((loaded.spec_pack.domain_id,), (domain,))
         # Allocate each bucket across the remaining domains, keeping paired bucket caps equal.
         quotas = {b: math.ceil(n / (len(domains) - i)) for b, n in remaining.items()}

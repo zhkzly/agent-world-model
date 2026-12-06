@@ -156,8 +156,8 @@ def verify_grounding(docs: Mapping[str, str], spec_pack: SpecPack) -> None:
         raise GroundingError("\n".join(errors))
 
 
-_PROMPTS = tomllib.loads(Path(__file__).with_name("build_contract.toml").read_text(encoding="utf-8"))
-_EXTRACT = _PROMPTS["extract"].strip()
+PROMPTS = tomllib.loads(Path(__file__).with_name("build_contract.toml").read_text(encoding="utf-8"))
+_EXTRACT = PROMPTS["extract"].strip()
 
 
 def _explicit_metadata(raw: dict[str, Any], docs: Mapping[str, str]) -> None:

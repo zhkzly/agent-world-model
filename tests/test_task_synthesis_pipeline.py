@@ -13,11 +13,11 @@ import pytest
 from scripts.audit_tasks import audit_sample, clopper_pearson
 
 from foundry_v2.env_gen.backend import OpenAIJSONBackend
-from foundry_v2.env_gen.loader import LoadedEnvironment, load_generated_env
+from foundry_v2.env_gen.loader import LoadedEnvironment, load_env_package, write_env_package
 from foundry_v2.openai_driver import OpenAIChatDriver
 from foundry_v2.proxy import FaultRule
 from foundry_v2.runner import ScriptedDriver, run_episode
-from foundry_v2.spec_pack import EntitySpec, PolicyClause, SpecPack, ToolContract, save_spec_pack
+from foundry_v2.spec_pack import EntitySpec, PolicyClause, SpecPack, ToolContract
 from foundry_v2.task_gen.admission import capture
 from foundry_v2.task_gen.grounding import bind_fault_recovery, obligations
 from foundry_v2.task_spec.blueprint import (
@@ -50,7 +50,7 @@ from foundry_v2.snapshot import backup_sqlite
 from foundry_v2.spec_pack import load_spec_pack
 from foundry_v2.types import failure_observation, success_observation
 
-SPEC = load_spec_pack(Path(__file__).with_name("spec_pack.json"))
+SPEC = load_spec_pack(Path(__file__).resolve().parents[1] / "spec_pack.json")
 
 class Library:
     def __init__(self, seed, work):
@@ -122,7 +122,7 @@ def build_environment(seed_db, work_db):
 
 
 def library_bundle(path: Path, service: str = LIBRARY_SERVICE) -> LoadedEnvironment:
-    path.mkdir()
+    (path / "seed").mkdir(parents=True, exist_ok=True)
     schema = """
     CREATE TABLE members(card TEXT PRIMARY KEY, membership TEXT NOT NULL, joined_utc TEXT NOT NULL);
     CREATE TABLE books(accession TEXT PRIMARY KEY, title TEXT NOT NULL, material TEXT NOT NULL, copies INTEGER NOT NULL);
@@ -132,7 +132,7 @@ def library_bundle(path: Path, service: str = LIBRARY_SERVICE) -> LoadedEnvironm
     CREATE TABLE holds(accession TEXT REFERENCES books(accession), hold_ref TEXT, card TEXT REFERENCES members(card),
                        queued_utc TEXT NOT NULL, PRIMARY KEY(accession, hold_ref));
     """
-    with closing(sqlite3.connect(path / "seed.db")) as conn, conn:
+    with closing(sqlite3.connect(path / "seed" / "seed.db")) as conn, conn:
         conn.executescript(schema)
         conn.executemany("INSERT INTO members VALUES (?,?,?)", [
             (f"CARD-{i:02}", "provisional" if i == 3 else ("guest" if i == 11 else "established"),
@@ -165,10 +165,9 @@ def library_bundle(path: Path, service: str = LIBRARY_SERVICE) -> LoadedEnvironm
     keys = {"members": ("card",), "books": ("accession",), "loans": ("loan_ref",), "holds": ("accession", "hold_ref")}
     entities = tuple(EntitySpec(f"REQ-LIB-{i}", table, pk, table, "library.md")
                      for i, (table, pk) in enumerate(keys.items(), 1))
-    save_spec_pack(SpecPack("spec-pack/1", "library_ops", "1", "Library workflows", CLOCK, {},
-                            entities, policies, tools), path / "spec_pack.json")
-    (path / "service.py").write_text(service)
-    return load_generated_env(path)
+    pack = SpecPack("spec-pack/1", "library_ops", "1", "Library workflows", CLOCK, {}, entities, policies, tools)
+    write_env_package(path, pack, runtime_files={"service.py": service}, seed_files={"schema.sql": schema})
+    return load_env_package(path)
 
 
 def renewal(number, *, lookup=False):

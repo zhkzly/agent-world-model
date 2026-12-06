@@ -5,20 +5,20 @@ independent of fixture row layout. Use public attributes as query inputs and ret
 '''
 
 api_write = '''
-Implement tools_write.py and thin service.py using relative imports from both tool modules.
-Return JSON keyed by tools_write.py and service.py with complete source strings.
+Implement runtime/tools_write.py and thin runtime/service.py using relative imports from both tool modules.
+Return JSON keyed by runtime/tools_write.py and runtime/service.py with complete source strings.
 '''
 
 seed = '''
 Use only declared tables, required columns and primary keys, with realistic enabled foreign keys.
-seed_db(db_path: Path) reads sibling schema.sql, creates and commits a fresh DB, and closes all connections.
+In seed/seeder.py, seed_db(db_path: Path) reads sibling schema.sql, creates and commits a fresh DB, and closes all connections.
 Use stable IDs distinct from schema examples, fixed UTC clock, exact units, and no external data.
 Populate at least {minimum} deterministic rows and three per table. Include SQL-selectable positive and
 negative fixtures for every policy, at and on both sides of each threshold and in each relevant state.
 '''
 
 workspace = '''
-seed_workspace(ws_dir: Path) in seeder.py writes at least 15 deterministic docs if workspace tools exist.
+seed_workspace(ws_dir: Path) in seed/seeder.py writes at least 15 deterministic docs if workspace tools exist.
 Populate every declared folder using natural clues. On reset, remove episode_workspace(work_db) with
 shutil.rmtree, then call foundry_v2.snapshot.backup_workspace(seed_db.with_name("seed_workspace"),
 episode_workspace(work_db)). episode_workspace is in foundry_v2.env_gen.loader. Reopening preserves
@@ -27,6 +27,7 @@ planes unchanged. Ensure a workspace write is visible via public list and read t
 '''
 
 runtime = '''
+runtime/service.py loads spec_pack.json from Path(__file__).resolve().parents[1] / "spec_pack.json".
 build_environment(seed_db: Path, work_db: Path) returns an object with reset(start=None), tools(),
 invoke(tool_name, arguments) and close(). tools() returns a tuple of dicts with exactly name, description,
 input_schema and output_schema copied from SpecPack. Use foundry_v2.types.success_observation(data) and
@@ -40,7 +41,7 @@ Writes may change only mutates_tables. Reads and rejected calls may not change s
 '''
 
 tests = '''
-Stage 3: Write test_business_flows.py. Use public tools and read-only SQL to select fixtures.
+Stage 3: Write qualification/test_business_flows.py. Use public tools and read-only SQL to select fixtures.
 Import BusinessFlow from foundry_v2.env_gen.qualify:
 with contextlib.closing(BusinessFlow(tmp_path / "work.db", clock_utc=optional_iso_utc)) as flow:
     result = flow.invoke("tool_name", arguments)
@@ -54,12 +55,13 @@ Use pytest.fail("SEED_GAP: <table, predicate, expected state>") only for missing
 '''
 
 codex = '''
-Create exactly schema.sql, seeder.py, tools_read.py, tools_write.py, service.py, and
-test_business_flows.py in this directory using only spec_pack.json, reproduced at the end of these instructions.
-Leave the SpecPack unchanged.
-Honor concrete seed requirements from its summary. seeder.py exposes seed_db(db_path: Path) and
-seed_workspace(ws_dir: Path). service.py is thin and dispatches using relative imports from .tools_read
-and .tools_write. All state and discoverable facts must come from the passed DB and episode workspace.
+Create exactly seed/schema.sql, seed/seeder.py, runtime/tools_read.py, runtime/tools_write.py,
+runtime/service.py, and qualification/test_business_flows.py in this directory using only spec_pack.json,
+reproduced at the end of these instructions. Leave spec_pack.json and env.toml unchanged.
+Honor concrete seed requirements from its summary. seed/seeder.py exposes seed_db(db_path: Path) and
+seed_workspace(ws_dir: Path). runtime/service.py loads Path(__file__).resolve().parents[1] / "spec_pack.json"
+and dispatches thinly using relative imports from .tools_read and .tools_write.
+All state and discoverable facts must come from the passed DB and episode workspace.
 Public tools must expose related IDs through natural clues, preserve distractors, and order every result
 deterministically with tie-breaks. The host supplies foundry_v2 imports and runs the generated tests.
 Do not install dependencies or look outside this disposable workspace.

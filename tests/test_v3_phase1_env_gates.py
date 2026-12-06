@@ -9,7 +9,7 @@ from subprocess import CompletedProcess
 
 import pytest
 
-from foundry_v2.env_gen import FakeBackend, compile_environment, ingest_documents
+from foundry_v2.env_gen import FakeBackend, compile_environment, ingest_documents, write_env_manifest, write_env_toml
 from foundry_v2.env_gen import backend as backends
 from foundry_v2.env_gen.qualify import (
     TEST_FILE,
@@ -121,7 +121,7 @@ from foundry_v2.spec_pack import load_spec_pack
 from .tools_read import invoke as read
 from .tools_write import invoke as write
 
-PACK = load_spec_pack(Path(__file__).with_name("spec_pack.json"))
+PACK = load_spec_pack(Path(__file__).resolve().parents[1] / "spec_pack.json")
 WRITES = {t.name for t in PACK.tools if t.is_write}
 
 class Service:
@@ -170,8 +170,14 @@ def test_workspace_and_refund(tmp_path):
         args = {**order, "request_key": "paired-case"}
         flow.assert_paired_drop("issue_refund", {**args, **item}, "get_refund_by_key", args)
 """
-FILES = {"schema.sql": SCHEMA, "seeder.py": SEEDER, "tools_read.py": READ, "tools_write.py": WRITE,
-         "service.py": SERVICE, TEST_FILE: FLOWS}
+FILES = {
+    "seed/schema.sql": SCHEMA,
+    "seed/seeder.py": SEEDER,
+    "runtime/tools_read.py": READ,
+    "runtime/tools_write.py": WRITE,
+    "runtime/service.py": SERVICE,
+    TEST_FILE: FLOWS,
+}
 
 
 def fixture_pack():
@@ -217,8 +223,11 @@ def bundle(tmp_path):
     root.mkdir()
     spec = fixture_pack()
     save_spec_pack(spec, root / "spec_pack.json")
+    write_env_toml(root, spec, seed_workspace=False)
     for name, content in FILES.items():
-        (root / name).write_text(content)
+        dst = root / name
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        dst.write_text(content)
     return root, spec
 
 
@@ -257,7 +266,7 @@ def test_public_gate_rejects_discovery_defects(bundle, defect):
     if defect == "missing_lookup":
         spec = replace(spec, tools=tuple(t for t in spec.tools if t.name != "get_order"))
     elif defect == "incoherent_ids":
-        (root / "tools_read.py").write_text(READ.replace(
+        (root / "runtime" / "tools_read.py").write_text(READ.replace(
             '"SELECT item_id FROM order_items WHERE order_id = ? ORDER BY item_id", (args["order_id"],)',
             '"SELECT item_id FROM order_items WHERE order_id != ? ORDER BY item_id", (args["order_id"],)',
         ))
@@ -268,13 +277,13 @@ def test_public_gate_rejects_discovery_defects(bundle, defect):
                                     *spec.tools[2:]))
         error = "examples"
     elif defect == "reset":
-        (root / "service.py").write_text(SERVICE.replace('"clock_utc": self.clock_utc}', '"message": "Open cust_live_0 now"}'))
+        (root / "runtime" / "service.py").write_text(SERVICE.replace('"clock_utc": self.clock_utc}', '"message": "Open cust_live_0 now"}'))
         error = "reset"
     elif defect == "distractors":
-        (root / "tools_read.py").write_text(READ.replace("ORDER BY customer_id", "ORDER BY customer_id LIMIT 1"))
+        (root / "runtime" / "tools_read.py").write_text(READ.replace("ORDER BY customer_id", "ORDER BY customer_id LIMIT 1"))
         error = "distractor"
     else:
-        (root / "tools_write.py").write_text(WRITE.replace(' or not path.endswith(".md")', ""))
+        (root / "runtime" / "tools_write.py").write_text(WRITE.replace(' or not path.endswith(".md")', ""))
         error = "workspace path"
     if defect != "examples":
         save_spec_pack(spec, root / "spec_pack.json")
@@ -288,12 +297,12 @@ def test_hidden_gate_rekeys_and_checks_sensitivity(bundle, defect):
     root, spec = bundle
     qualify_stage1(root, spec, min_seed_rows=12)
     if defect is None:
-        before = sorted(p.read_bytes() for p in (root / "seed_workspace").rglob("*") if p.is_file())
-        db = (root / "seed.db").read_bytes()
+        before = sorted(p.read_bytes() for p in (root / "seed" / "seed_workspace").rglob("*") if p.is_file())
+        db = (root / "seed" / "seed.db").read_bytes()
         metrics = qualify_hidden_sensitivity(root, spec)
         assert metrics["rekeyed_deterministic"] and metrics["attribute_sensitive"] and metrics["workspace_sensitive"]
-        assert db == (root / "seed.db").read_bytes()
-        assert before == sorted(p.read_bytes() for p in (root / "seed_workspace").rglob("*") if p.is_file())
+        assert db == (root / "seed" / "seed.db").read_bytes()
+        assert before == sorted(p.read_bytes() for p in (root / "seed" / "seed_workspace").rglob("*") if p.is_file())
         return
     altered = READ
     if defect == "attribute":
@@ -305,7 +314,7 @@ def test_hidden_gate_rekeys_and_checks_sensitivity(bundle, defect):
     else:
         altered = altered.replace("WHERE display_name LIKE ? OR email LIKE ?", "WHERE (display_name LIKE ? OR email LIKE ?) "
                                   "AND customer_id LIKE 'cust_live_%'")
-    (root / "tools_read.py").write_text(altered)
+    (root / "runtime" / "tools_read.py").write_text(altered)
     with pytest.raises(QualificationError, match="attribute|workspace|deterministic|reachable|distractor"):
         qualify_hidden_sensitivity(root, spec)
 
@@ -316,44 +325,45 @@ def test_two_plane_collateral_and_determinism(bundle, defect):
     if defect in ("seed", "seed_count"):
         code = ("import os\n" + SEEDER.replace('{"clue": "Maya Chen, USB-C Hub"}', "' + str(os.getpid()) + '")
                 if defect == "seed" else SEEDER.replace("range(8)", "range(7)"))
-        (root / "seeder.py").write_text(code)
+        (root / "seed" / "seeder.py").write_text(code)
         with pytest.raises(QualificationError, match="workspace.*deterministic|only 14 docs"):
             qualify_stage1(root, spec, min_seed_rows=12)
-        assert not (root / "seed_workspace").exists()
+        assert not (root / "seed" / "seed_workspace").exists()
         return
     qualify_stage1(root, spec, min_seed_rows=12)
     if defect == "reset":
-        (root / "service.py").write_text(SERVICE.replace("        rmtree(self.ws, ignore_errors=True)\n", "").replace(
+        (root / "runtime" / "service.py").write_text(SERVICE.replace("        rmtree(self.ws, ignore_errors=True)\n", "").replace(
             '        backup_workspace(self.seed.with_name("seed_workspace"), self.ws)',
             '        if not self.ws.exists(): backup_workspace(self.seed.with_name("seed_workspace"), self.ws)',
         ))
     elif defect == "clock":
-        (root / "tools_read.py").write_text("from datetime import datetime\n" + READ + "\nclock = datetime.now()\n")
+        (root / "runtime" / "tools_read.py").write_text("from datetime import datetime\n" + READ + "\nclock = datetime.now()\n")
     elif defect == "read":
-        (root / "tools_read.py").write_text(READ.replace('    if name == "search_customers":',
-                                                         '    (ws / "leak").write_text("changed")\n    if name == "search_customers":'))
+        (root / "runtime" / "tools_read.py").write_text(READ.replace('    if name == "search_customers":',
+                                                                      '    (ws / "leak").write_text("changed")\n    if name == "search_customers":'))
     elif defect == "invalid":
         # A valid-schema invalid path triggers the business rejection. Qualify it as an explicit sample.
         tool = spec.tools[-1]
         schema = {**tool.input_schema, "examples": [{"path": "inbox/example.json", "content": "x"}]}
         spec = replace(spec, tools=(*spec.tools[:-1], replace(tool, input_schema=schema)))
         save_spec_pack(spec, root / "spec_pack.json")
-        (root / "tools_write.py").write_text(WRITE.replace('        return failure_observation("orders.invalid_note"',
-                                                          '        (ws / "leak").write_text("changed")\n'
-                                                          '        return failure_observation("orders.invalid_note"'))
+        (root / "runtime" / "tools_write.py").write_text(WRITE.replace('        return failure_observation("orders.invalid_note"',
+                                                                       '        (ws / "leak").write_text("changed")\n'
+                                                                       '        return failure_observation("orders.invalid_note"'))
     elif defect == "reject":
-        (root / "tools_write.py").write_text(WRITE.replace('        return failure_observation("orders.invalid_note"',
-                                                          '        (ws / "leak").write_text("changed")\n'
-                                                          '        return failure_observation("orders.invalid_note"'))
+        (root / "runtime" / "tools_write.py").write_text(WRITE.replace('        return failure_observation("orders.invalid_note"',
+                                                                       '        (ws / "leak").write_text("changed")\n'
+                                                                       '        return failure_observation("orders.invalid_note"'))
+        write_env_manifest(root)
         with closing(BusinessFlow(root.parent / "reject.db", bundle_dir=root)) as flow:
             with pytest.raises(QualificationError, match="workspace"):
                 flow.invoke("write_return_note", {"path": "inbox/rejected.json", "content": "x"})
         return
     else:
-        (root / "tools_write.py").write_text(WRITE.replace('    (ws / path).write_text(content)',
-                                                          '    (ws / "returns-other").mkdir()\n'
-                                                          '    (ws / "returns-other" / "leak.md").write_text(content)\n'
-                                                          '    (ws / path).write_text(content)'))
+        (root / "runtime" / "tools_write.py").write_text(WRITE.replace('    (ws / path).write_text(content)',
+                                                                       '    (ws / "returns-other").mkdir()\n'
+                                                                       '    (ws / "returns-other" / "leak.md").write_text(content)\n'
+                                                                       '    (ws / path).write_text(content)'))
         with pytest.raises(QualificationError, match="returns-other/leak"):
             qualify_stage3(root, spec, hashlib.sha256(FLOWS.encode()).hexdigest())
         return
@@ -372,19 +382,21 @@ def test_codex_builder_isolates_and_freezes_inputs(tmp_path, monkeypatch, tamper
         assert all(arg in argv for arg in ('model_reasoning_effort="max"', 'service_tier="fast"', 'default_permissions="workspace-write"'))
         assert not cwd.is_relative_to(tmp_path) and cwd != Path.cwd()
         if not calls:
-            assert sorted(p.name for p in cwd.iterdir()) == ["spec_pack.json"]
+            assert sorted(p.name for p in cwd.iterdir()) == ["env.toml", "spec_pack.json"]
             assert "BusinessFlow" in input and "seed_workspace" in input
             for name, content in FILES.items():
-                (cwd / name).write_text(content)
-            (cwd / "tools_read.py").write_text(READ + "\nfrom time import time\nclock = time()\n")
+                dst = cwd / name
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                dst.write_text(content)
+            (cwd / "runtime" / "tools_read.py").write_text(READ + "\nfrom time import time\nclock = time()\n")
         else:
             feedback = json.loads(input)
             assert "time()" in feedback["error"]
             assert "traceback" not in input.lower()
-            assert not (cwd / "seed.db").exists()
+            assert not (cwd / "seed" / "seed.db").exists()
             if tamper:
                 (cwd / tamper).write_text("changed")
-            (cwd / "tools_read.py").write_text(READ)
+            (cwd / "runtime" / "tools_read.py").write_text(READ)
         calls.append(cwd)
         return CompletedProcess(argv, 0, "", "")
 
@@ -397,12 +409,13 @@ def test_codex_builder_isolates_and_freezes_inputs(tmp_path, monkeypatch, tamper
     if tamper:
         with pytest.raises(FrozenTestError, match="SHA-256"):
             compile_fixture()
-        assert not json.loads((out / "env_gen_report.json").read_text())["qualified"]
+        assert not json.loads((out / "qualification" / "report.json").read_text())["qualified"]
     else:
         report = compile_fixture()
         assert report["qualified"], report
         assert report["repair_rounds"] == 1
-        assert report["discovery_graph"]["writes"]
+        assert report["discovery_graph_path"] == "qualification/discovery_graph.json"
+        assert json.loads((out / "qualification" / "discovery_graph.json").read_text())["writes"]
     assert (out / TEST_FILE).read_text() == FLOWS
     assert json.loads((out / "spec_pack.json").read_text()) == spec.to_dict()
     assert len(calls) == 2 and not calls[0].exists()
@@ -410,8 +423,8 @@ def test_codex_builder_isolates_and_freezes_inputs(tmp_path, monkeypatch, tamper
 
 def test_staged_api_compiles_the_same_modular_bundle(tmp_path):
     spec = fixture_pack()
-    seed = {name: FILES[name] for name in ("schema.sql", "seeder.py")}
-    runtime = {name: FILES[name] for name in ("tools_write.py", "service.py")}
+    seed = {name: FILES[name] for name in ("seed/schema.sql", "seed/seeder.py")}
+    runtime = {name: FILES[name] for name in ("runtime/tools_write.py", "runtime/service.py")}
     backend = FakeBackend([spec.to_dict(), seed, READ, runtime, FLOWS])
     report = compile_environment([DOC], tmp_path, backend, min_seed_rows=12)
     assert report["qualified"], report

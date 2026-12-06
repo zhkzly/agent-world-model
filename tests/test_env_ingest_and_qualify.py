@@ -13,7 +13,7 @@ import pytest
 from scripts.eval_clinic import verify_freeze_manifest
 
 from foundry_v2.env_gen import CodeGenResponse, FakeBackend, GroundingError, ingest_documents, verify_grounding
-from foundry_v2.env_gen.loader import load_generated_env
+from foundry_v2.env_gen.loader import load_env_package, write_env_manifest, write_env_toml
 from foundry_v2.env_gen.qualify import QualificationError, qualify_stage1, qualify_stage2
 from foundry_v2.spec_pack import EntitySpec, PolicyClause, SpecPack, ToolContract, load_spec_pack, save_spec_pack
 from foundry_v2.types import JSONObject
@@ -52,7 +52,7 @@ from foundry_v2.snapshot import backup_sqlite
 from foundry_v2.spec_pack import load_spec_pack
 from foundry_v2.types import failure_observation, success_observation
 
-SPEC = load_spec_pack(Path(__file__).with_name("spec_pack.json"))
+SPEC = load_spec_pack(Path(__file__).resolve().parents[1] / "spec_pack.json")
 
 class Warehouse:
     def __init__(self, seed, work):
@@ -132,8 +132,11 @@ def example_pack() -> SpecPack:
 def seed_sources(path: Path, *, seeder: str = SEEDER) -> SpecPack:
     spec = example_pack()
     save_spec_pack(spec, path / "spec_pack.json")
-    (path / "schema.sql").write_text(SCHEMA)
-    (path / "seeder.py").write_text(seeder)
+    write_env_toml(path, spec, seed_workspace=False)
+    seed_dir = path / "seed"
+    seed_dir.mkdir(parents=True, exist_ok=True)
+    (seed_dir / "schema.sql").write_text(SCHEMA)
+    (seed_dir / "seeder.py").write_text(seeder)
     return spec
 
 
@@ -234,7 +237,7 @@ def test_stage1_determinism_and_fk_depth(tmp_path: Path) -> None:
     modules = set(sys.modules)
     assert qualify_stage1(tmp_path, spec) == {"table_count": 3, "seed_row_count": 67, "fk_depth": 2}
     assert not {name for name in sys.modules.keys() - modules if name.startswith("_foundry_generated_")}
-    with closing(sqlite3.connect(tmp_path / "seed.db")) as conn:
+    with closing(sqlite3.connect(tmp_path / "seed" / "seed.db")) as conn:
         assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
 
 
@@ -252,15 +255,18 @@ def test_stage1_rejects_bad_seeds(tmp_path: Path, seeder: str, minimum: int, err
     spec = seed_sources(tmp_path, seeder=seeder)
     with pytest.raises(QualificationError, match=error):
         qualify_stage1(tmp_path, spec, min_seed_rows=minimum)
-    assert not (tmp_path / "seed.db").exists()
+    assert not (tmp_path / "seed" / "seed.db").exists()
 
 
 def test_stage2_checks_runtime_clock_and_domain_timeout(tmp_path: Path) -> None:
     spec = seed_sources(tmp_path)
     qualify_stage1(tmp_path, spec)
-    (tmp_path / "service.py").write_text(SERVICE)
+    rt_dir = tmp_path / "runtime"
+    rt_dir.mkdir(exist_ok=True)
+    (rt_dir / "service.py").write_text(SERVICE)
     assert qualify_stage2(tmp_path, spec) == {"tool_count": 3}
-    loaded = load_generated_env(tmp_path)
+    write_env_manifest(tmp_path)
+    loaded = load_env_package(tmp_path)
     assert (loaded.timeout_code, loaded.timeout_message) == ("warehouse.rpc_timeout", "Warehouse outcome unknown")
     with closing(loaded.env_factory(tmp_path / "work.db")) as env:
         assert env.reset({"clock_utc": "2032-02-29T00:00:00Z"}) == {"clock_utc": "2032-02-29T00:00:00Z"}
@@ -282,6 +288,8 @@ def test_stage2_checks_runtime_clock_and_domain_timeout(tmp_path: Path) -> None:
 def test_stage2_rejects_runtime_defects(tmp_path: Path, service: str, error: str) -> None:
     spec = seed_sources(tmp_path)
     qualify_stage1(tmp_path, spec)
-    (tmp_path / "service.py").write_text(service)
+    rt_dir = tmp_path / "runtime"
+    rt_dir.mkdir(exist_ok=True)
+    (rt_dir / "service.py").write_text(service)
     with pytest.raises(QualificationError, match=error):
         qualify_stage2(tmp_path, spec)

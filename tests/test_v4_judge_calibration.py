@@ -21,7 +21,7 @@ from benchmarks.clinic_ops.suite import build_clinic_suite
 from scripts import eval_local_qwen, summarize_gpu_results
 from scripts.eval_clinic import verify_freeze_manifest
 
-from foundry_v2.env_gen.loader import load_generated_env
+from foundry_v2.env_gen.loader import load_env_package
 from foundry_v2.episodes import PolicySpec, TurnCall
 from foundry_v2.rsi.dataset import prepare_sft
 from foundry_v2.runner import DriverCall, DriverDecision, PolicyDriver, ScriptedDriver, run_episode
@@ -60,8 +60,8 @@ def _by_action_role(path: Path, action: str, role: str) -> tuple[CandidateMember
 
 
 def test_causal_disjunctive_reads_and_compact_boundary_twins(tmp_path: Path) -> None:
-    order_loaded = load_generated_env(ROOT / ".artifacts/envs/order_ops_v3")
-    wh_loaded = load_generated_env(ROOT / ".artifacts/envs/warehouse_ops_v4")
+    order_loaded = load_env_package(ROOT / ".artifacts/envs/order_ops_v3")
+    wh_loaded = load_env_package(ROOT / ".artifacts/envs/warehouse_ops_v4")
     order_out, wh_out = tmp_path / "order_ops_v3", tmp_path / "warehouse_ops_v4"
     pipeline.run_pipeline(order_loaded, order_out, limit=20)
     pipeline.run_pipeline(wh_loaded, wh_out, limit=20)
@@ -122,7 +122,7 @@ def test_causal_disjunctive_reads_and_compact_boundary_twins(tmp_path: Path) -> 
 
 
 def test_output_key_order_invariant_for_reserve_stock() -> None:
-    loaded = load_generated_env(ROOT / ".artifacts/envs/warehouse_ops_v4")
+    loaded = load_env_package(ROOT / ".artifacts/envs/warehouse_ops_v4")
     bd = BehaviorDescriptor((), (), "none", "warehouse.reserve_ineligible", 1, "must_refuse")
     member = CandidateMember(
         "m-reserve-refusal", "2026-04-08T09:30:00Z", (), (), "qty", bd, (), ("POL-WH-01",),
@@ -137,7 +137,7 @@ def test_output_key_order_invariant_for_reserve_stock() -> None:
 
 
 def test_unlocked_r1_unseen_warehouse_boundary_twins(tmp_path: Path) -> None:
-    loaded = load_generated_env(ROOT / ".artifacts/envs/warehouse_ops_v4")
+    loaded = load_env_package(ROOT / ".artifacts/envs/warehouse_ops_v4")
     r0_out, r1_out = tmp_path / "r0", tmp_path / "r1"
     pipeline.run_pipeline(loaded, r0_out, limit=20)
     r0_tasks = [t for t in read_artifacts(r0_out / "tasks.jsonl") if isinstance(t, TaskBlueprint)]
