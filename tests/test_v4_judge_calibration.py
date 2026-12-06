@@ -24,9 +24,10 @@ from scripts.eval_clinic import verify_freeze_manifest
 from foundry_v2.env_gen.loader import load_env_package
 from foundry_v2.episodes import PolicySpec, TurnCall
 from foundry_v2.rsi.dataset import prepare_sft
+from foundry_v2.run_bundle import load_run_bundle
 from foundry_v2.runner import DriverCall, DriverDecision, PolicyDriver, ScriptedDriver, run_episode
 from foundry_v2.task_gen import admission, pipeline
-from foundry_v2.task_spec import SynthesisRequest, TaskBlueprint, compile_blueprint, screen_task
+from foundry_v2.task_spec import SynthesisRequest, TaskBlueprint, compile_blueprint, load_task_dataset, screen_task
 from foundry_v2.task_spec.contracts import (
     BehaviorDescriptor,
     CallStep,
@@ -48,8 +49,8 @@ def _driver(calls: list[CallStep], final: JSONObject) -> ScriptedDriver:
 
 
 def _by_action_role(path: Path, action: str, role: str) -> tuple[CandidateMember, TaskBlueprint]:
-    families = {f.family_id: f for f in read_artifacts(path / "candidates.jsonl") if isinstance(f, CandidateFamily)}
-    tasks = {t.task_id: t for t in read_artifacts(path / "tasks.jsonl") if isinstance(t, TaskBlueprint)}
+    families = {f.family_id: f for f in read_artifacts(path / "sampler" / "candidates.jsonl") if isinstance(f, CandidateFamily)}
+    tasks = {t.task_id: t for t in load_task_dataset(path).blueprints}
     for family in families.values():
         if family.source_kind != "boundary_twin":
             continue
@@ -82,11 +83,11 @@ def test_causal_disjunctive_reads_and_compact_boundary_twins(tmp_path: Path) -> 
                 "policy_id": bp.output_spec.expected_policy_id,
                 "summary": "Verified under public policy.",
             }
-            good = screen_task(bp, loaded, partial(_driver, list(read_calls), dict(final)), strict_public_closure=True, system_prompt=None)
+            good = screen_task(bp, loaded, partial(_driver, list(read_calls), dict(final)), system_prompt=None)
             assert good.rejection is None and good.episode is not None and good.episode.axes is not None
             assert good.episode.axes.passed, good.episode.axes.reasons
             missing_decisive = [read_calls[0], *read_calls[2:]]
-            bad = screen_task(bp, loaded, partial(_driver, missing_decisive, dict(final)), strict_public_closure=False, system_prompt=None)
+            bad = screen_task(bp, loaded, partial(_driver, missing_decisive, dict(final)), system_prompt=None)
             assert bad.episode is not None and bad.episode.axes is not None and not bad.episode.axes.process_ok
 
     for action, max_turns, forbidden in (
@@ -100,8 +101,8 @@ def test_causal_disjunctive_reads_and_compact_boundary_twins(tmp_path: Path) -> 
             assert forbidden.isdisjoint(used) and forbidden.isdisjoint(bp.process_spec.read_tools)
 
     for name, loaded, out in (("order_ops_v3", order_loaded, order_out), ("warehouse_ops_v4", wh_loaded, wh_out)):
-        families = {f.family_id: f for f in read_artifacts(out / "candidates.jsonl") if isinstance(f, CandidateFamily)}
-        tasks = [t for t in read_artifacts(out / "tasks.jsonl") if isinstance(t, TaskBlueprint) and families[t.scenario_family].source_kind == "boundary_twin"]
+        families = {f.family_id: f for f in read_artifacts(out / "sampler" / "candidates.jsonl") if isinstance(f, CandidateFamily)}
+        tasks = [t for t in load_task_dataset(out).blueprints if families[t.scenario_family].source_kind == "boundary_twin"]
         assert tasks
         members = {m.member_id: m for f in families.values() for m in f.members}
         ep_rows: list[dict[str, Any]] = []
@@ -140,11 +141,11 @@ def test_unlocked_r1_unseen_warehouse_boundary_twins(tmp_path: Path) -> None:
     loaded = load_env_package(ROOT / ".artifacts/envs/warehouse_ops_v4")
     r0_out, r1_out = tmp_path / "r0", tmp_path / "r1"
     pipeline.run_pipeline(loaded, r0_out, limit=20)
-    r0_tasks = [t for t in read_artifacts(r0_out / "tasks.jsonl") if isinstance(t, TaskBlueprint)]
+    r0_tasks = list(load_task_dataset(r0_out).blueprints)
     r0_entities = tuple(sorted({entity for bp in r0_tasks for entity in bp.primary_entities}))
     r1_summary = pipeline.run_pipeline(loaded, r1_out, SynthesisRequest(exclude_entities=r0_entities, dev_ratio=0.0), limit=20)
     assert int(cast(int, r1_summary["boundary_twins"])) >= 2
-    r1_tasks = [t for t in read_artifacts(r1_out / "tasks.jsonl") if isinstance(t, TaskBlueprint)]
+    r1_tasks = list(load_task_dataset(r1_out).blueprints)
     assert r1_tasks
     r1_entities = {entity for bp in r1_tasks for entity in bp.primary_entities}
     assert set(r0_entities).isdisjoint(r1_entities)
@@ -199,8 +200,9 @@ def test_telemetry_max_seq_len_malformed_tags_and_gpu_name(tmp_path: Path, monke
     monkeypatch.setattr(eval_local_qwen, "_load_driver", lambda _args: FakeClinicDriver())
     assert eval_local_qwen.main(["--clinic", "--out", str(out)]) == 0
     summary = json.loads((out / "summary.json").read_text())
-    metadata = json.loads((out / "eval_metadata.json").read_text())
-    assert summary["malformed_tool_tags"] == metadata["malformed_tool_tags"] == 1
+    loaded_run = load_run_bundle(out)
+    assert summary["malformed_tool_tags"] == 1
+    assert loaded_run.meta.trial_count == 40 and loaded_run.meta.split == "sealed_ood"
 
     fake_report: dict[str, Any] = {
         "schema_version": "foundry-v2-gpu-scorecard/1",

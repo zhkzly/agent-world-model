@@ -11,6 +11,7 @@ from pathlib import PurePosixPath
 from string import ascii_lowercase, digits
 from typing import cast
 
+from foundry_v2.env_gen.loader import EnvCapabilities
 from foundry_v2.env_gen.mechanism_graph import Table, properties, required
 from foundry_v2.spec_pack import SpecPack
 from foundry_v2.task_spec.contracts import CallStep, PublicEnvironmentFactory
@@ -88,11 +89,17 @@ def merge_projection(other: JSONObject, preferred: JSONObject) -> JSONObject:
     return preferred | scalars | {k: v for k, v in preferred.items() if v is not None}
 
 class ProvenanceEntityPool:
-    def __init__(self, pack: SpecPack, tables: Mapping[str, Table]) -> None:
+    def __init__(self, pack: SpecPack, tables: Mapping[str, Table], capabilities: EnvCapabilities | None = None) -> None:
         self.pack, self.tables = pack, tables
+        self.capabilities = capabilities or EnvCapabilities()
         self.rows: dict[str, PublicRecord] = {}
         self.readers = tuple(t for t in pack.tools if not t.is_write)
         self.natural = {e.table: e.natural_keys for e in pack.entities}
+        self._search_arg = {es.search_tool: es.query_arg for es in self.capabilities.entity_searches}
+        self._search_cols = {es.table: (es.label_column, *es.disambiguator_columns)
+                             for es in self.capabilities.entity_searches}
+        self.workspace_path_arg = self.capabilities.workspace.path_arg if self.capabilities.workspace else "path"
+        self.workspace_path_field = self.capabilities.workspace.path_field if self.capabilities.workspace else "path"
         self._scores: dict[str, tuple[int, tuple[int, int]]] = {}
     def matching(self, table: str, fields: JSONObject) -> Iterator[str]:
         pk = self.tables[table].pk
@@ -159,15 +166,16 @@ class ProvenanceEntityPool:
         for cached in ("links", "clue_terms", "documents"):
             self.__dict__.pop(cached, None)
         parents: dict[str, str] = {}
-        specificity = sum(len(v) for c in chain if isinstance(v := c.arguments.get("query"), str)), -len(chain)
+        specificity = sum(len(v) for c in chain
+                          if isinstance(v := c.arguments.get(self._search_arg.get(c.tool_name, "query")), str)), -len(chain)
         for path, own, carried in records(data, parent=step.arguments):
             possible = (name for name, table in self.tables.items()
                         if set(table.pk) & own.keys() and all(carried.get(k) is not None for k in table.pk))
             matched = max(possible, key=lambda name: (len(own.keys() & set(self.tables[name].columns)), len(self.tables[name].pk)), default="")
             if matched:
                 table, pk = matched, tuple(carried[k] for k in self.tables[matched].pk)
-            elif isinstance(path_value := own.get("path"), str) and any(
-                    "path" in properties(t.input_schema) for t in self.pack.tools):
+            elif (isinstance(path_value := own.get(self.workspace_path_field, own.get(self.workspace_path_arg)), str)
+                  and any(self.workspace_path_arg in properties(t.input_schema) for t in self.pack.tools)):
                 table, pk = "", (path_value,)
             else:
                 continue
@@ -182,8 +190,10 @@ class ProvenanceEntityPool:
             self.rows[key] = prior if row is None else replace(
                 prior, fields=merge_projection(row.fields, prior.fields), own=merge_projection(row.own, prior.own))
     def bindings(self, fields: JSONObject) -> Iterator[JSONObject]:
-        """Map declared FK role columns into the scope of the observed target tuple."""
+        """Map declared FK role columns and workspace path fields into the scope of the observed target tuple."""
         yield fields
+        if self.workspace_path_field != self.workspace_path_arg and self.workspace_path_field in fields:
+            yield fields | {self.workspace_path_arg: fields[self.workspace_path_field]}
         for table in self.tables.values():
             for fk in table.foreign_keys:
                 if all(src in fields for src, _ in fk.columns):
@@ -192,7 +202,7 @@ class ProvenanceEntityPool:
                     yield fields | {src: fields[dst] for src, dst in fk.columns}
     def scoped_reads(self, fields: JSONObject) -> tuple[CallStep, ...]:
         return tuple(CallStep(t.name, args) for t in self.readers
-                     if (args := project(t.input_schema, fields)) and "query" not in args)
+                     if (args := project(t.input_schema, fields)) and self._search_arg.get(t.name, "query") not in args)
     def bootstrap(self, factory: PublicEnvironmentFactory) -> None:
         with closing(factory("pool")) as env:
             reset = cast(JSONObject, env.reset())
@@ -221,15 +231,25 @@ class ProvenanceEntityPool:
                 schema = runtime[tool.name]
                 if (bound := project(schema, reset)) is not None:
                     sweep(tool.name, bound)
-                if ("query" in properties(schema) and set(required(schema)) <= {"query"}
+                if ((ws := self.capabilities.workspace) and tool.name == ws.list_tool
+                        and ws.list_folder_arg and ws.list_folder_arg in required(schema)):
+                    prefixes = sorted({PurePosixPath(p).parts[0] for t in self.pack.tools
+                                       for p in t.mutates_workspace_paths if PurePosixPath(p).parts})
+                    for prefix in prefixes:
+                        sweep(tool.name, {ws.list_folder_arg: prefix})
+                q_arg = self._search_arg.get(tool.name)
+                if q_arg is None and not self._search_arg and "query" in properties(schema):
+                    q_arg = "query"
+                if (q_arg and q_arg in properties(schema) and set(required(schema)) <= {q_arg}
                         and (required(schema) or "limit" in properties(schema))):
                     for query in ascii_lowercase + digits:
-                        sweep(tool.name, {"query": query})
+                        sweep(tool.name, {q_arg: query})
                     terms = {str(v) for row in self.rows.values()
                              for k, v in row.own.items() if isinstance(v, str) and v
-                             and (k in self.natural.get(row.table, ()) or k in {"name", "title", "path", "display_name"})}
+                             and (k in self.natural.get(row.table, ()) or k in self._search_cols.get(row.table, ())
+                                  or k == self.workspace_path_field)}
                     for term in sorted(terms):
-                        sweep(tool.name, {"query": PurePosixPath(term).name})
+                        sweep(tool.name, {q_arg: PurePosixPath(term).name})
             for table in self.tables.values():
                 pk = set(table.pk)
                 links = [f for f in table.foreign_keys if {k for k, _ in f.columns} <= pk]

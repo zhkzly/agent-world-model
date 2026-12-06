@@ -28,13 +28,15 @@ COMMANDS = {
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="foundry", description=__doc__)
-    parser.add_argument("command", choices=("verify-freeze", "serve-mcp", "v4-discover", *COMMANDS))
+    parser.add_argument("command", choices=("verify-freeze", "serve-mcp", "v4-discover", "run", *COMMANDS))
     parser.add_argument("args", nargs=argparse.REMAINDER, help="Arguments for the selected command")
     args = parser.parse_args(argv)
     if args.command == "verify-freeze":
         return _verify_freeze(args.args)
     if args.command == "serve-mcp":
         return _serve_mcp(args.args)
+    if args.command == "run":
+        return _run(args.args)
     if args.command == "v4-discover" or COMMANDS.get(args.command) == "v4-discover":
         return _v4_discover(args.args)
 
@@ -116,17 +118,60 @@ def _serve_mcp(argv: Sequence[str]) -> int:
     return 0
 
 
+def _clinic_bench_dir() -> Path:
+    here = Path(__file__).resolve()
+    return next(
+        (cand / "benchmarks" / "clinic_ops" for cand in (here.parents[2], here.parents[1])
+         if (cand / "benchmarks" / "clinic_ops").is_dir()),
+        here.parents[2] / "benchmarks" / "clinic_ops",
+    )
+
+
+def _run(argv: Sequence[str]) -> int:
+    from foundry_v2.env_gen.loader import load_env_package
+    from foundry_v2.task_spec.regrade import regrade_run_bundle
+
+    parser = argparse.ArgumentParser(prog="foundry run", description="RunBundle operations.")
+    sub = parser.add_subparsers(dest="subcommand", required=True)
+    rg = sub.add_parser("regrade", help="Deterministically replay and regrade a RunBundle with 0 LLM calls.")
+    rg.add_argument("--run", type=Path, required=True)
+    mode = rg.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--taskset", type=Path)
+    mode.add_argument("--clinic", action="store_true")
+    rg.add_argument("--bundle", type=Path, action="append", default=[])
+    rg.add_argument("--out", type=Path)
+    args = parser.parse_args(argv)
+    try:
+        with TemporaryDirectory(prefix="foundry-cli-regrade-") as tmp:
+            if args.clinic:
+                from benchmarks.clinic_ops.suite import build_clinic_suite
+
+                from foundry_v2.env_gen.clinic_adapter import clinic_taskset_digest, load_clinic_env_package
+
+                bench = _clinic_bench_dir()
+                loaded = load_clinic_env_package(bench, seed_db=Path(tmp) / "clinic_seed.db")
+                specs = {(t.domain_id, t.task_id): t for t in build_clinic_suite()}
+                report = regrade_run_bundle(
+                    args.run, env_packages={loaded.spec_pack.domain_id: loaded},
+                    task_specs=specs, expected_taskset_digest=clinic_taskset_digest(bench), out_dir=args.out,
+                )
+            else:
+                if not args.bundle:
+                    parser.error("--taskset requires at least one --bundle")
+                envs = {e.spec_pack.domain_id: e for e in (load_env_package(p) for p in args.bundle)}
+                report = regrade_run_bundle(args.run, env_packages=envs, taskset_dir=args.taskset, out_dir=args.out)
+    except (OSError, ValueError, KeyError) as exc:
+        parser.exit(1, f"foundry run regrade: {exc}\n")
+    print(json.dumps(report.to_dict(), sort_keys=True))
+    return 0
+
+
 def _verify_freeze(argv: Sequence[str]) -> int:
     from foundry_v2.env_gen.clinic_adapter import verify_clinic_freeze
 
     parser = argparse.ArgumentParser(prog="foundry verify-freeze", description="Verify the frozen clinic_ops benchmark.")
     parser.parse_args(argv)
-    here = Path(__file__).resolve()
-    bench_dir = next(
-        (cand / "benchmarks" / "clinic_ops" for cand in (here.parents[2], here.parents[1])
-         if (cand / "benchmarks" / "clinic_ops").is_dir()),
-        here.parents[2] / "benchmarks" / "clinic_ops",
-    )
+    bench_dir = _clinic_bench_dir()
     try:
         manifest = verify_clinic_freeze(bench_dir)
         digest = hashlib.sha256((bench_dir / "FREEZE.json").read_bytes()).hexdigest()

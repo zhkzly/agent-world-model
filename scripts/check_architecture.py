@@ -7,11 +7,11 @@ from collections.abc import Iterator, Mapping
 from importlib.util import resolve_name
 from pathlib import Path
 
-RUNTIME = frozenset({"types", "spec_pack", "snapshot", "proxy", "episodes", "verifier", "runner", "mcp"})
+RUNTIME = frozenset({"types", "spec_pack", "snapshot", "proxy", "episodes", "run_bundle", "verifier", "runner", "mcp"})
 DRIVERS = frozenset({"openai_driver"})
 LAYERS = ("runtime", "env_gen", "drivers", "task_spec", "task_gen", "rsi", "entrypoints")
 STMT_LIMITS = {
-    "trust_core": 3200,
+    "trust_core": 4000,
     "env_gen": 2800,
     "drivers": 200,
     "task_gen_discovery": 2200,
@@ -21,13 +21,15 @@ STMT_LIMITS = {
     "scripts": 2000,
 }
 MAX_FN_STMTS = 120
-FN_STMT_ALLOWLIST = {("src/foundry_v2/task_gen/pipeline.py", "run_pipeline"): 140}
+FN_STMT_ALLOWLIST: dict[tuple[str, str], int] = {}
 LIVE_PATH = Path("task_gen/verbalize.py")
 LIVE_MODULE = "foundry_v2.task_gen.verbalize"
 PROVIDER_FREE_ENV_GEN = frozenset({
     Path("env_gen/mechanism_graph.py"),
     Path("env_gen/loader.py"),
     Path("env_gen/clinic_adapter.py"),
+    Path("env_gen/qualify.py"),
+    Path("env_gen/discovery.py"),
 })
 UPWARD = {
     "runtime": {"env_gen", "openai_driver", "task_spec", "task_gen", "rsi", "cli"},

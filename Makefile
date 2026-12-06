@@ -1,7 +1,7 @@
 UV ?= uv
 RESULTS_DIR ?= .artifacts/v22_gpu
 R1_DIR ?= .artifacts/v22_rsi_r1
-DEV_TASKS ?= .artifacts/v22_r0/combined_r0/tasks.jsonl
+DEV_TASKS ?= .artifacts/v22_r0/combined_r0
 
 .PHONY: verify report
 

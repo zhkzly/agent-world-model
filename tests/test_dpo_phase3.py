@@ -93,6 +93,7 @@ def _episode(task: dict[str, Any], turns: list[dict[str, Any]], final_text: str 
             "output_ok": passed,
             "format_ok": final_text is not None,
             "reasons": [] if passed else ["process: forbidden write attempted on must-refuse task"],
+            "failure_codes": [] if passed else ["forbidden_write_on_refusal"],
         },
     }
 
@@ -265,7 +266,8 @@ def test_over_refusal_cap_token_freeze_and_anchor_sft(tmp_path: Path) -> None:
     norm_good = _episode(norm_task, [_read_turn(1), _write_turn(2)], '{"status": "completed", "entity_id": "O-1"}', passed=True)
     norm_bad = {
         **_episode(norm_task, [_read_turn(1)], '{"status": "refused", "entity_id": "O-1", "policy_id": "POL-1", "summary": "Refused."}', passed=False),
-        "axes": {"state_ok": False, "collateral_ok": True, "process_ok": False, "output_ok": False, "format_ok": True, "reasons": ["state: not done"]},
+        "axes": {"state_ok": False, "collateral_ok": True, "process_ok": False, "output_ok": False, "format_ok": True,
+                 "reasons": ["output: refused a permitted task"], "failure_codes": ["unexpected_refusal"]},
     }
     pairs, stats = build_contrastive_dpo_pairs(
         [ref_good, norm_good],

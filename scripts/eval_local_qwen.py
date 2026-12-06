@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Evaluate local Qwen with an optional LoRA adapter on frozen clinic or generated tasks."""
+"""Evaluate local Qwen with an optional LoRA adapter on frozen clinic_ops or a TaskDataset."""
 
 # ruff: noqa: E402
 from __future__ import annotations
@@ -9,8 +9,7 @@ import hashlib
 import json
 import re
 import sys
-from collections.abc import Callable, Iterator, Sequence
-from functools import partial
+from collections.abc import Iterator, Sequence
 from importlib import import_module
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -20,26 +19,19 @@ _REPO_ROOT = Path(__file__).resolve().parents[1]
 if __package__ in (None, ""):
     sys.path.insert(0, str(_REPO_ROOT))
 
-from benchmarks.clinic_ops.service import (
-    PRIMARY_KEYS,
-    WRITE_TOOLS,
-    ClinicOpsEnvironment,
-    build_clinic_spec_pack,
-    seed_clinic_db,
-)
 from benchmarks.clinic_ops.suite import build_clinic_suite
-from scripts.audit_tasks import read_blueprint, read_jsonl
-from scripts.eval_clinic import verify_freeze_manifest
 
-from foundry_v2.env_gen.loader import LoadedEnvironment, load_env_package
+from foundry_v2 import snapshot
+from foundry_v2.env_gen.clinic_adapter import clinic_taskset_digest, load_clinic_env_package
+from foundry_v2.env_gen.loader import LoadedEnvironment, file_sha256, load_env_package
 from foundry_v2.episodes import EpisodeRecord, PolicySpec, TurnCall
 from foundry_v2.rsi.dataset import QWEN_MODEL, prepare_chat_messages
-from foundry_v2.rsi.diagnose import Row, check_domains, task_index
+from foundry_v2.rsi.diagnose import Row, check_domains
+from foundry_v2.run_bundle import RunBundleWriter, RunEnvironment, RunMeta, TrialSplit
 from foundry_v2.runner import DriverCall, DriverDecision, PolicyDriver, chat_tools, run_episode, summarize_episodes
-from foundry_v2.spec_pack import load_spec_pack
-from foundry_v2.task_spec import check_static
+from foundry_v2.task_spec import LoadedTaskDataset, check_static, load_task_dataset
 from foundry_v2.task_spec.blueprint import TaskBlueprint, compile_blueprint, effective_seed_path
-from foundry_v2.task_spec.replay import run_witness
+from foundry_v2.task_spec.replay import effective_workspace_path, run_witness
 from foundry_v2.types import JSONValue, ToolSpec, canonical_json_bytes, is_json_object
 
 _TOOL_START = re.compile(r"<tool_call\s*>\s*")
@@ -48,7 +40,6 @@ _DECODER = json.JSONDecoder()
 
 
 def parse_reply(text: str, *, turn: int, prompt_tokens: int = 0, completion_tokens: int = 0) -> DriverDecision:
-    # Incomplete or malformed calls are scored as a malformed final reply.
     final = DriverDecision(final_text=text.strip(), prompt_tokens=prompt_tokens, completion_tokens=completion_tokens)
     calls: list[DriverCall] = []
     content = []
@@ -129,33 +120,30 @@ class LocalQwenDriver(PolicyDriver):
         pass
 
 
-def _clinic_episodes(driver: PolicyDriver, work_dir: Path) -> Iterator[EpisodeRecord]:
-    seed = work_dir / "seed.db"
-    seed_clinic_db(seed)
-    policy = build_clinic_spec_pack().policy_text()
+def _clinic_episodes(loaded: LoadedEnvironment, driver: PolicyDriver, work_dir: Path) -> Iterator[EpisodeRecord]:
+    policy = loaded.spec_pack.policy_text()
     for index, task in enumerate(build_clinic_suite()):
         final = work_dir / f"{index}.db"
-        yield run_episode(env=ClinicOpsEnvironment(seed, final), write_tools=WRITE_TOOLS, task=task, driver=driver,
-                          seed_db=seed, final_db=final, primary_keys=PRIMARY_KEYS, policy_doc=policy)
+        yield run_episode(env=loaded.env_factory(final), write_tools=loaded.write_tools, task=task, driver=driver,
+                          seed_db=loaded.seed_db, final_db=final, primary_keys=loaded.primary_keys, policy_doc=policy)
 
 
-def _load_tasks(tasks_path: Path, bundle_paths: Sequence[Path],
-                split: str) -> tuple[list[TaskBlueprint], dict[str, LoadedEnvironment]]:
-    indexed = task_index(read_jsonl(tasks_path))
+def _load_tasks(taskset_dir: Path, bundle_paths: Sequence[Path],
+                split: str) -> tuple[LoadedTaskDataset, list[TaskBlueprint], dict[str, LoadedEnvironment]]:
+    dataset = load_task_dataset(taskset_dir)
     bundles: dict[str, LoadedEnvironment] = {}
     for path in bundle_paths:
-        domain = load_spec_pack(path / "spec_pack.json").domain_id
+        bundle = load_env_package(path)
+        domain = bundle.spec_pack.domain_id
         check_domains((domain,), (domain,))
         if domain in bundles:
             raise ValueError(f"duplicate bundle for domain {domain}")
-        bundle = load_env_package(path)
-        check_domains((bundle.spec_pack.domain_id,), (domain,))
         bundles[domain] = bundle
-    tasks = [read_blueprint(row) for row in indexed.values() if row.get("split", "train") == split]
+    tasks = [bp for bp in dataset.blueprints if bp.split == split]
     if not tasks:
-        raise ValueError(f"{tasks_path} has no tasks in split {split}")
+        raise ValueError(f"{taskset_dir} has no tasks in split {split}")
     check_domains((task.domain_id for task in tasks), bundles)
-    return tasks, bundles
+    return dataset, tasks, bundles
 
 
 def _generated_episodes(tasks: Sequence[TaskBlueprint], bundles: dict[str, LoadedEnvironment],
@@ -178,9 +166,8 @@ def _load_driver(args: argparse.Namespace) -> LocalQwenDriver:
     torch = import_module("torch")
     transformers = import_module("transformers")
     device = "cuda" if torch.cuda.is_available() else "cpu"
-    dtype = torch.float32
-    if device == "cuda":
-        dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+    dtype = torch.bfloat16 if device == "cuda" and torch.cuda.is_bf16_supported() else (
+        torch.float16 if device == "cuda" else torch.float32)
     tokenizer = transformers.AutoTokenizer.from_pretrained(args.base_model, use_fast=True)
     try:
         model = transformers.AutoModelForCausalLM.from_pretrained(args.base_model, dtype=dtype).to(device)
@@ -194,13 +181,23 @@ def _load_driver(args: argparse.Namespace) -> LocalQwenDriver:
     return LocalQwenDriver(tokenizer, model, model_id=args.base_model, max_turns=args.max_turns, max_tokens=args.max_tokens)
 
 
+def _adapter_digest(adapter: Path | None) -> str | None:
+    if adapter is None:
+        return None
+    weights = adapter / "adapter_model.safetensors"
+    if not weights.is_file():
+        weights = adapter / "adapter_model.bin"
+    with weights.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--clinic", action="store_true", help="Evaluate the frozen clinic_ops suite.")
-    mode.add_argument("--tasks", type=Path, help="Evaluate tasks from a generated tasks.jsonl.")
-    parser.add_argument("--bundle", type=Path, action="append", default=[], help="Bundle for a generated task domain.")
-    parser.add_argument("--split", choices=("train", "dev_holdout"), help="Generated task split. Defaults to dev_holdout.")
+    mode.add_argument("--tasks", type=Path, help="Evaluate tasks from a canonical TaskDataset directory.")
+    parser.add_argument("--bundle", type=Path, action="append", default=[], help="EnvPackage for a task domain.")
+    parser.add_argument("--split", choices=("train", "dev_holdout"), help="TaskDataset split. Defaults to dev_holdout.")
     parser.add_argument("--base-model", "--model", default=QWEN_MODEL)
     parser.add_argument("--adapter", type=Path, help="PEFT adapter directory.")
     parser.add_argument("--max-turns", type=int, default=12)
@@ -214,40 +211,48 @@ def main(argv: Sequence[str] | None = None) -> int:
     if min(args.max_turns, args.max_tokens) < 1:
         parser.error("--max-turns and --max-tokens must be positive")
 
-    metadata: Row = {
-        "base_model": args.base_model, "adapter": str(args.adapter.resolve()) if args.adapter is not None else None,
-        "max_turns": args.max_turns, "max_tokens": args.max_tokens, "do_sample": False,
-    }
-    evaluate: Callable[[PolicyDriver, Path], Iterator[EpisodeRecord]]
-    if args.clinic:
-        metadata.update(mode="clinic", freeze=verify_freeze_manifest(_REPO_ROOT / "benchmarks" / "clinic_ops"))
-        evaluate = _clinic_episodes
-    else:
-        split = args.split or "dev_holdout"
-        tasks, bundles = _load_tasks(args.tasks, args.bundle, split)
-        metadata.update(mode="tasks", split=split, tasks=str(args.tasks.resolve()),
-                        bundles=[str(path.resolve()) for path in args.bundle])
-        evaluate = partial(_generated_episodes, tasks, bundles)
-    if args.adapter is not None:
-        weights = args.adapter / "adapter_model.safetensors"
-        if not weights.is_file():
-            weights = args.adapter / "adapter_model.bin"
-        with weights.open("rb") as stream:
-            metadata["adapter_sha256"] = hashlib.file_digest(stream, "sha256").hexdigest()
-
+    adapter_sha = _adapter_digest(args.adapter)
+    adapter_str = str(args.adapter.resolve()) if args.adapter is not None else None
     driver = _load_driver(args)
+    records: list[EpisodeRecord] = []
     with TemporaryDirectory(prefix="foundry-local-qwen-") as temp:
-        records = list(evaluate(driver, Path(temp)))
+        tmp = Path(temp)
+        if args.clinic:
+            bench = _REPO_ROOT / "benchmarks" / "clinic_ops"
+            loaded = load_clinic_env_package(bench, seed_db=tmp / "clinic_seed.db")
+            env_digest, seed_digest = loaded.verify_bundle(), file_sha256(loaded.seed_db)
+            meta = RunMeta("eval", args.base_model, "local-qwen", args.max_turns, "sealed_ood", "clinic_ops_frozen",
+                           clinic_taskset_digest(bench),
+                           {loaded.spec_pack.domain_id: RunEnvironment(env_digest, seed_digest, "sealed_ood_eval")},
+                           adapter=adapter_str, adapter_sha256=adapter_sha, do_sample=False, max_tokens=args.max_tokens)
+            writer = RunBundleWriter(args.out, meta)
+            for rec in _clinic_episodes(loaded, driver, tmp):
+                writer.append_episode(rec, split="sealed_ood", env_digest=env_digest, seed_digest=seed_digest)
+                records.append(rec)
+        else:
+            split: TrialSplit = cast(TrialSplit, args.split or "dev_holdout")
+            dataset, tasks, bundles = _load_tasks(args.tasks, args.bundle, split)
+            envs = {
+                dom: RunEnvironment(ref.env_digest, ref.seed_digest, bundles[dom].policy_role, ref.workspace_digest)
+                for dom, ref in dataset.meta.environments.items()
+            }
+            meta = RunMeta("eval", args.base_model, "local-qwen", args.max_turns, split, "task_dataset",
+                           dataset.digest, envs, adapter=adapter_str, adapter_sha256=adapter_sha,
+                           do_sample=False, max_tokens=args.max_tokens)
+            writer = RunBundleWriter(args.out, meta)
+            for bp, rec in zip(tasks, _generated_episodes(tasks, bundles, driver, tmp), strict=True):
+                bundle = bundles[bp.domain_id]
+                seed = effective_seed_path(bp, bundle)
+                ws = effective_workspace_path(seed, bundle)
+                writer.append_episode(rec, split=split, env_digest=bundle.verify_bundle(),
+                                      seed_digest=file_sha256(seed),
+                                      workspace_digest=snapshot.workspace_digest(ws) if ws else None)
+                records.append(rec)
+        writer.seal()
+
     summary = summarize_episodes(records)
-    malformed = sum(1 for r in records if r.final_text and _TOOL_START.search(r.final_text))
-    summary["malformed_tool_tags"] = malformed
-    metadata["malformed_tool_tags"] = malformed
-    args.out.mkdir(parents=True, exist_ok=True)
-    with (args.out / "episodes.jsonl").open("w", encoding="utf-8") as stream:
-        for record in records:
-            stream.write(json.dumps(record.to_public_view(), ensure_ascii=False) + "\n")
-    for filename, data in (("summary.json", summary), ("eval_metadata.json", metadata)):
-        (args.out / filename).write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    summary["malformed_tool_tags"] = sum(1 for r in records if r.final_text and _TOOL_START.search(r.final_text))
+    (args.out / "summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
     print(json.dumps(summary, indent=2))
     return 0
 

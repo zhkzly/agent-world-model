@@ -1,6 +1,6 @@
 # Foundry V2 Milestones & Anti-Drift Ledger
 
-**Active Milestone**: `M2` *(Pending M2 Pre-Code Plan Audit)*  
+**Active Milestone**: `M3` *(Pending M3 Pre-Code Plan Audit)*  
 **Charter**: [`CHARTER.md`](CHARTER.md)  
 **Audit Rule (`C-12`)**: Every milestone requires BOTH an independent **Pre-Code Plan Audit (`PASS`)** before coding and a **Post-Code Delivery Audit (`PASS`)** before commit/closure.  
 **Clean-Break Rule (`C-10`, `NO-09`)**: Delete obsolete internal code/formats/wrappers outright with zero backward-compatibility shims; ONLY frozen `benchmarks/clinic_ops/` (`7df5e8c`) remains untouched.  
@@ -52,7 +52,7 @@
 
 ---
 
-### M2 — Artifact 2 (`TaskDataset` Swappable Sampler), Artifact 3 (`RunBundle`) & Deterministic `regrade` *(CPU-only)*
+### M2 — Artifact 2 (`TaskDataset` Swappable Sampler), Artifact 3 (`RunBundle`) & Deterministic `regrade` *(CPU-only, done)*
 - **Goal**:
   1. **Artifact 2 (`TaskDataset` + Swappable Sampler)**: replace legacy flat `tasks.jsonl` cleanly with `TaskDataset` (`dataset.toml`, `public/tasks.jsonl` vs `private/{setup,verifiers,solutions}.jsonl`), formalize a clean Task Sampler boundary so alternative sampling strategies plug in with zero downstream edits (`C-01`), DELETE `replay.py`'s non-strict `_looks_like_id` heuristic fallback, 3-way manifest sniffing (`audit_tasks.py`), versionless blueprint patches, and redundant packet-key stripping (`PRIVATE_FIELDS`), while **preserving** natural-language instruction anti-leak checks (`LEAK` / prompt clean verification).
   2. **Artifact 3 (`RunBundle`) & Typed `FailureCode`s**: unify all episode producers (`eval`, `teacher`, `grpo rollouts`, `rsi dev`) onto one self-describing `RunBundle` (`run.toml` + `trials.jsonl` with `reward_valid`, provenance digests, persisted `ledger`), add typed `FailureCode`s directly on `verifier.py` (while keeping `clinic_ops/suite.py`'s imported `TaskSpec` and `require_*` signatures 100% compatible with zero edits to `benchmarks/clinic_ops/`), and DELETE all 3 copies of English-reason substring matching.
@@ -66,8 +66,8 @@
   4. `foundry run regrade` reproduces exact `reward`/`axes` on matching digests (for both `TaskDataset` and `clinic_ops`), preserves `abstain` (`reward_valid=False`), and fails closed when `env_digest` or `seed_digest` is tampered with.
   5. All callers across `src/`, `scripts/`, `experiments/`, `tests/` pass `make verify` with zero legacy `tasks.jsonl`/`episodes.jsonl` shims.
   6. Both M2 **Pre-Code Plan Audit** and **Post-Code Delivery Audit** issue `PASS`.
-- **Plan Audit Verdict**: *Not Started*
-- **Delivery Audit Verdict**: *Not Started*
+- **Plan Audit Verdict**: `PASS` (2026-12-06, `M2 Round-2 Pre-Code Plan Auditor` — Rev 2)
+- **Delivery Audit Verdict**: `PASS` (2026-12-06, `M2 Round-3 Final Delivery Auditor`)
 
 ---
 

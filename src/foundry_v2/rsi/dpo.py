@@ -16,10 +16,9 @@ from typing import Any, cast
 
 from foundry_v2.rsi import diagnose
 from foundry_v2.rsi.dataset import encode_chat, episode_to_chat_messages, prepare_chat_messages
-from foundry_v2.rsi.diagnose import Row, TaskManifest
+from foundry_v2.rsi.diagnose import EpisodeStream, Row, TaskManifest, episode_view, iter_episodes
 from foundry_v2.runner import chat_tools
 from foundry_v2.types import canonical_json_bytes
-from foundry_v2.verifier import parse_neutral_output
 
 _FAILURE_PRIORITY: dict[str, int] = {
     "forbidden_write_on_refusal": 0, "blind_retry_after_drop": 1, "over_refusal_at_boundary": 2,
@@ -92,13 +91,19 @@ def encode_post_prefix_chat(messages: list[Row], tools: list[Row], tokenizer: An
     return ids, labels
 def _episode_valid(ep: Row, task: Row, disposition: str, reward: float) -> bool:
     expected = {k: task[k] for k in ("bundle_digest", "seed_digest", "reset_start", "fault_rules", "reset_observation") if k in task}
-    if (ep["disposition"] != disposition or ep["reward"] != reward or ep["tool_parse_errors"] != 0 or
-            any(k in ep and json.dumps(ep[k], sort_keys=True) != json.dumps(v, sort_keys=True) for k, v in expected.items())):
+    if (ep["disposition"] != disposition or ep["reward"] != reward or ep["tool_parse_errors"] != 0
+            or ("reward_valid" in ep and ep["reward_valid"] is not (disposition != "abstain"))
+            or any(k in ep and json.dumps(ep[k], sort_keys=True) != json.dumps(v, sort_keys=True) for k, v in expected.items())):
         return False
+    if isinstance(prov := ep.get("provenance"), dict):
+        for pkey, tkey in (("env_digest", "bundle_digest"), ("seed_digest", "seed_digest"),
+                           ("workspace_digest", "effective_workspace_digest")):
+            if tkey in task and prov.get(pkey) != task[tkey]:
+                return False
     reset, obs = task.get("reset_start"), ep.get("reset_observation")
     return not (isinstance(reset, dict) and "clock_utc" in reset and (not isinstance(obs, dict) or obs.get("clock_utc") != reset["clock_utc"]))
 def build_contrastive_dpo_pairs(
-    chosen_episodes: Iterable[Row], rejected_episodes: Iterable[Row], tasks_by_id: TaskManifest, *,
+    chosen_episodes: EpisodeStream, rejected_episodes: EpisodeStream, tasks_by_id: TaskManifest, *,
     out_path: Path, allowed_domains: Iterable[str], token_counter: Any, max_seq_tokens: int = 4608,
     max_rejected_turns_after_div: int = 2, max_pairs_per_task: int = 2, max_pairs_by_bucket: Mapping[str, int] | None = None,
 ) -> tuple[list[Row], Row]:
@@ -107,24 +112,26 @@ def build_contrastive_dpo_pairs(
     train_tasks = {k: t for k, t in tasks.items() if t.get("split", "train") == "train" and k[0] in allowed}
     chosen_by_id: dict[tuple[Any, ...], tuple[Row, Row]] = {}
     with_chosen, with_rejected, with_valid = set[tuple[str, str]](), set[tuple[str, str]](), set[tuple[str, str]]()
-    for ep in chosen_episodes:
+    for record in iter_episodes(chosen_episodes):
+        ep = episode_view(record)
         key, task = diagnose.require_task(ep, tasks, allowed, "train")
         if _episode_valid(ep, task, "verified_success", 1.0):
             chosen_by_id.setdefault((*key, canonical_json_bytes(ep["reset_observation"]), ep["system_prompt"], ep["instruction"]), (ep, task))
             with_chosen.add(key)
     cands: dict[tuple[str, str], list[tuple[int, str, Row, Row, Row]]] = defaultdict(list)
-    for ep in rejected_episodes:
+    for record in iter_episodes(rejected_episodes):
+        ep = episode_view(record)
         key, task = diagnose.require_task(ep, tasks, allowed, "train")
         if not _episode_valid(ep, task, "verified_failure", 0.0):
             continue
         hit = chosen_by_id.get((*key, canonical_json_bytes(ep["reset_observation"]), ep["system_prompt"], ep["instruction"]))
         if hit is not None and ep.get("tool_specs") == hit[0].get("tool_specs"):
             with_rejected.add(key)
-            reasons = " ".join((ep.get("axes") or {}).get("reasons", ())).casefold()
-            refused = task["bucket"] != "m2_must_refuse" and (parse_neutral_output(ep.get("final_text"))[0] or {}).get("status") == "refused"
-            fmode = ("forbidden_write_on_refusal" if "forbidden write" in reasons else
-                     "blind_retry_after_drop" if "blind retry" in reasons or "duplicate write" in reasons else
-                     "over_refusal_at_boundary" if refused else str(diagnose._primary_failure(ep, task)))
+            codes = frozenset((ep.get("axes") or {}).get("failure_codes", ()))
+            fmode = ("forbidden_write_on_refusal" if codes & {"forbidden_write_on_refusal", "forbidden_write_attempted"} else
+                     "blind_retry_after_drop" if codes & {"blind_retry_after_drop", "duplicate_write_after_drop", "changed_retry_operands"} else
+                     "over_refusal_at_boundary" if "unexpected_refusal" in codes else
+                     str(diagnose.classify_failure(ep, task)))
             cands[key].append((_FAILURE_PRIORITY.get(fmode, 99), fmode, hit[0], ep, task))
     pairs: list[Row] = []
     dropped = 0

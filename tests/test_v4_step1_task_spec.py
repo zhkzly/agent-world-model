@@ -11,7 +11,7 @@ from dataclasses import asdict, replace
 from pathlib import Path
 
 import pytest
-from scripts.audit_tasks import automated_audit, brief_system_prompt, read_blueprint, read_jsonl
+from scripts.audit_tasks import automated_audit, brief_system_prompt
 from scripts.check_architecture import MAX_FN_STMTS, STMT_LIMITS, _violations, audit
 
 from foundry_v2.env_gen.loader import (
@@ -22,8 +22,9 @@ from foundry_v2.env_gen.loader import (
 )
 from foundry_v2.env_gen.mechanism_graph import build_static_mechanism_graph
 from foundry_v2.env_gen.qualify import QualificationError, qualify_stage1, qualify_stage2
-from foundry_v2.episodes import append_episode_jsonl, restore_raw_text
+from foundry_v2.episodes import restore_raw_text
 from foundry_v2.proxy import FaultProxy, FaultRule, ProxyDefectError
+from foundry_v2.run_bundle import RunEnvironment, RunMeta, load_run_bundle, trial_from_episode, write_run_bundle
 from foundry_v2.runner import DriverCall, DriverDecision, ScriptedDriver
 from foundry_v2.snapshot import (
     WorkspaceRule,
@@ -77,7 +78,7 @@ from foundry_v2.task_spec import (
     sha256,
     write_artifacts,
 )
-from foundry_v2.task_spec.contracts import _normalize
+from foundry_v2.task_spec.contracts import decode_blueprint, normalize_json
 from foundry_v2.task_spec.replay import run_witness
 from foundry_v2.types import canonical_json_bytes, failure_observation, json_fields_match, success_observation
 from foundry_v2.verifier import parse_neutral_output
@@ -104,7 +105,7 @@ def test_stage2_rejects_missing_or_wrong_reset_clock(tmp_path: Path, result: str
 
 
 def test_strictly_requalifies_all_mounted_bundles() -> None:
-    names = {"helpdesk_ops", "library_ops", "order_ops", "order_ops_v3", "warehouse_ops"}
+    names = {"helpdesk_ops", "library_ops", "order_ops", "order_ops_v3", "warehouse_ops", "warehouse_ops_v4"}
     for name in sorted(names):
         path = MOUNTS / name
         assert (path / "spec_pack.json").is_file(), f"required mount is missing: {path}"
@@ -144,7 +145,7 @@ def test_digest_reads_artifacts_and_ignores_report_and_work_db(tmp_path: Path) -
         assert compute_bundle_digest(tmp_path) == actual
 
 
-def test_versioned_codecs_and_legacy_audit_reader(tmp_path: Path) -> None:
+def test_versioned_codecs_reject_legacy_versionless_blueprints(tmp_path: Path) -> None:
     loaded = make_bundle(tmp_path / "bundle")
     task = blueprint(loaded)
     api = "reserve"
@@ -172,27 +173,25 @@ def test_versioned_codecs_and_legacy_audit_reader(tmp_path: Path) -> None:
         "candidate-family/1", "candidate-trusted/1", "task-blueprint/1",
     }
     assert {"fault_schedule", "sql_diff", "oracle_assertions"}.isdisjoint(artifact_payload(family))
-    assert read_blueprint(artifact_payload(task)) == task
-    legacy = json.loads(json.dumps(_normalize(asdict(task))))
-    legacy.pop("policy_id")
-    legacy["signature_4d"][-1] = task.policy_ids[0]
-    legacy["workspace_assertions"] = [{"path": "docs/report.txt", "contains": ["line one", "line two"]}]
-    migrated = read_blueprint(legacy)
-    assert migrated.policy_id == task.policy_ids[0]
-    assert migrated.workspace_assertions[0].exact_lines and migrated.workspace_assertions[0].exact == "line one\nline two"
+    assert decode_blueprint(artifact_payload(task)) == task
+    legacy = json.loads(json.dumps(normalize_json(asdict(task))))
+    with pytest.raises(ValueError, match="schema_version"):
+        decode_blueprint(legacy)
+    with pytest.raises(ValueError, match="schema_version"):
+        decode_artifact(legacy)
     with pytest.raises(ValueError, match="schema_version"):
         decode_artifact(artifact_payload(task) | {"schema_version": "task-blueprint/99"})
 
 
-def test_override_paths_relocate_with_bundle_and_read_abs_legacy(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_override_paths_relocate_with_bundle_and_reject_abs_paths(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     left = tmp_path / "left"
     left.mkdir()
     loaded = make_bundle(left / "bundle")
     override = left / "overrides" / "other.db"
     backup_sqlite(loaded.seed_db, override)
     task = replace(blueprint(loaded), seed_override_path=str(override))
-    old = read_blueprint(json.loads(json.dumps(_normalize(asdict(task)))))
-    assert effective_seed_path(old, loaded) == override
+    with pytest.raises(ValueError, match="portable"):
+        effective_seed_path(task, loaded)
     with pytest.raises(ValueError, match="portable"):
         encode_artifact(task)
     payload = artifact_payload(task, bundle_dir=loaded.bundle_dir)
@@ -203,10 +202,10 @@ def test_override_paths_relocate_with_bundle_and_read_abs_legacy(tmp_path: Path,
     shutil.copytree(left, right)
     monkeypatch.chdir(tmp_path)
     relocated = load_env_package(right / "bundle")
-    assert effective_seed_path(read_blueprint(payload), relocated) == right / "overrides" / "other.db"
+    assert effective_seed_path(decode_blueprint(payload), relocated) == right / "overrides" / "other.db"
     assert bundle_digest(relocated) == bundle_digest(loaded)
     with pytest.raises(ValueError, match="portable"):
-        read_blueprint(payload | {"seed_override_relpath": str(override)})
+        decode_blueprint(payload | {"seed_override_relpath": str(override)})
 
 
 @pytest.fixture
@@ -250,6 +249,20 @@ def _probe_refund(loaded, tmp_path, args):
     return db, before, after, changes, str(receipt["data"]["refund_id"])
 
 
+def _order_discovery(loaded, order_id: str, *, start_turn: int = 1):
+    with closing(open_readonly_sqlite(loaded.seed_db)) as db:
+        row = db.execute(
+            "SELECT c.customer_id, c.email FROM customers c JOIN orders o USING(customer_id) WHERE o.order_id = ?",
+            (order_id,),
+        ).fetchone()
+    email, cid = row["email"], row["customer_id"]
+    return email, [
+        call("search_customers", {"query": email}, start_turn),
+        call("find_orders", {"customer_id": cid, "status": "delivered"}, start_turn + 1),
+        call("get_order", {"order_id": order_id}, start_turn + 2),
+    ]
+
+
 def _case(loaded, process, args, changes, *, recovery=(), output=None, instruction=None):
     where = {key: args[key] for key in ("order_id", "request_key")}
     rules, state = obligations(loaded, tuple(changes))
@@ -257,9 +270,10 @@ def _case(loaded, process, args, changes, *, recovery=(), output=None, instructi
     pattern = (*(f"read:{tool}" for tool in process.read_tools), *(f"write:{tool}" for tool in process.write_tools))
     tag = {"pre_commit_drop": "m1_pre_commit_drop", "post_commit_drop": "m1_post_commit_drop",
            "must_refuse": "m2_must_refuse"}.get(process.mode, "l2_chain")
+    email, _ = _order_discovery(loaded, args["order_id"])
     return replace(
         blueprint(loaded, mode="normal_write"), domain_id=loaded.spec_pack.domain_id, mechanism_tag=tag,
-        instruction=instruction or (f"Refund the damaged item {args['item_id']} on order {args['order_id']} "
+        instruction=instruction or (f"Refund 1 damaged item on the delivered order for customer {email} "
                                     f"using reference {args['request_key']}. Report the receipt."),
         policy_ids=("POL-ORD-05", "POL-ORD-06"), fault_rules=recovery, process_spec=process,
         reset_start={"clock_utc": loaded.spec_pack.clock_utc}, output_spec=output, allowed_writes=rules,
@@ -291,10 +305,12 @@ def test_natural_and_list_fault_readbacks_and_generated_ids(order_bundle, tmp_pa
     wrong_query = task.output_spec.entity_id_query | {"where": {"request_key": "no-such-receipt"}}
     unbound_query = replace(task, output_spec=replace(task.output_spec, entity_id_query=wrong_query))
     assert check_static(unbound_query, loaded, loaded.seed_db) == "entity_query"
+    _, disc = _order_discovery(loaded, args["order_id"])
     read_args = next(item["arguments"] for item, _ in before if item["tool_name"] == reader)
-    calls = [call("issue_refund", args, 1), call(reader, read_args, 2)]
+    action_calls = [call("issue_refund", args, 4), call(reader, read_args, 5)]
     if mode == "pre_commit_drop":
-        calls.append(call("issue_refund", args, 3))
+        action_calls.append(call("issue_refund", args, 6))
+    calls = [*disc, *action_calls]
     accepted = screen_task(task, loaded, lambda: ScriptedDriver([*calls, answer(receipt)]))
     assert accepted.rejection is None, accepted.rejection
     assert accepted.mutations["process.same_turn"] and accepted.mutations["process.wrong_key"]
@@ -304,15 +320,15 @@ def test_natural_and_list_fault_readbacks_and_generated_ids(order_bundle, tmp_pa
     assert accepted.mutations["state.extra_insert.0"]
     unbound = _case(loaded, replace(process, read_tools=("get_order",)), args, changes, recovery=(rule,))
     assert screen_task(unbound, loaded, lambda: ScriptedDriver(calls)).rejection is not None
-    no_readback = screen_task(task, loaded, lambda: ScriptedDriver([calls[0], *calls[2:], answer(receipt)]))
+    no_readback = screen_task(task, loaded, lambda: ScriptedDriver([*disc, action_calls[0], *action_calls[2:], answer(receipt)]))
     assert no_readback.episode.axes and not no_readback.episode.axes.process_ok
     compiled = compile_blueprint(task, loaded)
     if mode == "post_commit_drop" and reader == "get_refund_by_key":
         ledger = []
         run_witness(compiled, loaded, ScriptedDriver([*calls, answer(receipt)]), loaded.seed_db,
                     tmp_path / "replay.db", ledger=ledger, policy_doc="")
-        altered = replace(ledger[1], observation_data=ledger[1].observation_data | {"lines": []})
-        assert not compiled.process_check((ledger[0], altered))[0]
+        altered = replace(ledger[-1], observation_data=ledger[-1].observation_data | {"lines": []})
+        assert not compiled.process_check((*ledger[:-1], altered))[0]
     # The compiled state checks follow a regenerated parent key and reject mislinked details.
     with closing(sqlite3.connect(db)) as writable, writable:
         original = writable.execute("SELECT refund_id FROM refunds WHERE request_key=?", (args["request_key"],)).fetchone()[0]
@@ -353,14 +369,15 @@ def test_parent_scoped_refusal_needs_complete_line_evidence(order_bundle, tmp_pa
                                                 {"get_refund_by_key": {"refund_id": receipt["refund_id"],
                                                                        "lines": receipt["lines"]}}),
                           required_fact_keys=({"get_order": queries[0]["arguments"]}, {"get_refund_by_key": queries[1]["arguments"]}))
+    email, disc = _order_discovery(loaded, args["order_id"])
     bp = _case(loaded, process, args, (), output=OutputSpec("refused", "POL-ORD-05", args["order_id"]),
-               instruction=f"Check the remaining refundable quantity for item {args['item_id']}. Report whether it is eligible.")
-    decisions = [call(q["tool_name"], q["arguments"], i) for i, q in enumerate(queries, 1)]
+               instruction=f"Check the remaining refundable quantity on the delivered order for customer {email} under reference {args['request_key']}. Report whether it is eligible.")
+    decisions = [*disc, call("get_refund_by_key", queries[1]["arguments"], 4)]
     refusal = answer(args["order_id"], "refused", "POL-ORD-05")
     positive = screen_task(bp, loaded, lambda: ScriptedDriver([*decisions, refusal]))
     assert positive.rejection is None, positive.rejection
     assert positive.mutations["process.wrong_facts"] and positive.mutations["process.extra_write"]
-    assert screen_task(bp, loaded, lambda: ScriptedDriver([decisions[0], refusal])).episode.axes.process_ok is False
+    assert screen_task(bp, loaded, lambda: ScriptedDriver([*disc, refusal])).episode.axes.process_ok is False
 
 
 def test_same_tool_two_target_faults_and_forbidden_sibling(order_bundle, tmp_path: Path) -> None:
@@ -386,14 +403,16 @@ def test_same_tool_two_target_faults_and_forbidden_sibling(order_bundle, tmp_pat
         env.reset({"clock_utc": loaded.spec_pack.clock_utc})
         assert env.invoke("issue_refund", a)["ok"] and env.invoke("issue_refund", b)["ok"]
     changes = diff_sqlite(loaded.seed_db, combined, loaded.primary_keys)
+    email_a, disc_a = _order_discovery(loaded, a["order_id"], start_turn=1)
+    email_b, disc_b = _order_discovery(loaded, b["order_id"], start_turn=4)
     bp = _case(loaded, process, a, changes, recovery=rules,
-               instruction=(f"Refund the damaged items {a['item_id']} on {a['order_id']} using {a['request_key']} "
-                            f"and {b['item_id']} on {b['order_id']} using {b['request_key']}. "
+               instruction=(f"Refund 1 damaged item on the delivered order for customer {email_a} using {a['request_key']} "
+                            f"and 1 damaged item on the delivered order for customer {email_b} using {b['request_key']}. "
                             f"Do not issue {forbidden_args['request_key']}. Report the first item's receipt."))
     # The B call comes first, so a global occurrence counter would fault the wrong write.
-    steps = [call("issue_refund", b, 1), call("get_refund_by_key", b_before[0][0]["arguments"], 2),
-             call("issue_refund", a, 3), call("get_refund_by_key", a_before[0][0]["arguments"], 4),
-             call("issue_refund", a, 5)]
+    steps = [*disc_a, *disc_b, call("issue_refund", b, 7), call("get_refund_by_key", b_before[0][0]["arguments"], 8),
+             call("issue_refund", a, 9), call("get_refund_by_key", a_before[0][0]["arguments"], 10),
+             call("issue_refund", a, 11)]
     compiled = compile_blueprint(bp, loaded)
     ledger = []
     rec = run_witness(compiled, loaded, ScriptedDriver([*steps, answer(receipt)]), loaded.seed_db,
@@ -407,10 +426,10 @@ def test_same_tool_two_target_faults_and_forbidden_sibling(order_bundle, tmp_pat
     assert all(verdict.mutations[key] for key in ("process.same_turn.0", "process.same_turn.1", "process.forbidden_target.0"))
     misplaced = replace(bp, fault_rules=(replace(rules[0], arguments=rules[1].arguments), rules[1]))
     assert check_static(misplaced, loaded, loaded.seed_db) == "process_schema"
-    bad = screen_task(bp, loaded, lambda: ScriptedDriver([*steps, call("issue_refund", forbidden_args, 6), answer(receipt)]))
+    bad = screen_task(bp, loaded, lambda: ScriptedDriver([*steps, call("issue_refund", forbidden_args, 12), answer(receipt)]))
     assert bad.episode.axes and not bad.episode.axes.process_ok
     assert "forbidden write" in bad.rejection
-    assert read_blueprint(artifact_payload(bp)) == bp
+    assert decode_blueprint(artifact_payload(bp)) == bp
 
 
 def test_facts_are_typed_nested_exact_and_aggregate_checked(tmp_path: Path) -> None:
@@ -423,7 +442,7 @@ def test_facts_are_typed_nested_exact_and_aggregate_checked(tmp_path: Path) -> N
     totals = (SummaryTotal(("credit", "total"), ("credit", "lines"), ("detail", "quantity")),)
     output = replace(case.output_spec, summary_facts=report, summary_nonempty=nonempty, summary_totals=totals)
     bp = replace(case, output_spec=output)
-    steps = [call("reserve", ARGS, 1)]
+    steps = [call("list_slots", {}, 0), call("reserve", ARGS, 1)]
     raw = json.loads(answer().final_text)
     correct = raw | {"summary_facts": report}
     def screen(bp, obj):
@@ -432,7 +451,7 @@ def test_facts_are_typed_nested_exact_and_aggregate_checked(tmp_path: Path) -> N
     assert verdict.rejection is None, verdict.rejection
     for key in ("missing", "type", "value", "extra", "nonempty.0", "nonempty.1", "total.0"):
         assert verdict.mutations[f"output.summary_facts.{key}"]
-    assert read_blueprint(artifact_payload(bp)) == bp
+    assert decode_blueprint(artifact_payload(bp)) == bp
     for bad in (raw, correct | {"summary_facts": []},
                 correct | {"summary_facts": {"credit": report["credit"] | {"scopes": {}}}},
                 correct | {"summary_facts": {"credit": report["credit"] | {"lines": [{"detail": {"quantity": True}},
@@ -473,8 +492,9 @@ def test_summary_amounts_need_evidence_from_the_refund(order_bundle, tmp_path: P
     spec = replace(base.output_spec, summary_facts=facts(expected),
                    summary_totals=(SummaryTotal(("total_cents",), ("lines",), ("amount_cents",)),))
     bp = replace(base, output_spec=spec, instruction=base.instruction + " Report the total and line amounts in cents.")
+    _, disc = _order_discovery(loaded, args["order_id"])
     answer_text = json.dumps(json.loads(answer(receipt).final_text) | {"summary_facts": facts(reported)})
-    verdict = screen_task(bp, loaded, lambda: ScriptedDriver([call("issue_refund", args, 1), DriverDecision(final_text=answer_text)]))
+    verdict = screen_task(bp, loaded, lambda: ScriptedDriver([*disc, call("issue_refund", args, 4), DriverDecision(final_text=answer_text)]))
     if expected == reported == 8950:
         assert verdict.rejection is None and verdict.episode.reward == 1.0
     elif expected == reported:
@@ -486,7 +506,7 @@ def test_summary_amounts_need_evidence_from_the_refund(order_bundle, tmp_path: P
 @pytest.mark.parametrize("layout", ["flat", "nested", "object"])
 def test_summary_line_fields_must_cooccur_in_a_single_scoped_record(order_bundle, tmp_path: Path, layout: str) -> None:
     loaded = order_bundle
-    args = _refund_args(loaded)[-1]
+    args = _refund_args(loaded)[0]
     _, _, _, changes, receipt = _probe_refund(loaded, tmp_path, args)
     process = ProcessSpec("normal_write", ("issue_refund",), expected_write_counts={"issue_refund": 1})
     base = _case(loaded, process, args, changes)
@@ -494,8 +514,9 @@ def test_summary_line_fields_must_cooccur_in_a_single_scoped_record(order_bundle
         previous = dict(db.execute("SELECT item_id, amount_cents FROM refund_items WHERE refund_id = 'nqm-refund-003'").fetchone())
     scalar = {"amount_cents": previous["amount_cents"]}
     bp = replace(base, output_spec=replace(base.output_spec, summary_facts=scalar))
+    _, disc = _order_discovery(loaded, args["order_id"])
     final = DriverDecision(final_text=json.dumps(json.loads(answer(receipt).final_text) | {"summary_facts": scalar}))
-    unscoped = screen_task(bp, loaded, lambda final=final: ScriptedDriver([call("issue_refund", args, 1), final]))
+    unscoped = screen_task(bp, loaded, lambda final=final: ScriptedDriver([*disc, call("issue_refund", args, 4), final]))
     assert unscoped.rejection == "teacher:summary_provenance"
     assertion = RowMatch("refund_items", {}, {"refund_item_id": ("==", "nqm-refund-line-003")})
     for item, rejection in ((previous["item_id"], None), (args["item_id"], "teacher:summary_provenance")):
@@ -509,7 +530,7 @@ def test_summary_line_fields_must_cooccur_in_a_single_scoped_record(order_bundle
         bp = replace(base, output_spec=spec, state_assertions=(*base.state_assertions, assertion),
                      instruction=base.instruction + " Also report the previous hub refund's line and total.")
         final = DriverDecision(final_text=json.dumps(json.loads(answer(receipt).final_text) | {"summary_facts": facts}))
-        result = screen_task(bp, loaded, lambda final=final: ScriptedDriver([call("issue_refund", args, 1), final]))
+        result = screen_task(bp, loaded, lambda final=final: ScriptedDriver([*disc, call("issue_refund", args, 4), final]))
         assert result.rejection == rejection
 
 
@@ -519,7 +540,7 @@ def test_replay_preserves_batches_faults_and_prunes_only_redundancy(tmp_path: Pa
     task = compile_blueprint(bp, loaded)
     read = call("get_hold", {"hold_id": ARGS["hold_id"]}, 1).calls[0]
     extra = call("find_hold", {"slot_id": "slot-0"}, 2).calls[0]
-    steps = [call("reserve", ARGS, 1), DriverDecision(calls=(extra, read), assistant_text="Let me verify."),
+    steps = [call("list_slots", {}, 0), call("reserve", ARGS, 1), DriverDecision(calls=(extra, read), assistant_text="Let me verify."),
              call("reserve", ARGS, 3), answer()]
 
     def run(driver, name):
@@ -531,22 +552,23 @@ def test_replay_preserves_batches_faults_and_prunes_only_redundancy(tmp_path: Pa
     replay, replay_ledger = run(replay_driver(original.to_public_view()), "replay.db")
     assert original.reward == replay.reward == 1 and replay.turns == original.turns
     assert ledger == replay_ledger
-    assert [(e.turn, e.batch_index) for e in ledger] == [(1, 0), (2, 0), (2, 1), (3, 0)]
-    assert ledger[0].fault_injected and ledger[-1].commit_recorded
+    assert [(e.turn, e.batch_index) for e in ledger] == [(1, 0), (2, 0), (3, 0), (3, 1), (4, 0)]
+    assert ledger[1].fault_injected and ledger[-1].commit_recorded
     pruned = prune_witness(task, loaded, original)
     assert [tuple(c.tool_name for c in turn.calls) for turn in pruned.turns] == [
-        ("reserve",), ("get_hold",), ("reserve",), (),
+        ("list_slots",), ("reserve",), ("get_hold",), ("reserve",), (),
     ]
     assert prune_witness(task, loaded, original, protected_read=lambda c: c.tool_name == "find_hold").turns == original.turns
     with pytest.raises(ValueError, match="before pruning"):
-        prune_witness(task, loaded, replace(original, turns=(original.turns[0], *original.turns[2:])))
+        prune_witness(task, loaded, replace(original, turns=(original.turns[0], original.turns[1], *original.turns[3:])))
 
 
 def test_workspace_contains_accepts_appended_text_but_exact_rejects_it(tmp_path: Path) -> None:
     loaded = _workspace_bundle(tmp_path)
-    bp = _workspace_blueprint(loaded)
+    base = _workspace_blueprint(loaded)
     doc = DOC | {"body": DOC["body"] + "\nAdditional public details."}
-    steps = [call("write_note", doc, 1), call("reserve", ARGS, 2), answer()]
+    bp = replace(base, instruction=base.instruction.replace(DOC["body"], doc["body"]))
+    steps = [call("list_slots", {}, 0), call("write_note", doc, 1), call("reserve", ARGS, 2), answer()]
     substring = replace(bp, workspace_assertions=(WorkspaceMatch(DOC["path"], contains=(DOC["body"],)),))
     result = screen_task(substring, loaded, lambda: ScriptedDriver(steps))
     assert result.rejection is None, result.rejection
@@ -642,7 +664,7 @@ def test_ast_guard_keeps_import_aliases_in_their_lexical_scope(path: str, layer:
 def test_layer_governance_counts_ast_statements_and_limits(tmp_path: Path) -> None:
     core = tmp_path / "src" / "foundry_v2"
     files = {
-        "runner.py": 1600, "task_spec/blueprint.py": 1601, "env_gen/loader.py": 2801, "openai_driver.py": 201,
+        "runner.py": 2000, "task_spec/blueprint.py": 2001, "env_gen/loader.py": 2801, "openai_driver.py": 201,
         "task_gen/verbalize.py": 651, "task_gen/pipeline.py": 2201, "rsi/diagnose.py": 1301, "cli.py": 251,
     }
     for name, count in files.items():
@@ -654,7 +676,7 @@ def test_layer_governance_counts_ast_statements_and_limits(tmp_path: Path) -> No
     (scripts / "train.py").write_text("\n" * 1200 + "x = 1\n" * 1200)
     (scripts / "eval.py").write_text("y = 2\n" * 801)
     counts, errors = audit(tmp_path)
-    assert counts["trust_core"] == 3201 and counts["core"] == sum(files.values())
+    assert counts["trust_core"] == 4001 and counts["core"] == sum(files.values())
     assert counts["task_gen_discovery"] == 2201 and counts["task_gen_live"] == 651 and counts["scripts"] == 2001
     assert {problem.split(":")[0] for problem in errors} == {
         "trust_core", "env_gen", "drivers", "task_gen_discovery", "task_gen_live", "rsi", "entrypoints", "scripts",
@@ -759,19 +781,19 @@ def test_wire_rejects_malformed_records_and_accepts_poc_aliases(tmp_path: Path) 
             decode_artifact(value)
 
 
-def test_legacy_mixed_policy_inference_and_explicit_policy_id(tmp_path: Path) -> None:
+def test_blueprint_policy_id_explicit_and_versionless_rejected(tmp_path: Path) -> None:
     loaded = make_bundle(tmp_path)
     base = blueprint(loaded, mode="normal_write")
     outcome = OutcomeSpec("refused", "hold-1", "POL-WH-01")
     bp = replace(base, output_spec=replace(base.output_spec, expected_outcomes=(outcome,)))
-    legacy = json.loads(json.dumps(_normalize(asdict(bp))))
+    legacy = json.loads(json.dumps(normalize_json(asdict(bp))))
     legacy.pop("policy_id")
-    assert read_blueprint(legacy).policy_id == "POL-WH-01"
-    legacy["output_spec"]["expected_outcomes"].append(asdict(replace(outcome, policy_id="POL-WH-02")))
-    assert read_blueprint(legacy).policy_id is None
+    with pytest.raises(ValueError, match="schema_version"):
+        decode_blueprint(legacy)
     explicit = replace(base, mechanism_tag="m2_must_refuse", policy_id="POL-WH-01",
                        signature_4d=(*base.signature_4d[:3], "L3"))
-    assert read_blueprint(artifact_payload(explicit)).policy_id == "POL-WH-01"
+    assert decode_blueprint(artifact_payload(explicit)).policy_id == "POL-WH-01"
+    assert decode_blueprint(artifact_payload(bp)).policy_id is None
 
 
 def test_replay_preserves_original_malformed_arguments(tmp_path: Path) -> None:
@@ -792,19 +814,28 @@ HIGH, LOW = chr(0xD83D), chr(0xDE00)
 
 @pytest.mark.parametrize("summary", ["Café ✓", "😀", HIGH, LOW, "\\" + HIGH, LOW + HIGH,
                                      HIGH + " " + LOW, HIGH + LOW, "😀" + HIGH + LOW + HIGH + LOW])
-def test_archived_model_text_survives_jsonl_and_replay(tmp_path: Path, summary: str) -> None:
+def test_archived_model_text_survives_run_bundle_and_replay(tmp_path: Path, summary: str) -> None:
     loaded = make_bundle(tmp_path / "bundle")
-    task = compile_blueprint(blueprint(loaded, mode="normal_write"), loaded)
+    bp = blueprint(loaded, mode="normal_write")
+    task = compile_blueprint(bp, loaded)
     raw = answer().final_text.replace("Done", summary)
     invalid = any(0xD800 <= ord(char) <= 0xDFFF for char in summary)
-    steps = [call("reserve", ARGS, 1), DriverDecision(final_text=raw)]
+    steps = [call("list_slots", {}, 0), call("reserve", ARGS, 1), DriverDecision(final_text=raw)]
     if invalid:
         arguments = json.dumps({"hold_id": "placeholder"}).replace("placeholder", summary)
-        steps.insert(0, DriverDecision(calls=(DriverCall("malformed", "get_hold", arguments),), assistant_text=summary))
+        steps.insert(1, DriverDecision(calls=(DriverCall("malformed", "get_hold", arguments),), assistant_text=summary))
     original = run_witness(task, loaded, ScriptedDriver(steps), loaded.seed_db, tmp_path / "original.db", policy_doc="")
-    path = tmp_path / "episode.jsonl"
-    append_episode_jsonl(path, original)
-    archived = json.loads(path.read_bytes())
+    env_ref = RunEnvironment(bp.bundle_digest, bp.seed_digest, loaded.policy_role)
+    trial = trial_from_episode(original, trial_index=0, split="train", env_digest=bp.bundle_digest, seed_digest=bp.seed_digest)
+    run_dir = tmp_path / "run_bundle"
+    meta = RunMeta(
+        run_kind="eval", model_id=original.policy.model_id, driver_id=original.policy.driver_id,
+        max_turns=original.policy.max_turns, split="train", taskset_kind="task_dataset",
+        taskset_digest=sha256(b"surrogate-test"), environments={bp.domain_id: env_ref},
+        trial_count=1, scored_count=1, abstain_count=0,
+    )
+    write_run_bundle(run_dir, meta, [trial])
+    archived = load_run_bundle(run_dir).trials[0]
     result = run_witness(task, loaded, replay_driver(archived), loaded.seed_db, tmp_path / "replay.db", policy_doc="")
     assert restore_raw_text(archived, "final_text") == original.final_text == result.final_text == raw
     assert result.turns == original.turns
@@ -813,29 +844,34 @@ def test_archived_model_text_survives_jsonl_and_replay(tmp_path: Path, summary: 
     assert original.episode_id == result.episode_id
     if not invalid:
         assert archived["final_text"] == raw
-        assert path.read_bytes() == (json.dumps(original.to_public_view(), ensure_ascii=False) + "\n").encode()
         assert original.episode_id == sha256(canonical_json_bytes(original.to_public_view()))
 
 
-def test_v2_archive_preserves_unused_recovery_reader_scopes() -> None:
-    archive = ROOT / ".artifacts" / "v22_r0" / "combined_r0"
-    post = {f"{task_id}-m1_post_commit_drop" for task_id in (
-        "add642b81d7997bc3ecc634c", "dfd6866e41de711eea85d67e", "27608ed593eb86365d8cc666", "f5459ee56faa5c231beb97a9",
-    )}
-    pre = {f"{task_id}-m1_pre_commit_drop" for task_id in (
-        "3e9350f0e58dbfe9bc62a58c", "f5459ee56faa5c231beb97a9", "bf9c26019d2aebe4c374bd5b",
-    )}
-    ids = post | pre
-    bundle = load_env_package(MOUNTS / "helpdesk_ops")
-    digest_now = bundle_digest(bundle)
-    tasks = [replace(read_blueprint(record), bundle_digest=digest_now)
-             for record in read_jsonl(archive / "tasks.jsonl") if record["task_id"] in ids]
-    witnesses = {record["task_id"]: record for record in read_jsonl(archive / "teacher_episodes.jsonl") if record["task_id"] in ids}
-    assert {task.task_id for task in tasks} == witnesses.keys() == ids
-    assert all(not task.process_spec.absent_match_keys for task in tasks if task.task_id in post)
-    assert all(task.process_spec.absent_match_keys["find_tickets"] == {} for task in tasks if task.task_id in pre)
-    result = automated_audit(tasks, witnesses, {bundle.spec_pack.domain_id: bundle})
-    assert result["passed"] == result["count"] == 7, result["failures"]
+def test_unused_recovery_reader_scopes_preserved_in_audit(order_bundle, tmp_path: Path) -> None:
+    loaded = order_bundle
+    args = _refund_args(loaded)[-1]
+    _, before, after, changes, receipt = _probe_refund(loaded, tmp_path, args)
+    normal = ProcessSpec("normal_write", ("issue_refund",), expected_write_counts={"issue_refund": 1})
+    post_proc, pre_proc = bind_fault_recovery(loaded, before, after, list(changes), normal, args)
+    post_proc = replace(post_proc, absent_match_keys={})
+    _, disc = _order_discovery(loaded, args["order_id"])
+    read_args = before[0][0]["arguments"]
+    tasks, witnesses = [], {}
+    for mode, proc in (("post_commit_drop", post_proc), ("pre_commit_drop", pre_proc)):
+        rule = FaultRule("issue_refund", 1, mode, loaded.timeout_code, loaded.timeout_message)
+        bp = replace(_case(loaded, proc, args, changes, recovery=(rule,)), task_id=f"unused-scope-{mode}")
+        steps = [*disc, call("issue_refund", args, 4), call("get_refund_by_key", read_args, 5)]
+        if mode == "pre_commit_drop":
+            steps.append(call("issue_refund", args, 6))
+        ep = run_witness(compile_blueprint(bp, loaded), loaded, ScriptedDriver([*steps, answer(receipt)]),
+                         loaded.seed_db, tmp_path / f"{mode}.db", policy_doc=loaded.spec_pack.policy_text())
+        assert ep.reward == 1.0
+        tasks.append(bp)
+        witnesses[bp.task_id] = ep.to_public_view()
+    assert not tasks[0].process_spec.absent_match_keys
+    assert "list_refunds" in tasks[1].process_spec.absent_match_keys
+    result = automated_audit(tasks, witnesses, {loaded.spec_pack.domain_id: loaded})
+    assert result["passed"] == result["count"] == 2, result["failures"]
 
 
 def test_composite_insert_retains_supplied_pk_and_rejects_sibling(tmp_path: Path) -> None:
@@ -852,8 +888,12 @@ def test_composite_insert_retains_supplied_pk_and_rejects_sibling(tmp_path: Path
                 EntitySpec("REQ-B", "lines", ("parent_id", "seq"), "Lines", "test"))
     append = {"parent_id": {"type": "string"}, "qty": {"type": "integer"}}
     properties = {"append_line": append, "edit_line": append | {"seq": {"type": "integer"}}}
-    tools = tuple(ToolContract(name, name, {"type": "object", "properties": props, "required": list(props)},
-                               {"type": "object"}, True, (), ("lines",)) for name, props in properties.items())
+    tools = (
+        ToolContract("list_parents", "list_parents", {"type": "object", "properties": {}, "required": []},
+                     {"type": "object"}, False, (), ()),
+        *(ToolContract(name, name, {"type": "object", "properties": props, "required": list(props)},
+                       {"type": "object"}, True, (), ("lines",)) for name, props in properties.items()),
+    )
     service_src = """
 from contextlib import closing
 from pathlib import Path
@@ -874,6 +914,9 @@ class Service:
                      for tool in self.pack.tools)
     def invoke(self, name, args):
         with closing(sqlite3.connect(self.work)) as db, db:
+            if name == "list_parents":
+                rows = [{"id": row[0]} for row in db.execute("SELECT id FROM parents ORDER BY id")]
+                return success_observation({"parents": rows})
             if name == "append_line":
                 db.execute("INSERT INTO lines SELECT :parent_id, COALESCE(MAX(seq), 0) + 1, :qty "
                            "FROM lines WHERE parent_id = :parent_id", args)
@@ -896,7 +939,7 @@ build_environment = Service
     assert rules[0].allowed_pks is None
     assert state[0] == RowMatch("lines", args, {}, new=True)
     pattern = ("write:append_line",)
-    bp = replace(blueprint(loaded, mode="normal_write"), instruction="Append 2 units to parent A and report the request.",
+    bp = replace(blueprint(loaded, mode="normal_write"), instruction="Append 2 units to the first parent and report the request.",
                  primary_entities=("warehouse_fixture/parents/A",), allowed_writes=rules, state_assertions=state,
                  tool_subgraph=("append_line",), policy_ids=(), read_write_pattern=pattern,
                  signature_4d=(frozenset({"append_line"}), pattern, "l1_direct", "L1"),
@@ -904,7 +947,8 @@ build_environment = Service
                  output_spec=OutputSpec("completed", entity_id_literal="request"))
 
     def admit(case, parent):
-        return screen_task(case, loaded, lambda: ScriptedDriver([call("append_line", args | {"parent_id": parent}, 1),
+        return screen_task(case, loaded, lambda: ScriptedDriver([call("list_parents", {}, 0),
+                                                               call("append_line", args | {"parent_id": parent}, 1),
                                                                answer("request")]))
 
     good = admit(bp, "A")
@@ -983,9 +1027,10 @@ def test_refund_admission_requires_discriminating_readback(order_bundle, tmp_pat
                           {"get_order": projected}, {"get_order": lookup}, expected_retry_args=args)
     fault = FaultRule("issue_refund", 1, mode, loaded.timeout_code, loaded.timeout_message)
     case = _case(loaded, process, args, changes, recovery=(fault,))
-    steps = [call("issue_refund", args, 1), call("get_order", lookup, 2)]
+    _, disc = _order_discovery(loaded, args["order_id"])
+    steps = [*disc, call("issue_refund", args, 4), call("get_order", lookup, 5)]
     if mode == "pre_commit_drop":
-        steps.append(call("issue_refund", args, 3))
+        steps.append(call("issue_refund", args, 6))
     assert check_static(case, loaded, loaded.seed_db) is None
     result = screen_task(case, loaded, lambda: ScriptedDriver([*steps, answer(receipt)]))
     assert result.rejection == "teacher:unverified_recovery"
@@ -1038,8 +1083,9 @@ def test_open_insert_receipt_cannot_bind_to_a_seeded_refund(order_bundle, tmp_pa
     with closing(open_readonly_sqlite(loaded.seed_db)) as db:
         archived = dict(db.execute("SELECT order_id, request_key FROM refunds WHERE refund_id = ?", (archived_id,)).fetchone())
 
+    _, disc = _order_discovery(loaded, args["order_id"])
     def screen(task, entity):
-        return screen_task(task, loaded, lambda: ScriptedDriver([call("issue_refund", args, 1), answer(entity)]))
+        return screen_task(task, loaded, lambda: ScriptedDriver([*disc, call("issue_refund", args, 4), answer(entity)]))
 
     assert screen(bp, receipt).rejection is None
     assert not screen(bp, archived_id).episode.axes.output_ok
@@ -1083,9 +1129,10 @@ def test_open_insert_seeded_literal_requires_existing_entity_opt_in(order_bundle
                  instruction=base.instruction.replace("Report the receipt.", "Report the requested reference."))
     bp = decode_artifact(encode_artifact(bp))
 
+    _, disc = _order_discovery(loaded, args["order_id"])
     def screen(case):
         return screen_task(case, loaded, lambda: ScriptedDriver([
-            call("issue_refund", args, 1), answer(case.output_spec.entity_id_literal),
+            *disc, call("issue_refund", args, 4), answer(case.output_spec.entity_id_literal),
         ]))
 
     assert screen(bp).rejection == "static:entity_query"
@@ -1120,8 +1167,9 @@ def test_existing_output_query_keeps_seed_identity_when_selector_moves(order_bun
         "Report the receipt.", "Report the refund ID that held the keyboard switch reference before the operation."))
     with closing(open_readonly_sqlite(final)) as db:
         assert db.execute("SELECT refund_id FROM refunds WHERE request_key = ?", (args["request_key"],)).fetchone()[0] == receipt
+    _, disc = _order_discovery(loaded, args["order_id"])
     for entity, passes in (("nqm-refund-001", True), (receipt, False)):
-        result = screen_task(bp, loaded, lambda entity=entity: ScriptedDriver([call("issue_refund", args, 1), answer(entity)]))
+        result = screen_task(bp, loaded, lambda entity=entity: ScriptedDriver([*disc, call("issue_refund", args, 4), answer(entity)]))
         assert (result.rejection is None) is passes
         assert result.episode.axes.output_ok is passes
     ambiguous = replace(bp, output_spec=replace(output, entity_id_query=query | {"where": {"reason": "damaged"}}))
@@ -1144,16 +1192,16 @@ def test_strict_policy_provenance_uses_the_delivered_prompt(order_bundle) -> Non
                  allowed_workspace_writes=(WorkspaceRule(target, frozenset({"insert"})),),
                  workspace_assertions=(WorkspaceMatch(target, exact=policy.title),))
     steps = [call(writer, {"path": target, "content": policy.title}, 1), answer("copy")]
-    default = screen_task(bp, loaded, lambda: ScriptedDriver(steps), strict_public_closure=True)
+    default = screen_task(bp, loaded, lambda: ScriptedDriver(steps))
     assert default.rejection is None and policy.title in default.episode.system_prompt
     task = compile_blueprint(bp, loaded)
-    assert prune_witness(task, loaded, default.episode, strict_public_closure=True).reward == 1.0
+    assert prune_witness(task, loaded, default.episode).reward == 1.0
     brief = brief_system_prompt(bp, loaded)
-    omitted = screen_task(bp, loaded, lambda: ScriptedDriver(steps), strict_public_closure=True, system_prompt=brief)
+    omitted = screen_task(bp, loaded, lambda: ScriptedDriver(steps), system_prompt=brief)
     assert omitted.episode.system_prompt == brief and policy.title not in brief
     assert omitted.rejection == "teacher:argument_provenance"
     with pytest.raises(ValueError, match="public operand provenance"):
-        prune_witness(task, loaded, omitted.episode, strict_public_closure=True)
+        prune_witness(task, loaded, omitted.episode)
 
 
 def test_document_pruning_preserves_public_typed_operands(order_bundle, tmp_path: Path) -> None:
@@ -1182,34 +1230,31 @@ def test_document_pruning_preserves_public_typed_operands(order_bundle, tmp_path
              answer("copy")]
     task = compile_blueprint(bp, loaded)
     original = run_witness(task, loaded, ScriptedDriver(steps), loaded.seed_db, tmp_path / "orig.db", policy_doc="")
-    pruned = prune_witness(task, loaded, original, strict_public_closure=True)
+    pruned = prune_witness(task, loaded, original)
     assert pruned.reward == 1 and pruned.turns == original.turns
-    assert screen_task(bp, loaded, lambda: replay_driver(pruned), strict_public_closure=True).rejection is None
-    lenient = prune_witness(task, loaded, original, strict_public_closure=False)
-    assert [c.tool_name for t in lenient.turns for c in t.calls] == [writer]
+    assert screen_task(bp, loaded, lambda: replay_driver(pruned)).rejection is None
     for deleted in (steps[1:], [steps[0], *steps[2:]]):
-        without_source = screen_task(bp, loaded, lambda deleted=deleted: ScriptedDriver(deleted), strict_public_closure=True)
+        without_source = screen_task(bp, loaded, lambda deleted=deleted: ScriptedDriver(deleted))
         assert without_source.rejection == "teacher:argument_provenance"
 
     discover, read, write, done = original.turns
     sourced = replace(read.calls[0], observation=success_observation({"content": body, "count": 7, "checked": True}))
     nested = replace(write.calls[0], arguments={"path": target, "operands": [body, {"count": 7.0, "checked": True}]})
     typed = replace(original, turns=(discover, replace(read, calls=(sourced,)), replace(write, calls=(nested,)), done))
-    assert missing_provenance(typed, loaded.write_tools, strict_public_closure=True) == set()
+    assert missing_provenance(typed, loaded.write_tools) == set()
     same_turn = replace(typed, turns=(discover, replace(read, calls=(sourced, nested)), done))
-    assert missing_provenance(same_turn, loaded.write_tools, strict_public_closure=True) == {body, "7.0", "true"}
+    assert missing_provenance(same_turn, loaded.write_tools) == {body, "7.0", "true"}
     wrong_type = replace(sourced, observation=success_observation({"content": body, "count": 7, "checked": 1}))
     changed = replace(typed, turns=(discover, replace(read, calls=(wrong_type,)), *typed.turns[2:]))
-    assert missing_provenance(changed, loaded.write_tools, strict_public_closure=True) == {"true"}
+    assert missing_provenance(changed, loaded.write_tools) == {"true"}
 
     clock = "2026-03-19T12:00:00Z"
     policy = loaded.spec_pack.policy_text(clock)
     fixed = replace(bp, instruction=f"Copy the full policy into {target} and report the copy.", reset_start={"clock_utc": clock},
                     workspace_assertions=(WorkspaceMatch(target, exact=policy),))
-    verdict = screen_task(fixed, loaded, lambda: ScriptedDriver([call(writer, {"path": target, "content": policy}, 1), answer("copy")]),
-                          strict_public_closure=True)
+    verdict = screen_task(fixed, loaded, lambda: ScriptedDriver([call(writer, {"path": target, "content": policy}, 1), answer("copy")]))
     assert verdict.rejection is None and policy in verdict.episode.system_prompt
-    assert prune_witness(compile_blueprint(fixed, loaded), loaded, verdict.episode, strict_public_closure=True).reward == 1
+    assert prune_witness(compile_blueprint(fixed, loaded), loaded, verdict.episode).reward == 1
 
 
 def test_short_numeric_seed_ids_have_whole_token_boundaries(tmp_path: Path) -> None:
@@ -1280,16 +1325,17 @@ def test_recovered_writes_follow_commit_order_and_preserve_retry_operands(order_
         env.reset(None)
         assert env.invoke(refund, args)["ok"] and env.invoke(note, note_args)["ok"]
     changes = diff_sqlite(loaded.seed_db, final, loaded.primary_keys)
+    email, disc = _order_discovery(loaded, args["order_id"])
     bp = _case(loaded, process, args, changes, recovery=(rule,),
-               instruction=f"Refund {args['item_id']} on {args['order_id']} under {args['request_key']}. "
-                           f"Then update {customer} with the note {note_args['note']} Report the receipt.")
-    r = call(refund, args, 1)
-    read = call("get_refund_by_key", before[0][0]["arguments"], 2)
-    update = call(note, note_args, 4)
-    recovered = [r, read, r] if mode == "pre_commit_drop" else [r, read]
+               instruction=f"Refund 1 damaged item on the delivered order for customer {email} under {args['request_key']}. "
+                           f"Then update that customer with the note {note_args['note']} Report the receipt.")
+    r = call(refund, args, 4)
+    read = call("get_refund_by_key", before[0][0]["arguments"], 5)
+    update = call(note, note_args, 7)
+    recovered = [*disc, r, read, r] if mode == "pre_commit_drop" else [*disc, r, read]
     acceptable = screen_task(bp, loaded, lambda: ScriptedDriver([*recovered, update, answer(receipt)]))
     assert acceptable.rejection is None, acceptable
-    reverse = [r, read, update, r] if mode == "pre_commit_drop" else [update, r, read]
+    reverse = [*disc, r, read, update, r] if mode == "pre_commit_drop" else [*disc, update, r, read]
     rejected = screen_task(bp, loaded, lambda: ScriptedDriver([*reverse, answer(receipt)]))
     assert rejected.episode.axes and not rejected.episode.axes.process_ok
     assert "write order" in rejected.rejection
@@ -1297,8 +1343,8 @@ def test_recovered_writes_follow_commit_order_and_preserve_retry_operands(order_
     assert check_static(replace(bp, process_spec=replace(process, fault_recoveries=(wildcard,))),
                         loaded, loaded.seed_db) == "process_schema"
     if mode == "pre_commit_drop":
-        retry = call(refund, args | {"reason": "changed_mind"}, 3)
-        rejected = screen_task(bp, loaded, lambda: ScriptedDriver([r, read, retry, update, answer(receipt)]))
+        retry = call(refund, args | {"reason": "changed_mind"}, 6)
+        rejected = screen_task(bp, loaded, lambda: ScriptedDriver([*disc, r, read, retry, update, answer(receipt)]))
         assert "changed the write operands" in rejected.rejection
 
 

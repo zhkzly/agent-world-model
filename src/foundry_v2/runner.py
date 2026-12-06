@@ -187,7 +187,8 @@ def run_episode(
         d_owner, d_code = d_owner or "infrastructure", d_code or "missing_proxy"
     return EpisodeRecord(task.task_id, task.domain_id, task.bucket, policy, sp, task.instruction,
                          reset_obs, tools, tuple(turns), final_text, axes, disposition,
-                         float(axes.passed) if axes else None, d_owner, d_code, parse_errs, max_tok, unmetered)
+                         float(axes.passed) if axes else None, d_owner, d_code, parse_errs, max_tok, unmetered,
+                         ledger=proxy.ledger if proxy is not None else ())
 
 def summarize_episodes(records: Sequence[EpisodeRecord]) -> dict[str, Any]:
     buckets: dict[str, list[EpisodeRecord]] = defaultdict(list)

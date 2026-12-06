@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Rebuild the GPU scorecard from saved episodes and metadata."""
+"""Rebuild the GPU scorecard from canonical RunBundles and TaskDatasets."""
 
 from __future__ import annotations
 
@@ -12,18 +12,19 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from statistics import fmean, stdev
+from typing import Any
 
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from scripts.audit_tasks import read_jsonl
-
 from foundry_v2.rsi.diagnose import Row, TaskKey
 from foundry_v2.rsi.metrics import compare_arms
+from foundry_v2.run_bundle import RunMeta, load_run_bundle
+from foundry_v2.task_spec import load_public_tasks
 
 RESULTS_DIR = Path(".artifacts/v22_gpu")
 R1_DIR = Path(".artifacts/v22_rsi_r1")
-DEV_TASKS = Path(".artifacts/v22_r0/combined_r0/tasks.jsonl")
+DEV_TASKS = Path(".artifacts/v22_r0/combined_r0")
 ARMS = ("targeted", "random")
 SEEDS = (0, 1, 2)
 METRICS = ("pass_at_1", "abstain", "abstain_rate", "tool_parse_errors")
@@ -32,9 +33,9 @@ METRIC_HEADERS = ("Pass@1", "Abstained", "Abstain rate", "Parse errors")
 
 @dataclass(frozen=True)
 class Evaluation:
-    episodes_file: Path
+    run_dir: Path
     episodes: list[Row]
-    metadata: Row | None
+    meta: RunMeta
 
 
 def _read_object(path: Path) -> Row:
@@ -54,35 +55,36 @@ def _optional_metadata(path: Path) -> Row | None:
         return None
 
 
-def _read_rows(path: Path) -> list[Row]:
-    try:
-        return read_jsonl(path)
-    except json.JSONDecodeError as exc:
-        raise ValueError(f"{path}: {exc}") from exc
+def _meta_dict(meta: RunMeta) -> Row:
+    return {
+        "base_model": meta.model_id,
+        "driver_id": meta.driver_id,
+        "split": meta.split,
+        "taskset_kind": meta.taskset_kind,
+        "taskset_digest": meta.taskset_digest,
+        "adapter": meta.adapter,
+        "adapter_sha256": meta.adapter_sha256,
+        "max_turns": meta.max_turns,
+        "max_tokens": meta.max_tokens,
+        "do_sample": meta.do_sample,
+    }
 
 
 def _load_evaluation(directory: Path, *, adapted: bool = True, optional: bool = False) -> Evaluation | None:
-    path = directory / "episodes.jsonl"
-    try:
-        episodes = _read_rows(path)
-    except FileNotFoundError:
+    if not (directory / "run.toml").exists():
         if optional:
             return None
-        raise
-    if not episodes:
-        raise ValueError(f"{path}: no episodes")
-
-    metadata_path = directory / "eval_metadata.json"
-    metadata = _optional_metadata(metadata_path)
+        raise FileNotFoundError(directory / "run.toml")
+    bundle = load_run_bundle(directory)
+    if not bundle.trials:
+        raise ValueError(f"{directory}: no trials in RunBundle")
+    meta = bundle.meta
     if adapted:
-        if metadata is None:
-            raise ValueError(f"{metadata_path}: missing required eval_metadata.json for adapted run")
-        digest = metadata.get("adapter_sha256")
-        if not isinstance(digest, str) or re.fullmatch(r"[a-fA-F0-9]{64}", digest) is None:
-            raise ValueError(f"{metadata_path}: expected a 64-digit hexadecimal adapter_sha256")
-    elif metadata is not None and (metadata.get("adapter") is not None or metadata.get("adapter_sha256") is not None):
-        raise ValueError(f"{metadata_path}: base run must not report a non-null adapter or adapter_sha256")
-    return Evaluation(path, episodes, metadata)
+        if meta.adapter_sha256 is None or re.fullmatch(r"[a-fA-F0-9]{64}", meta.adapter_sha256) is None:
+            raise ValueError(f"{directory / 'run.toml'}: expected a 64-digit hexadecimal adapter_sha256")
+    elif meta.adapter is not None or meta.adapter_sha256 is not None:
+        raise ValueError(f"{directory / 'run.toml'}: base run must not report a non-null adapter or adapter_sha256")
+    return Evaluation(directory, [dict(t) for t in bundle.trials], meta)
 
 
 def _task_key(row: Row) -> TaskKey:
@@ -98,15 +100,15 @@ def _clinic_family(task_id: str) -> str:
     return task_id
 
 
-def _dev_families(path: Path) -> dict[TaskKey, str]:
+def _dev_families(taskset_dir: Path) -> dict[TaskKey, str]:
     families: dict[TaskKey, str] = {}
-    for row in _read_rows(path):
-        if row.get("split") != "dev_holdout":
+    for task in load_public_tasks(taskset_dir):
+        if task.split != "dev_holdout":
             continue
-        key, family = _task_key(row), row.get("scenario_family")
-        if not isinstance(family, str) or not family or key in families:
-            raise ValueError(f"{path}: missing scenario_family or duplicate dev_holdout task {key}")
-        families[key] = family
+        key = (task.domain_id, task.task_id)
+        if not task.scenario_family or key in families:
+            raise ValueError(f"{taskset_dir}: missing scenario_family or duplicate dev_holdout task {key}")
+        families[key] = task.scenario_family
     return families
 
 
@@ -128,7 +130,7 @@ def _summarize(evaluation: Evaluation | None) -> Row:
     for row in evaluation.episodes:
         by_bucket[row["bucket"]].append(row)
     return {
-        "status": "ok", "episodes_file": str(evaluation.episodes_file), "eval_metadata": evaluation.metadata,
+        "status": "ok", "run_dir": str(evaluation.run_dir), "eval_metadata": _meta_dict(evaluation.meta),
         "overall": _scores(evaluation.episodes),
         "by_bucket": {name: _scores(rows) for name, rows in sorted(by_bucket.items())},
     }
@@ -336,5 +338,6 @@ def main(argv: Sequence[str] | None = None) -> int:
     return 0
 
 
+_ = Any
 if __name__ == "__main__":
     raise SystemExit(main())

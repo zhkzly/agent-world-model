@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Replay every admitted witness and export a stratified spec-only blind packet."""
+"""Replay every admitted witness in a TaskDataset/RunBundle and export a spec-only blind packet."""
 
 from __future__ import annotations
 
@@ -8,28 +8,16 @@ import json
 import math
 import random
 from collections import Counter, defaultdict
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from functools import partial
 from pathlib import Path
 from typing import Any
 
 from foundry_v2.env_gen.loader import LoadedEnvironment, load_env_package
+from foundry_v2.run_bundle import load_run_bundle
 from foundry_v2.task_gen.verbalize import blind_case as public_blind_case
-from foundry_v2.task_spec import (
-    BUCKETS,
-    TaskBlueprint,
-    decode_blueprint,
-    replay_driver,
-    screen_task,
-)
-from foundry_v2.task_spec.replay import replay_decision as replay_decision
+from foundry_v2.task_spec import BUCKETS, TaskBlueprint, load_task_dataset, replay_driver, screen_task
 from foundry_v2.task_spec.screen import COMPACT_CONTEXT_PROMPT
-
-read_blueprint = decode_blueprint
-
-def read_jsonl(path: Path) -> list[dict[str, Any]]:
-    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
-
 
 BRIEF_SYSTEM_PREFIX = "Follow these operational policies. Ground every ID in prior tool observations."
 
@@ -60,22 +48,22 @@ def blind_case(task: TaskBlueprint, bundle: LoadedEnvironment) -> dict[str, Any]
 
 
 def automated_audit(
-    tasks: list[TaskBlueprint], witnesses: dict[str, dict[str, Any]], bundles: dict[str, LoadedEnvironment],
-    *, strict_public_closure: bool = False,
+    tasks: Sequence[TaskBlueprint],
+    witnesses: Mapping[Any, Mapping[str, Any]],
+    bundles: Mapping[str, LoadedEnvironment],
 ) -> dict[str, Any]:
     summary: dict[str, Counter[str]] = defaultdict(Counter)
     failures = []
     for task in tasks:
         report = summary[task.bucket]
         report["tasks"] += 1
-        witness = witnesses.get(task.task_id)
+        witness = witnesses.get((task.domain_id, task.task_id)) or witnesses.get(task.task_id)
         if witness is None:
             failures.append({"task_id": task.task_id, "reason": "missing_witness"})
             continue
         bundle = bundles[task.domain_id]
         prompt = str(witness.get("system_prompt", ""))
         result = screen_task(task, bundle, partial(replay_driver, witness),
-                             strict_public_closure=strict_public_closure,
                              compact_context=COMPACT_CONTEXT_PROMPT in prompt,
                              system_prompt=brief_system_prompt(task, bundle) if prompt.startswith(BRIEF_SYSTEM_PREFIX) else None)
         report["mutations"] += len(result.mutations)
@@ -89,7 +77,7 @@ def automated_audit(
     return {"count": len(tasks), "passed": len(tasks) - len(failures), "by_bucket": dict(summary), "failures": failures}
 
 
-def audit_sample(tasks: list[TaskBlueprint], *, rng_seed: int = 0, per_bucket: int = 12) -> list[TaskBlueprint]:
+def audit_sample(tasks: Sequence[TaskBlueprint], *, rng_seed: int = 0, per_bucket: int = 12) -> list[TaskBlueprint]:
     rng = random.Random(rng_seed)
     samples = []
     for bucket in BUCKETS:
@@ -105,6 +93,7 @@ def clopper_pearson(successes: int, trials: int, confidence: float = 0.95) -> tu
     if not 0 <= successes <= trials or trials < 1 or not 0 < confidence < 1:
         raise ValueError("invalid binomial interval inputs")
     alpha = (1 - confidence) / 2
+
     def invert(count: int, target: float) -> float:
         lo, hi = 0.0, 1.0
         for _ in range(55):
@@ -122,44 +111,46 @@ def clopper_pearson(successes: int, trials: int, confidence: float = 0.95) -> tu
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--input", required=True, type=Path, help="Synthesis output directory")
+    parser.add_argument("--input", required=True, type=Path, help="Canonical TaskDataset directory")
+    parser.add_argument("--run", type=Path, help="Optional RunBundle directory supplying witnesses")
     parser.add_argument("--out", required=True, type=Path)
-    parser.add_argument("--bundle", action="append", type=Path, help="Override a bundle path in the synthesis manifest")
+    parser.add_argument("--bundle", action="append", type=Path, required=True, help="Mounted EnvPackage directory")
     parser.add_argument("--rng-seed", type=int, default=0)
     parser.add_argument("--automated-only", action="store_true")
     args = parser.parse_args(argv)
-    v4 = (args.input / "live_report.json").is_file()
-    v3 = (args.input / "v3_manifest.json").is_file()
-    name = "live_report.json" if v4 else "v3_manifest.json" if v3 else "synthesis_manifest.json"
-    manifest = json.loads((args.input / name).read_text())
+
+    dataset = load_task_dataset(args.input)
     bundles: dict[str, LoadedEnvironment] = {}
-    for path in args.bundle or ():
+    for path in args.bundle:
         bundle = load_env_package(path)
         bundles[bundle.spec_pack.domain_id] = bundle
-    if v4 and not bundles:
-        bundle = load_env_package(Path(manifest["bundle"]))
-        bundles[bundle.spec_pack.domain_id] = bundle
-    for domain, path in manifest.get("request", {}).get("domain_bundles", {}).items():
-        if domain not in bundles:
-            bundles[domain] = load_env_package(Path(path))
-    tasks = [read_blueprint(doc) for doc in read_jsonl(args.input / "tasks.jsonl")]
-    witnesses = {doc["task_id"]: doc for doc in read_jsonl(args.input / "teacher_episodes.jsonl")}
+    if missing := set(dataset.meta.environments) - bundles.keys():
+        parser.exit(2, f"missing --bundle for domain(s): {sorted(missing)}\n")
+
+    witnesses: dict[tuple[str, str], Mapping[str, Any]]
+    if args.run is not None:
+        run_bundle = load_run_bundle(args.run)
+        witnesses = {(str(t["domain_id"]), str(t["task_id"])): t for t in run_bundle.trials}
+    elif (args.input / "teacher_run" / "run.toml").is_file():
+        run_bundle = load_run_bundle(args.input / "teacher_run")
+        witnesses = {(str(t["domain_id"]), str(t["task_id"])): t for t in run_bundle.trials}
+    else:
+        witnesses = dict(dataset.solutions)
+
+    tasks = list(dataset.blueprints)
     args.out.mkdir(parents=True, exist_ok=True)
-    automated = automated_audit(tasks, witnesses, bundles, strict_public_closure=v3 or v4)
-    (args.out / "automated_summary.json").write_text(json.dumps(automated, indent=2) + "\n")
+    automated = automated_audit(tasks, witnesses, bundles)
+    (args.out / "automated_summary.json").write_text(json.dumps(automated, indent=2) + "\n", encoding="utf-8")
     if not args.automated_only:
-        try:
-            sample = tasks if v3 or v4 else audit_sample(tasks, rng_seed=args.rng_seed)
-        except ValueError as exc:
-            parser.exit(2, f"{exc}\n")
-        packets = [blind_case(task, bundles[task.domain_id]) for task in sample]
-        (args.out / "blind_packet.jsonl").write_text("".join(json.dumps(case, ensure_ascii=False) + "\n" for case in packets))
+        packets = [blind_case(task, bundles[task.domain_id]) for task in tasks]
+        (args.out / "blind_packet.jsonl").write_text(
+            "".join(json.dumps(case, ensure_ascii=False) + "\n" for case in packets), encoding="utf-8",
+        )
         (args.out / "audit_index.json").write_text(json.dumps({
             "private_answer_key": [{"line": i, "task_id": task.task_id, "bucket": task.bucket}
-                                   for i, task in enumerate(sample, 1)],
-            **({"95_percent_interval_if_0_failures": clopper_pearson(0, len(sample))} if (v3 or v4) and sample else
-               {"95_percent_interval_if_0_of_12": clopper_pearson(0, 12)} if not (v3 or v4) else {}),
-        }, indent=2) + "\n")
+                                   for i, task in enumerate(tasks, 1)],
+            **({"95_percent_interval_if_0_failures": clopper_pearson(0, len(tasks))} if tasks else {}),
+        }, indent=2) + "\n", encoding="utf-8")
     return 0 if tasks and automated["passed"] == len(tasks) else 1
 
 

@@ -14,7 +14,7 @@ from typing import cast, get_args
 
 from foundry_v2 import snapshot, types
 from foundry_v2.env_gen.loader import LoadedEnvironment, episode_workspace
-from foundry_v2.episodes import EpisodeRecord
+from foundry_v2.episodes import CodedReason, EpisodeRecord
 from foundry_v2.proxy import LedgerEntry
 from foundry_v2.runner import PolicyDriver
 from foundry_v2.snapshot import SnapshotError, check_collateral, diff_sqlite, ident, open_readonly_sqlite
@@ -31,7 +31,7 @@ __all__ = [
 DriverFactory = Callable[[], PolicyDriver]
 COMPACT_CONTEXT_PROMPT = "\nNarrow each lookup with precise filters and the smallest useful limit. Keep the final report brief."
 LEAK = re.compile(r'\b(?:time[ -]?out|(?:post|pre)[ -]?commit|must\s+refuse|exact\s+boundary|just\s+inside)\b'
-                  r'|\b(?:state_assertions|must_refuse|fault_mode|process_spec|expected_outcomes|allowed_writes|oracle)\b'
+                  r'|\b(?:state_assertions|must_refuse|fault_mode|fault_schedule|scoped_fact_checks|process_spec|expected_outcomes|allowed_writes|oracle)\b'
                   r'|\bviolates?\s+POL-|\{\s*"[^"]+"\s*:|```', re.I)
 def prompt_is_clean(instruction: str) -> bool:
     if not instruction.strip() or LEAK.search(instruction):
@@ -97,7 +97,7 @@ def check_static(bp: blueprint.TaskBlueprint, loaded: LoadedEnvironment, seed: P
             or any(not group or group.keys() - readers or any(not isinstance(fact, (dict, list)) or not fact
                    for fact in group.values()) for group in process.required_fact_groups)):
         return "process_schema"
-    if output.checks_summary and not blueprint._check_summary(output, output.summary_facts):
+    if output.checks_summary and not blueprint.check_summary(output, output.summary_facts):
         return "output_schema"
     prefixes = {p for name in writers & tools.keys() for p in tools[name].mutates_workspace_paths}
     if any(not blueprint.valid_workspace_path(r.path_prefix) or r.ops - {"insert", "update", "delete"}
@@ -258,7 +258,7 @@ def _summary_mutants(spec: blueprint.OutputSpec, parsed: types.JSONObject) -> It
         yield "extra", parsed | {"summary_facts": facts | {extra: None}}
         if facts:
             key = next(iter(facts))
-            path, value = next(replay._leaves(facts), ((key,), facts[key]))
+            path, value = next(replay.json_leaves(facts), ((key,), facts[key]))
             yield "value", parsed | {"summary_facts": _changed_fact(facts, path, "" if value is None else None)}
     for i, path in enumerate(spec.summary_nonempty):
         current = blueprint.fact_at(facts, path)
@@ -354,7 +354,10 @@ def mutation_checks(
         for i, target in enumerate(process.forbidden_writes):
             if isinstance(target, blueprint.ToolTarget):
                 bad = replace(extra, tool_name=target.tool_name, arguments=target.arguments)
-                results[f"process.forbidden_target.{i}"] = task.process_check((*ledger, bad)) == (False, "forbidden write attempted")
+                passed, reason = task.process_check((*ledger, bad))
+                results[f"process.forbidden_target.{i}"] = (
+                    passed is False and isinstance(reason, CodedReason) and reason.code == "forbidden_write_attempted"
+                )
     return results
 
 @dataclass(frozen=True, slots=True)
@@ -389,12 +392,12 @@ def _grounded_summary(
             if len(selected) == 1:
                 observed.append(dict(selected[0]))
     sources = [episode.instruction, episode.system_prompt,
-               *(v for data in observed for _, v in replay._leaves(data) if types.is_json_value(v))]
+               *(v for data in observed for _, v in replay.json_leaves(data) if types.is_json_value(v))]
     if workspace is not None and seed_workspace is not None:
         sources.extend(d.after_text for d in snapshot.diff_workspace(seed_workspace, workspace) if d.after_text is not None)
         sources.extend((workspace / a.path).read_bytes().decode(errors="replace") for a in bp.workspace_assertions if a.exists)
 
-    facts = dict(replay._leaves(spec.summary_facts))
+    facts = dict(replay.json_leaves(spec.summary_facts))
     totals = {check.total_path for check in spec.summary_totals}
     parents = {path[:-1] for path in facts.keys() - totals if isinstance(path[-1], str)}
     groups: dict[blueprint.FactPath, list[tuple[blueprint.FactPath, types.JSONValue]]] = defaultdict(list)
@@ -405,7 +408,7 @@ def _grounded_summary(
             scope = item or next(i for i in range(len(path)) if path[:i] in parents)
             groups[path[:scope]].append((path[scope:], value))
 
-    pending = {path for path, value in facts.items() if not replay._public_value(value, sources)}
+    pending = {path for path, value in facts.items() if not replay.is_public_value(value, sources)}
     while pending:
         # Totals already passed the arithmetic check. Each input still needs independent evidence.
         derived = set()
@@ -420,12 +423,12 @@ def _grounded_summary(
     def supplies(row: dict[blueprint.FactPath, types.JSONValue], path: blueprint.FactPath, value: types.JSONValue) -> bool:
         key = path if path in row else path[-1:]
         return key in row and types.json_equal(row[key], value)
-    records = [dict(replay._leaves(obj)) for data in observed for obj in state.objects(data)]
+    records = [dict(replay.json_leaves(obj)) for data in observed for obj in state.objects(data)]
     return all(len(fields) == 1 or any(all(supplies(row, path, value) for path, value in fields) for row in records)
         for fields in groups.values())
 
 def screen_task(bp: blueprint.TaskBlueprint, loaded: LoadedEnvironment, driver_factory: DriverFactory, *,
-                strict_public_closure: bool = False, compact_context: bool = False, system_prompt: str | None = None,
+                compact_context: bool = False, system_prompt: str | None = None,
                 capture_effects: bool = False) -> ScreenResult:
     episode = None
     try:
@@ -433,7 +436,7 @@ def screen_task(bp: blueprint.TaskBlueprint, loaded: LoadedEnvironment, driver_f
         seed_ws = replay.effective_workspace_path(seed, loaded)
         if reason := check_static(bp, loaded, seed):
             return ScreenResult(f"static:{reason}")
-        if strict_public_closure and leaked_internal_ids(bp.instruction, seed, loaded.primary_keys):
+        if leaked_internal_ids(bp.instruction, seed, loaded.primary_keys):
             return ScreenResult("static:leaked_internal_ids")
         task = compile_blueprint(bp, loaded, effective_seed=seed)
         with closing(open_readonly_sqlite(seed)) as conn:
@@ -463,8 +466,8 @@ def screen_task(bp: blueprint.TaskBlueprint, loaded: LoadedEnvironment, driver_f
                 return ScreenResult(reason, episode)
             if not _grounded_summary(bp, episode, ledger, seed, final, loaded.primary_keys, seed_ws, final_ws):
                 return ScreenResult("teacher:summary_provenance", episode)
-            seed_ids = seed_id_values(seed, loaded.primary_keys) if strict_public_closure else frozenset()
-            if missing_provenance(episode, loaded.write_tools, strict_public_closure=strict_public_closure, seed_ids=seed_ids):
+            seed_ids = seed_id_values(seed, loaded.primary_keys)
+            if missing_provenance(episode, loaded.write_tools, seed_ids=seed_ids):
                 return ScreenResult("teacher:argument_provenance", episode)
             mutations = mutation_checks(bp, loaded, task, seed, final, tuple(ledger), episode.final_text,
                                         seed_workspace=seed_ws, final_workspace=final_ws)

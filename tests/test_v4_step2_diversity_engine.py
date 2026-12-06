@@ -45,7 +45,7 @@ from foundry_v2.task_gen.topology import (
     extract_dynamic_topologies,
     verify_topology_rename_invariance,
 )
-from foundry_v2.task_spec import SynthesisRequest, compile_blueprint, screen_task
+from foundry_v2.task_spec import SynthesisRequest, compile_blueprint, load_task_dataset, screen_task
 from foundry_v2.task_spec.contracts import CallStep, CandidateFamily, CandidateTrusted, read_artifacts
 from foundry_v2.task_spec.replay import leaked_internal_ids, missing_provenance, run_witness, seed_id_values
 from foundry_v2.types import canonical_json_bytes, success_observation
@@ -85,9 +85,10 @@ def discoveries(tmp_path_factory):
 
 
 def read_run(path):
-    families = {f.family_id: f for f in read_artifacts(path / "candidates.jsonl")}
-    trusted = {m.member_id: m for m in read_artifacts(path / "candidates_trusted.jsonl")}
-    tasks = {t.task_id: t for t in read_artifacts(path / "tasks.jsonl")}
+    sampler = path / "sampler"
+    families = {f.family_id: f for f in read_artifacts(sampler / "candidates.jsonl")}
+    trusted = {m.member_id: m for m in read_artifacts(sampler / "candidates_trusted.jsonl")}
+    tasks = {t.task_id: t for t in load_task_dataset(path).blueprints}
     assert set(trusted) == {m.member_id for f in families.values() for m in f.members}
     for f in families.values():
         assert f.schema_version == "candidate-family/1"
@@ -118,7 +119,7 @@ def test_verified_public_families_and_exact_boundaries(discoveries, name, tmp_pa
             assert episode.disposition == "verified_success" and episode.reward == 1
             axes = episode.axes
             assert member.metadata["axes"] == [axes.state_ok, axes.collateral_ok, axes.process_ok, axes.output_ok] == [True] * 4
-            assert not missing_provenance(episode, loaded.write_tools, strict_public_closure=True, seed_ids=seed_ids)
+            assert not missing_provenance(episode, loaded.write_tools, seed_ids=seed_ids)
             assert all(ref.turn < ref.consumer_turn for ref in member.public_clue_sources)
             if member.expected_status == "refused":
                 record = trusted[member.member_id]
@@ -156,8 +157,7 @@ def test_verified_public_families_and_exact_boundaries(discoveries, name, tmp_pa
                 assert "Match destination stock" in tasks[inside.member_id].instruction
         for member in family.members:
             bp = tasks[member.member_id]
-            result = screen_task(bp, loaded, partial(witness_driver, member, bp), strict_public_closure=True,
-                                 system_prompt=None)
+            result = screen_task(bp, loaded, partial(witness_driver, member, bp), system_prompt=None)
             assert result.rejection is None and all(result.mutations.values()), result.rejection
         boundaries.add((write.tool_name, inside.changed_variable))
     assert boundaries >= (
@@ -183,8 +183,7 @@ def test_order_fault_recovery_replays_both_reads(discoveries):
             groups = list(member.turn_groups)
             groups[slot] = replace(groups[slot], calls=(CallStep(name, bp.process_spec.absent_match_keys[name]),))
             alternative = replace(member, turn_groups=tuple(groups))
-            result = screen_task(bp, loaded, partial(witness_driver, alternative, bp), strict_public_closure=True,
-                                 system_prompt=None)
+            result = screen_task(bp, loaded, partial(witness_driver, alternative, bp), system_prompt=None)
             assert result.rejection is None and result.episode.axes.passed, result.rejection
             checked.add((bp.process_spec.mode, name))
     assert checked == {(mode, name) for mode in ("pre_commit_drop", "post_commit_drop")
@@ -217,7 +216,7 @@ def test_quantity_upper_edge_uses_prior_receipt_for_same_item(discoveries):
 def test_canonical_ledger_and_pooled_receipts(discoveries, name):
     loaded, path, summary = discoveries[name]
     families, trusted, tasks = read_run(path)
-    ledger = json.loads((path / "boundary_ledger.json").read_text())
+    ledger = json.loads((path / "sampler" / "boundary_ledger.json").read_text())
     indexed = {(r["tool"], r["variable"], r["canonical_target_key"]): r for r in ledger}
     assert len(indexed) == len(ledger)
     expected = ({"cancel_order": ("orders", CLOCK), "mark_delivered": ("shipments", CLOCK),
@@ -368,7 +367,7 @@ def test_rename_and_cross_environment_topology(discoveries):
     for name, (loaded, path, _) in discoveries.items():
         graphs[name] = build_static_mechanism_graph(loaded)
         static = verify_static_rename_invariance(loaded)
-        reports[name] = json.loads((path / "topology_report.json").read_text())
+        reports[name] = json.loads((path / "sampler" / "topology_report.json").read_text())
         assert static["passed"] and static["new_mechanisms"] == 0
         assert reports[name]["passed"] and reports[name]["new_topologies_after_rename"] == 0
     contrast = compare_static_mechanisms(graphs[ORDER], graphs[WAREHOUSE])
@@ -455,7 +454,7 @@ def test_prepared_warehouse_reservation_reads_are_interchangeable(discoveries, t
             patch.setattr("scripts.eval_local_qwen.run_witness", partial(run_witness, ledger=ledger))
             episode, = _generated_episodes([task], {WAREHOUSE: loaded}, ScriptedDriver(steps, max_turns=len(steps)), out)
         assert episode.axes.passed and episode.reward == 1
-        assert not missing_provenance(episode, loaded.write_tools, strict_public_closure=True, seed_ids=seed_ids)
+        assert not missing_provenance(episode, loaded.write_tools, seed_ids=seed_ids)
         final = out / "0.db"
         sql = diff_sqlite(loaded.seed_db, final, loaded.primary_keys)
         files = diff_workspace(loaded.seed_workspace, episode_workspace(final)) if loaded.seed_workspace else ()
@@ -487,11 +486,11 @@ def test_all_interchangeable_published_adjacent_reads_preserve_topology(discover
     loaded, path, _ = discoveries[name]
     families, trusted, tasks = read_run(path)
     seed_ids = seed_id_values(loaded.seed_db, loaded.primary_keys)
-    archive = json.loads((path / "topology_report.json").read_text())["fingerprints"]
+    archive = json.loads((path / "sampler" / "topology_report.json").read_text())["fingerprints"]
     checked, changed_hashes = 0, []
 
     def closed(episode):
-        return not missing_provenance(episode, loaded.write_tools, strict_public_closure=True, seed_ids=seed_ids)
+        return not missing_provenance(episode, loaded.write_tools, seed_ids=seed_ids)
 
     def comparable(ledger):
         return [(e.tool_name, e.arguments, e.observation_data, e.returned_error_code, e.returned_ok, e.commit_recorded)
@@ -606,14 +605,17 @@ def test_deterministic_repeat_and_resume(discoveries, name, tmp_path):
     repeated = pipeline.run_pipeline(loaded, out)
     assert repeated == expected
     assert "elapsed_seconds" not in repeated
-    for artifact in (*pipeline.FILES, "manifest.json"):
+    for artifact in ("dataset.toml", "MANIFEST.sha256", "public/tasks.jsonl", "private/setup.jsonl",
+                     "private/verifiers.jsonl", "private/solutions.jsonl"):
         assert (out / artifact).read_bytes() == (source / artifact).read_bytes(), artifact
+    for artifact in (*pipeline.SAMPLER_FILES, "resume_manifest.json"):
+        assert (out / "sampler" / artifact).read_bytes() == (source / "sampler" / artifact).read_bytes(), artifact
     budget = InvocationBudget()
     assert pipeline.run_pipeline(loaded, out, resume=True, budget=budget) == repeated
     assert budget.total == 0
     with pytest.raises(ValueError, match="SHA-256 mismatch"):
         pipeline.run_pipeline(loaded, out, SynthesisRequest(rng_seed=1), resume=True)
-    payload = out / "candidates.jsonl"
+    payload = out / "sampler" / "candidates.jsonl"
     payload.write_bytes(payload.read_bytes() + b"\n")
     with pytest.raises(ValueError, match="SHA-256 mismatch"):
         pipeline.run_pipeline(loaded, out, resume=True)
@@ -623,7 +625,7 @@ def test_selection_weights_connected_split_and_reserve(discoveries):
     loaded, path, _ = discoveries[ORDER]
     families, _, tasks = read_run(path)
     feasible = freeze_feasible_factor_pairs(loaded.spec_pack)
-    report = json.loads((path / "selection_report.json").read_text())
+    report = json.loads((path / "sampler" / "selection_report.json").read_text())
     assert feasible == {tuple(map(tuple, pair)) for pair in report["p_feasible"]}
     realized = set().union(*(factor_pairs(f, loaded.spec_pack) for f in families.values()))
     assert realized <= feasible
@@ -674,8 +676,9 @@ def test_family_rollback_and_atomic_snapshot(discoveries, tmp_path, monkeypatch)
 
     out = tmp_path / "rolled-back"
     assert pipeline.run_pipeline(loaded, out, sources=[OneTwin()], grounder=reject_refusal)["tasks"] == 0
-    for name in pipeline.FILES[:3]:
-        assert not list(read_artifacts(out / name))
+    assert not load_task_dataset(out).blueprints
+    for name in ("candidates.jsonl", "candidates_trusted.jsonl"):
+        assert not list(read_artifacts(out / "sampler" / name))
     out = tmp_path / "committed"
     writing = pipeline._json
 
@@ -690,9 +693,10 @@ def test_family_rollback_and_atomic_snapshot(discoveries, tmp_path, monkeypatch)
             pipeline.run_pipeline(loaded, out, sources=[OneTwin()], grounder=ground)
     assert not out.exists()
     assert pipeline.run_pipeline(loaded, out, sources=[OneTwin()], grounder=ground)["tasks"] == 2
-    assert {t.task_id for t in read_artifacts(out / "tasks.jsonl")} == {m.member_id for m in twin.members}
-    assert {type(a) for a in chain.from_iterable(read_artifacts(out / f) for f in pipeline.FILES[:2])} == {
-        CandidateFamily, CandidateTrusted}
+    assert {t.task_id for t in load_task_dataset(out).blueprints} == {m.member_id for m in twin.members}
+    assert {type(a) for a in chain.from_iterable(
+        read_artifacts(out / "sampler" / f) for f in ("candidates.jsonl", "candidates_trusted.jsonl")
+    )} == {CandidateFamily, CandidateTrusted}
 
 
 def test_step2_architecture_and_removed_entrypoint():
@@ -721,5 +725,5 @@ def test_schema_examples_do_not_ground_seeded_operands(discoveries, tmp_path):
                      tool_specs=({"name": tool.name, "description": tool.description, "input_schema": tool.input_schema,
                                   "output_schema": tool.output_schema},),
                      turns=(PolicyTurn(1, (TurnCall("1", tool.name, args, success_observation(args)),), None),))
-    assert missing_provenance(record, legacy.write_tools, strict_public_closure=True,
+    assert missing_provenance(record, legacy.write_tools,
                               seed_ids=seed_id_values(legacy.seed_db, legacy.primary_keys)) == {args["reservation_id"]}

@@ -7,7 +7,7 @@ import random
 import re
 import typing
 from collections.abc import Iterable, Iterator
-from dataclasses import asdict, dataclass, field, is_dataclass, replace
+from dataclasses import asdict, dataclass, field, is_dataclass
 from functools import cache
 from pathlib import Path
 from types import UnionType
@@ -24,8 +24,8 @@ __all__ = [
     "CANDIDATE_FAMILY_SCHEMA_VERSION", "CANDIDATE_TRUSTED_SCHEMA_VERSION", "TASK_BLUEPRINT_SCHEMA_VERSION",
     "BehaviorDescriptor", "CallStep", "CandidateFamily", "CandidateMember", "CandidateSource", "CandidateTrusted",
     "IsolatedRefusalProbe", "ProvenanceRef", "PublicEnvironmentFactory",
-    "TurnGroup", "artifact_payload", "decode_artifact", "decode_blueprint", "encode_artifact", "read_artifacts",
-    "sha256", "write_artifacts",
+    "TurnGroup", "artifact_payload", "decode_artifact", "decode_blueprint", "encode_artifact", "normalize_json",
+    "read_artifacts", "sha256", "wire_record", "write_artifacts",
 ]
 
 CANDIDATE_FAMILY_SCHEMA_VERSION: Final = "candidate-family/1"
@@ -143,13 +143,13 @@ type Artifact = CandidateFamily | CandidateTrusted | TaskBlueprint
 def sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
-def _normalize(value: Any) -> types.JSONValue:
+def normalize_json(value: Any) -> types.JSONValue:
     if isinstance(value, (set, frozenset)):
-        return sorted((_normalize(item) for item in value), key=types.canonical_json_bytes)
+        return sorted((normalize_json(item) for item in value), key=types.canonical_json_bytes)
     if isinstance(value, (list, tuple)):
-        return [_normalize(item) for item in value]
+        return [normalize_json(item) for item in value]
     if isinstance(value, dict):
-        return {k: _normalize(item) for k, item in value.items()}
+        return {k: normalize_json(item) for k, item in value.items()}
     return cast(types.JSONValue, value)
 
 def artifact_payload(value: Artifact, *, bundle_dir: Path | None = None) -> types.JSONObject:
@@ -165,7 +165,7 @@ def artifact_payload(value: Artifact, *, bundle_dir: Path | None = None) -> type
         for member in doc["members"]:
             for clue in member["public_clue_sources"]:
                 clue["parent_entity_key"] = clue.pop("parent_key")
-    normalized = _normalize(doc)
+    normalized = normalize_json(doc)
     if not types.is_json_object(normalized):
         raise ValueError("artifact must be a finite JSON object")
     return cast(types.JSONObject, normalized)
@@ -216,14 +216,14 @@ def _wire_value(kind: Any, value: Any, path: str) -> Any:
     elif isinstance(value, dict) and origin is dict:
         return {k: _wire_value(args[1], v, f"{path}.{k}") for k, v in value.items()}
     elif isinstance(value, dict) and (is_dataclass(kind) or typing.is_typeddict(kind)):
-        return _wire_record(kind, value, path)
+        return wire_record(kind, value, path)
     elif origin is typing.NotRequired:
         return _wire_value(args[0], value, path)
     elif type(value) is kind or kind is float and type(value) is int:
         return value
     raise ValueError(f"{path}: invalid {kind}")
 
-def _wire_record(kind: Any, raw: dict[str, Any], path: str) -> Any:
+def wire_record(kind: Any, raw: dict[str, Any], path: str) -> Any:
     doc = raw.copy()
     if kind is ProvenanceRef:
         _alias(doc, "parent_key", "parent_entity_key")
@@ -245,32 +245,20 @@ def _wire_record(kind: Any, raw: dict[str, Any], path: str) -> Any:
         raise ValueError(f"{path}: {exc}") from exc
 
 def decode_blueprint(raw: types.JSONObject) -> TaskBlueprint:
-    """Decode a V4 blueprint or a versionless V2/V3 blueprint."""
+    """Decode a strictly versioned task-blueprint/1 JSON object."""
     if not types.is_json_object(raw):
         raise ValueError("blueprint must be a finite UTF-8 JSON object")
     doc: dict[str, Any] = dict(raw)
-    if "schema_version" in doc:
-        if doc.pop("schema_version") != TASK_BLUEPRINT_SCHEMA_VERSION:
-            raise ValueError("unsupported task blueprint schema_version")
-        if "seed_override_path" in doc or "seed_override_relpath" not in doc:
-            raise ValueError("task-blueprint/1 requires seed_override_relpath")
-        path = doc.pop("seed_override_relpath")
-        doc["seed_override_path"] = validate_seed_relpath(path) if path is not None else None
-    bp = cast(TaskBlueprint, _wire_record(TaskBlueprint, doc, TASK_BLUEPRINT_SCHEMA_VERSION))
-    if "schema_version" in raw:
-        if bp.bucket not in BUCKETS:
-            raise ValueError(f"{TASK_BLUEPRINT_SCHEMA_VERSION}.bucket: unsupported bucket {bp.bucket!r}")
-        return bp
-    refused = {outcome.policy_id for outcome in bp.output_spec.expected_outcomes
-               if outcome.status == "refused" and outcome.policy_id is not None}
-    tier = bp.signature_4d[3]
-    inferred = next(iter(refused)) if len(refused) == 1 else (
-        tier if not refused and tier in bp.policy_ids else None)
-    return replace(bp, policy_id=bp.policy_id if "policy_id" in doc else bp.output_spec.expected_policy_id or inferred,
-                   workspace_assertions=tuple(
-                       replace(a, exact="\n".join(a.contains), exact_lines=True)
-                       if a.exact is None and a.contains and "exact" not in raw_assertion else a
-                       for a, raw_assertion in zip(bp.workspace_assertions, doc.get("workspace_assertions", ()), strict=True)))
+    if doc.pop("schema_version", None) != TASK_BLUEPRINT_SCHEMA_VERSION:
+        raise ValueError("task-blueprint/1 schema_version is required")
+    if "seed_override_path" in doc or "seed_override_relpath" not in doc:
+        raise ValueError("task-blueprint/1 requires seed_override_relpath")
+    path = doc.pop("seed_override_relpath")
+    doc["seed_override_path"] = validate_seed_relpath(path) if path is not None else None
+    bp = cast(TaskBlueprint, wire_record(TaskBlueprint, doc, TASK_BLUEPRINT_SCHEMA_VERSION))
+    if bp.bucket not in BUCKETS:
+        raise ValueError(f"{TASK_BLUEPRINT_SCHEMA_VERSION}.bucket: unsupported bucket {bp.bucket!r}")
+    return bp
 
 def decode_artifact(payload: str | bytes | types.JSONObject) -> Artifact:
     raw = types.parse_json(payload) if isinstance(payload, (str, bytes)) else payload
@@ -278,14 +266,16 @@ def decode_artifact(payload: str | bytes | types.JSONObject) -> Artifact:
         raise ValueError("artifact must be a finite UTF-8 JSON object")
     match raw.get("schema_version"):
         case "candidate-family/1":
-            family = cast(CandidateFamily, _wire_record(CandidateFamily, raw, CANDIDATE_FAMILY_SCHEMA_VERSION))
+            family = cast(CandidateFamily, wire_record(CandidateFamily, raw, CANDIDATE_FAMILY_SCHEMA_VERSION))
             if not family.members:
                 raise ValueError("candidate-family/1.members must be non-empty")
             return family
         case "candidate-trusted/1":
-            return cast(CandidateTrusted, _wire_record(CandidateTrusted, raw, CANDIDATE_TRUSTED_SCHEMA_VERSION))
-        case _:
+            return cast(CandidateTrusted, wire_record(CandidateTrusted, raw, CANDIDATE_TRUSTED_SCHEMA_VERSION))
+        case "task-blueprint/1":
             return decode_blueprint(raw)
+        case version:
+            raise ValueError(f"unsupported artifact schema_version: {version!r}")
 
 def read_artifacts(path: Path) -> Iterator[Artifact]:
     with path.open(encoding="utf-8") as stream:

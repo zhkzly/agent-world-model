@@ -70,6 +70,12 @@ def verify_clinic_freeze(bench_dir: Path) -> dict[str, object]:
     return cast(dict[str, object], manifest)
 
 
+def clinic_taskset_digest(bench_dir: Path) -> str:
+    """Return the verified SHA-256 digest of benchmarks/clinic_ops/FREEZE.json."""
+    verify_clinic_freeze(bench_dir)
+    return file_sha256(bench_dir.resolve() / "FREEZE.json")
+
+
 def load_clinic_env_package(bench_dir: Path, *, seed_db: Path) -> LoadedEnvironment:
     """Mount frozen benchmarks/clinic_ops externally under LoadedEnvironment (policy_role='sealed_ood_eval')."""
     from benchmarks.clinic_ops.service import (
@@ -119,6 +125,8 @@ def load_clinic_env_package(bench_dir: Path, *, seed_db: Path) -> LoadedEnvironm
         work = work_db.resolve()
         if work.is_relative_to(root):
             raise ValueError("work_db must be stored outside benchmarks/clinic_ops/")
+        if seed_override is not None and seed_override.is_symlink():
+            raise ValueError(f"seed_override cannot be a symlink: {seed_override}")
         source = (seed_override if seed_override is not None else seed).resolve()
         if not source.is_file():
             raise FileNotFoundError(source)

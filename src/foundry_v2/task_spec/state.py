@@ -26,15 +26,15 @@ def objects(data: JSONValue) -> list[JSONObject]:
         return [row for value in data for row in objects(value)]
     return []
 
-def _projects(actual: JSONValue, expected: JSONValue) -> bool:
+def projects(actual: JSONValue, expected: JSONValue) -> bool:
     if isinstance(expected, dict):
-        return isinstance(actual, dict) and all(k in actual and _projects(actual[k], v) for k, v in expected.items())
+        return isinstance(actual, dict) and all(k in actual and projects(actual[k], v) for k, v in expected.items())
     if isinstance(expected, list):
         if not isinstance(actual, list) or len(actual) != len(expected):
             return False
         remaining = actual.copy()
         for item in expected:
-            index = next((i for i, other in enumerate(remaining) if _projects(other, item)), None)
+            index = next((i for i, other in enumerate(remaining) if projects(other, item)), None)
             if index is None:
                 return False
             remaining.pop(index)
@@ -43,8 +43,8 @@ def _projects(actual: JSONValue, expected: JSONValue) -> bool:
 
 def contains(data: JSONValue, expected: JSONValue) -> bool:
     if isinstance(expected, list):
-        return bool(expected) and _projects(data, expected)
-    return isinstance(expected, dict) and bool(expected) and any(_projects(row, expected) for row in objects(data))
+        return bool(expected) and projects(data, expected)
+    return isinstance(expected, dict) and bool(expected) and any(projects(row, expected) for row in objects(data))
 
 def _where(fields: JSONObject) -> str:
     return " AND ".join(f"{ident(key)} IS ?" for key in fields)

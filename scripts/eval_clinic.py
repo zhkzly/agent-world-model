@@ -18,18 +18,19 @@ if str(_REPO_ROOT) not in sys.path:
 from benchmarks.clinic_ops.service import (  # noqa: E402
     CLOCK_UTC,
     DOMAIN_ID,
-    PRIMARY_KEYS,
     RPC_TIMEOUT_CODE,
-    WRITE_TOOLS,
-    ClinicOpsEnvironment,
     build_clinic_spec_pack,
-    seed_clinic_db,
 )
 from benchmarks.clinic_ops.suite import build_clinic_suite  # noqa: E402
 
-from foundry_v2.env_gen.clinic_adapter import verify_clinic_freeze  # noqa: E402
-from foundry_v2.episodes import append_episode_jsonl  # noqa: E402
+from foundry_v2.env_gen.clinic_adapter import (  # noqa: E402
+    clinic_taskset_digest,
+    load_clinic_env_package,
+    verify_clinic_freeze,
+)
+from foundry_v2.env_gen.loader import file_sha256  # noqa: E402
 from foundry_v2.openai_driver import OpenAIChatDriver  # noqa: E402
+from foundry_v2.run_bundle import RunBundleWriter, RunEnvironment, RunMeta  # noqa: E402
 from foundry_v2.runner import run_episode, summarize_episodes  # noqa: E402
 from foundry_v2.spec_pack import save_spec_pack  # noqa: E402
 
@@ -76,40 +77,41 @@ def main(argv: Sequence[str] | None = None) -> None:
         print(f"Wrote freeze manifest: {out}")
         return
 
-    verify_freeze_manifest(bench_dir)
-    spec = build_clinic_spec_pack()
+    freeze_digest = clinic_taskset_digest(bench_dir)
     suite = build_clinic_suite()
     args.output_dir.mkdir(parents=True, exist_ok=True)
-    jsonl_path = args.output_dir / "episodes.jsonl"
-    if jsonl_path.exists():
-        jsonl_path.unlink()
 
     records = []
     with tempfile.TemporaryDirectory(prefix="clinic_eval_") as tmp:
         seed_db = Path(tmp) / "seed.db"
-        seed_clinic_db(seed_db)
+        loaded = load_clinic_env_package(bench_dir, seed_db=seed_db)
+        env_digest, seed_digest = loaded.verify_bundle(), file_sha256(loaded.seed_db)
+        meta = RunMeta(
+            run_kind="eval", model_id=args.model, driver_id="openai-chat", max_turns=args.max_turns,
+            split="sealed_ood", taskset_kind="clinic_ops_frozen", taskset_digest=freeze_digest,
+            environments={DOMAIN_ID: RunEnvironment(env_digest, seed_digest, "sealed_ood_eval")},
+            max_tokens=args.max_tokens,
+        )
+        writer = RunBundleWriter(args.output_dir, meta)
         for task in suite:
             work_db = Path(tmp) / f"{task.task_id}.db"
-            env = ClinicOpsEnvironment(seed_db, work_db)
             driver = OpenAIChatDriver(
-                model_id=args.model,
-                base_url=args.base_url,
-                api_key=args.api_key,
-                max_turns=args.max_turns,
-                max_tokens=args.max_tokens,
+                model_id=args.model, base_url=args.base_url, api_key=args.api_key,
+                max_turns=args.max_turns, max_tokens=args.max_tokens,
             )
             rec = run_episode(
-                env=env,
-                write_tools=WRITE_TOOLS,
+                env=loaded.env_factory(work_db),
+                write_tools=loaded.write_tools,
                 task=task,
                 driver=driver,
-                seed_db=seed_db,
+                seed_db=loaded.seed_db,
                 final_db=work_db,
-                primary_keys=PRIMARY_KEYS,
-                policy_doc=spec.policy_text(),
+                primary_keys=loaded.primary_keys,
+                policy_doc=loaded.spec_pack.policy_text(),
             )
-            append_episode_jsonl(jsonl_path, rec)
+            writer.append_episode(rec, split="sealed_ood", env_digest=env_digest, seed_digest=seed_digest)
             records.append(rec)
+        writer.seal()
 
     summary = summarize_episodes(records)
     (args.output_dir / "summary.json").write_text(

@@ -14,7 +14,7 @@ from foundry_v2.snapshot import RowChange, WriteRule, open_readonly_sqlite
 from foundry_v2.spec_pack import SpecPack
 from foundry_v2.task_spec import state
 from foundry_v2.task_spec.blueprint import AggregateCheck, Op, ProcessSpec, RowMatch, RowReference
-from foundry_v2.task_spec.replay import Reads, _visible, seed_id_values
+from foundry_v2.task_spec.replay import Reads, seed_id_values, token_visible
 from foundry_v2.types import JSONObject, JSONValue, canonical_json_bytes
 from foundry_v2.types import json_fields_match as matches
 
@@ -31,7 +31,7 @@ def project_details(data: JSONObject, schema: JSONObject, related: list[JSONObje
         if not isinstance(fields, dict) or not (shared := fields.keys() & related[0].keys()):
             continue
         expected: list[JSONValue] = [{k: row[k] for k in shared} for row in related]
-        if not state._projects(data.get(name), expected):
+        if not state.projects(data.get(name), expected):
             return None
         projection[name] = expected
     return projection
@@ -214,7 +214,7 @@ def natural_attribute_uniqueness_ok(
     """Check a proposed natural locator against its actual distractors and cited documents."""
     ids = seed_id_values(seed, keys)
     folded = instruction.casefold()
-    if any(_visible(pk, instruction) or (len(pk) >= 4 and pk.casefold() in folded) for pk in ids):
+    if any(token_visible(pk, instruction) or (len(pk) >= 4 and pk.casefold() in folded) for pk in ids):
         return False
     docs: list[tuple[set[str], str]] = []
     if workspace and targets:
@@ -231,10 +231,10 @@ def natural_attribute_uniqueness_ok(
     labels_count = Counter(label.casefold() for labels, _ in docs for label in labels)
     def cited(context: str) -> list[str]:
         return [text for labels, text in docs if any(labels_count[label.casefold()] == 1
-                                                     and _visible(label, context) for label in labels)]
+                                                     and token_visible(label, context) for label in labels)]
     def identifies(actual: NaturalAttributes, alternatives: list[NaturalAttributes], context: str, documents: list[str]) -> bool:
         for text in (context, *(context + "\n" + doc for doc in documents)):
-            clues = {k: v for k, v in actual.items() if _visible(v, text)}
+            clues = {k: v for k, v in actual.items() if token_visible(v, text)}
             if clues and all(not clues.items() <= other.items() for other in alternatives):
                 return True
         return False

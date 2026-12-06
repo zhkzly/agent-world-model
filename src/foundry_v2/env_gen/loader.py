@@ -578,6 +578,7 @@ def mount_env_package(bundle_dir: Path, spec: SpecPack | None = None, *, verify_
     """Mount an EnvPackage v1 bundle with strict meta, capability, SQLite, and digest verification."""
     bundle = _reject_root_symlink(bundle_dir)
     meta = parse_env_toml(bundle / _ENV_TOML_NAME)
+    _reject_symlink(bundle / meta.spec_pack, "spec_pack.json")
     loaded_spec = spec if spec is not None else load_spec_pack(bundle / meta.spec_pack)
     if meta.domain_id != loaded_spec.domain_id or meta.version != loaded_spec.version:
         raise ValueError("env.toml domain_id/version mismatch against spec_pack.json")

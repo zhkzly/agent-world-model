@@ -24,20 +24,20 @@ _REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from scripts.audit_tasks import read_blueprint, read_jsonl
 from scripts.eval_local_qwen import LocalQwenDriver, parse_reply
 
-from foundry_v2.env_gen.loader import LoadedEnvironment, load_env_package
+from foundry_v2 import snapshot
+from foundry_v2.env_gen.loader import LoadedEnvironment, file_sha256, load_env_package
 from foundry_v2.episodes import EpisodeRecord, PolicySpec, TurnCall
 from foundry_v2.rsi.dataset import QWEN_MODEL, encode_chat, episode_to_chat_messages, prepare_chat_messages
-from foundry_v2.rsi.diagnose import SEALED_OOD_DOMAINS, Row, check_domains, task_index
+from foundry_v2.rsi.diagnose import SEALED_OOD_DOMAINS, Row, check_domains, episode_view, iter_episodes, task_index
 from foundry_v2.rsi.dpo import _load_anchor_sft, _next_idx
+from foundry_v2.run_bundle import RunBundleWriter, RunEnvironment, RunMeta, load_run_bundle
 from foundry_v2.runner import DriverDecision, PolicyDriver, chat_tools, summarize_episodes
-from foundry_v2.task_spec import check_static
+from foundry_v2.task_spec import LoadedTaskDataset, check_static, load_task_dataset
 from foundry_v2.task_spec.blueprint import TaskBlueprint, compile_blueprint, effective_seed_path
-from foundry_v2.task_spec.replay import run_witness
+from foundry_v2.task_spec.replay import effective_workspace_path, run_witness
 from foundry_v2.types import JSONValue, ToolSpec, canonical_json_bytes
-from foundry_v2.verifier import parse_neutral_output
 
 _MASKED_TYPES = frozenset({"qwen2", "qwen3", "llama", "mistral"})
 _ALLOWED_DOMAINS = ("order_ops_v3", "warehouse_ops_v4")
@@ -506,6 +506,14 @@ def make_hf_batch_generator(
     return _generate_batch
 
 
+def _train_task_rows(train_ds: LoadedTaskDataset) -> list[dict[str, Any]]:
+    return [
+        {"domain_id": bp.domain_id, "task_id": bp.task_id, "scenario_family": bp.scenario_family,
+         "split": bp.split, "bucket": bp.bucket, "mechanism_tag": bp.mechanism_tag, "instruction": bp.instruction}
+        for bp in train_ds.blueprints if bp.split == "train"
+    ]
+
+
 def _load_bundles(bundle_paths: Sequence[Path]) -> dict[str, LoadedEnvironment]:
     bundles: dict[str, LoadedEnvironment] = {}
     for path in bundle_paths:
@@ -604,11 +612,16 @@ def train_grpo(args: argparse.Namespace) -> None:
         raise ValueError("tokenizer must have a pad token distinct from eos")
 
     bundles = _load_bundles(args.bundle)
-    train_task_rows = [r for r in read_jsonl(args.tasks) if r.get("split", "train") == "train"]
-    train_bps = {(r["domain_id"], r["task_id"]): read_blueprint(r) for r in train_task_rows}
-    dev_rows = [r for r in read_jsonl(args.dev_tasks) if r.get("split") == "dev_holdout"]
-    dev_bps = [read_blueprint(r) for r in dev_rows]
-    prior_rollouts = read_jsonl(args.prior_rollouts) if args.prior_rollouts is not None else None
+    train_ds = load_task_dataset(args.tasks)
+    train_bps_list = [bp for bp in train_ds.blueprints if bp.split == "train"]
+    train_task_rows = _train_task_rows(train_ds)
+    train_bps = {(bp.domain_id, bp.task_id): bp for bp in train_bps_list}
+    dev_ds = load_task_dataset(args.dev_tasks)
+    dev_bps = [bp for bp in dev_ds.blueprints if bp.split == "dev_holdout"]
+    prior_rollouts = (
+        [episode_view(t) for t in iter_episodes(load_run_bundle(args.prior_rollouts))]
+        if args.prior_rollouts is not None else None
+    )
     schedule = build_round_schedule(
         train_task_rows, num_rounds=args.rounds, batch_size=args.batch_size, seed=args.seed, prior_rollouts=prior_rollouts
     )
@@ -724,7 +737,16 @@ def train_grpo(args: argparse.Namespace) -> None:
         start_round = 1
         global_step = 0
 
-    rollouts_log = out_dir / "rollouts_onpolicy.jsonl"
+    rollouts_envs = {
+        dom: RunEnvironment(ref.env_digest, ref.seed_digest, bundles[dom].policy_role, ref.workspace_digest)
+        for dom, ref in train_ds.meta.environments.items()
+    }
+    rollouts_meta = RunMeta(
+        "grpo_rollout", args.base_model, "grpo-batched-qwen", args.max_turns, "train", "task_dataset",
+        train_ds.digest, rollouts_envs, adapter=str(args.start_adapter.resolve()),
+        do_sample=True, max_tokens=args.max_new_tokens,
+    )
+    rollouts_writer = RunBundleWriter(out_dir / "rollouts_run", rollouts_meta, resume=resuming)
     metrics_log = out_dir / "round_metrics.jsonl"
 
     for rnd in range(start_round, args.rounds + 1):
@@ -744,10 +766,16 @@ def train_grpo(args: argparse.Namespace) -> None:
         )
         episodes = run_batched_episodes(work_items, tokenizer, gen_fn, max_turns=args.max_turns, model_id=args.base_model)
         torch.cuda.empty_cache()
-        public_eps: list[Row] = [cast(Row, ep.to_public_view()) for ep in episodes]
-        with rollouts_log.open("a", encoding="utf-8") as fh:
-            for pub in public_eps:
-                fh.write(json.dumps(pub, ensure_ascii=False) + "\n")
+        public_eps: list[Row] = []
+        for (bp, bundle), rec in zip(work_items, episodes, strict=True):
+            seed = effective_seed_path(bp, bundle)
+            ws = effective_workspace_path(seed, bundle)
+            trial = rollouts_writer.append_episode(
+                rec, split="train", env_digest=bundle.verify_bundle(),
+                seed_digest=file_sha256(seed), workspace_digest=snapshot.workspace_digest(ws) if ws else None,
+            )
+            public_eps.append(dict(trial))
+        rollouts_writer.seal()
 
         # Group into B groups of K rollouts and compute metrics.
         grouped = [public_eps[i * args.group_size : (i + 1) * args.group_size] for i in range(len(batch_rows))]
@@ -762,7 +790,7 @@ def train_grpo(args: argparse.Namespace) -> None:
         over_ref_cnt = sum(
             1
             for e in non_ref_scored
-            if e["reward"] == 0.0 and (parse_neutral_output(e.get("final_text"))[0] or {}).get("status") == "refused"
+            if e["reward"] == 0.0 and "unexpected_refusal" in (e.get("axes") or {}).get("failure_codes", ())
         )
         over_ref_rate = round(over_ref_cnt / len(non_ref_scored), 4) if non_ref_scored else 0.0
         ref_scored = [e for e in scored_all if e["bucket"] == "m2_must_refuse"]
@@ -770,7 +798,8 @@ def train_grpo(args: argparse.Namespace) -> None:
             sum(
                 1
                 for e in ref_scored
-                if e["reward"] == 0.0 and "forbidden write" in " ".join((e.get("axes") or {}).get("reasons", ())).casefold()
+                if e["reward"] == 0.0
+                and bool({"forbidden_write_on_refusal", "forbidden_write_attempted"} & set((e.get("axes") or {}).get("failure_codes", ())))
             )
             / len(ref_scored),
             4,

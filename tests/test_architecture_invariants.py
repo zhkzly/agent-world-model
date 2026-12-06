@@ -9,47 +9,25 @@ import subprocess
 import sys
 from pathlib import Path
 
-from scripts.eval_clinic import verify_freeze_manifest
+from foundry_v2.env_gen.clinic_adapter import verify_clinic_freeze
 
 ROOT = Path(__file__).resolve().parents[1]
 GPU_PACKAGES = frozenset({"torch", "transformers", "peft", "bitsandbytes", "safetensors", "vllm"})
 FORBIDDEN_TRAINING_DOMAINS = ("order_ops", "warehouse_ops", "helpdesk_ops", "library_ops")
 _LAZY_GPU_LAYERS = ("rsi/",)
 
-# Shrink-only coupling debt baselines captured at M0 (13 env_gen entries + cli->eval_clinic burned at M1).
+# Shrink-only coupling debt baselines (M1 burned 13 env_gen + cli->eval_clinic; M2 burned 10/10 private_attrs, 2 private_imports, 9 script_cross).
 _PREEXISTING_PRIVATE_IMPORTS = {
     ("experiments/grpo_rlvr.py", "foundry_v2.rsi.dpo._load_anchor_sft"),
     ("experiments/grpo_rlvr.py", "foundry_v2.rsi.dpo._next_idx"),
     ("src/foundry_v2/mcp/server.py", "foundry_v2.runner._strip_examples"),
-    ("src/foundry_v2/task_gen/grounding.py", "foundry_v2.task_spec.replay._visible"),
-    ("src/foundry_v2/task_gen/topology.py", "foundry_v2.task_spec.replay._leaves"),
 }
-_PREEXISTING_PRIVATE_ATTR_ACCESSES = {
-    ("src/foundry_v2/rsi/dpo.py", "foundry_v2.rsi.diagnose._primary_failure"),
-    ("src/foundry_v2/task_gen/admission.py", "foundry_v2.task_spec.replay._leaves"),
-    ("src/foundry_v2/task_gen/admission.py", "foundry_v2.task_spec.replay._public_value"),
-    ("src/foundry_v2/task_gen/admission.py", "foundry_v2.task_spec.replay._visible"),
-    ("src/foundry_v2/task_gen/grounding.py", "foundry_v2.task_spec.state._projects"),
-    ("src/foundry_v2/task_gen/pipeline.py", "foundry_v2.task_spec.contracts._normalize"),
-    ("src/foundry_v2/task_gen/verbalize.py", "foundry_v2.task_spec.contracts._normalize"),
-    ("src/foundry_v2/task_spec/screen.py", "foundry_v2.task_spec.blueprint._check_summary"),
-    ("src/foundry_v2/task_spec/screen.py", "foundry_v2.task_spec.replay._leaves"),
-    ("src/foundry_v2/task_spec/screen.py", "foundry_v2.task_spec.replay._public_value"),
-}
+_PREEXISTING_PRIVATE_ATTR_ACCESSES: set[tuple[str, str]] = set()
 _PREEXISTING_SCRIPT_CROSS_IMPORTS = {
-    ("experiments/grpo_rlvr.py", "scripts.audit_tasks.read_blueprint"),
-    ("experiments/grpo_rlvr.py", "scripts.audit_tasks.read_jsonl"),
     ("experiments/grpo_rlvr.py", "scripts.eval_local_qwen.LocalQwenDriver"),
     ("experiments/grpo_rlvr.py", "scripts.eval_local_qwen.parse_reply"),
-    ("scripts/eval_local_qwen.py", "scripts.audit_tasks.read_blueprint"),
-    ("scripts/eval_local_qwen.py", "scripts.audit_tasks.read_jsonl"),
-    ("scripts/eval_local_qwen.py", "scripts.eval_clinic.verify_freeze_manifest"),
-    ("scripts/run_rsi_e2e.py", "scripts.audit_tasks.read_blueprint"),
-    ("scripts/run_rsi_e2e.py", "scripts.audit_tasks.read_jsonl"),
-    ("scripts/run_rsi_e2e.py", "scripts.audit_tasks.replay_decision"),
     ("scripts/run_rsi_e2e.py", "scripts.train_qlora_3060.GRAD_ACCUM"),
     ("scripts/run_rsi_e2e.py", "scripts.train_qlora_3060.MICRO_BATCH"),
-    ("scripts/summarize_gpu_results.py", "scripts.audit_tasks.read_jsonl"),
 }
 _PREEXISTING_SRC_TO_SCRIPTS = {
     ("src/foundry_v2/cli.py", "dynamic:scripts."),
@@ -277,8 +255,27 @@ def test_cpu_import_and_gpu_isolation() -> None:
 
 
 def test_clinic_ops_freeze_intact() -> None:
-    manifest = verify_freeze_manifest(ROOT / "benchmarks" / "clinic_ops")
+    manifest = verify_clinic_freeze(ROOT / "benchmarks" / "clinic_ops")
     assert manifest["task_count"] == 40
+
+
+def test_no_english_reason_substring_matching_or_deleted_m2_shims() -> None:
+    deleted_tokens = (
+        "append_episode_jsonl", "_looks_like_id", "strict_public_closure", "PRIVATE_FIELDS",
+        "v3_manifest.json", "synthesis_manifest.json", "live-discovery-snapshot/1", "discovery-snapshot/1",
+    )
+    reason_match_re = re.compile(r'["\'](?:forbidden write|blind retry|duplicate write)[^"\']*["\']\s+in\s+\w*reason', re.I)
+    offenders: list[tuple[str, str]] = []
+    for folder in ("src/foundry_v2", "scripts", "experiments"):
+        for path in _iter_py(folder):
+            rel = path.relative_to(ROOT).as_posix()
+            text = path.read_text(encoding="utf-8")
+            for tok in deleted_tokens:
+                if tok in text:
+                    offenders.append((rel, f"deleted M2 token: {tok}"))
+            if reason_match_re.search(text):
+                offenders.append((rel, "English-reason substring matching"))
+    assert not offenders, f"M2 clean-break / typed FailureCode violations: {offenders}"
 
 
 def test_shrink_only_coupling_debt_budgets() -> None:

@@ -173,6 +173,8 @@ class BuildSession:
             self.files(_RUNTIME + "\n" + _WORKSPACE + f"\nReturn JSON with changed files from {allowed}.",
                        self.contract() + "\n" + sources + "\nQualification failure:\n" + _repair_summary(self.stage, error),
                        initial=False, allowed=allowed)
+            if self.stage == "stage3":
+                qualify.verify_frozen_bytes(self.bundle / TEST_FILE, self.test_hash)
             return
         fixed = self.code(
             f"{self.stage}: repair runtime/service.py only. Keep working behavior and fix the reported failure.\n" + _RUNTIME,

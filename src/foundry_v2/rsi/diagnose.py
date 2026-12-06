@@ -8,16 +8,17 @@ from math import isclose, sqrt
 from typing import Any, Literal, cast, get_args
 
 from foundry_v2.episodes import EpisodeRecord
-from foundry_v2.task_spec import BUCKETS, MechanismTag, TaskBlueprint
-from foundry_v2.verifier import parse_neutral_output
+from foundry_v2.run_bundle import LoadedRunBundle
+from foundry_v2.task_spec import BUCKETS, LoadedTaskDataset, MechanismTag, TaskBlueprint
 
 SEALED_OOD_DOMAINS = frozenset({"clinic_ops"})
 FailureMode = Literal["blind_retry_after_drop", "missing_state_verification", "forbidden_write_on_refusal",
     "over_refusal_at_boundary", "collateral_mutation", "incomplete_composite_chain", "schema_or_output_error", "other_failure"]
 type TaskKey = tuple[str, str]
 type Row = dict[str, Any]
-type TaskManifest = Sequence[Row | TaskBlueprint] | Mapping[Any, Row | TaskBlueprint]
+type TaskManifest = LoadedTaskDataset | Sequence[Row | TaskBlueprint] | Mapping[Any, Row | TaskBlueprint]
 type Episode = Row | EpisodeRecord
+type EpisodeStream = LoadedRunBundle | Iterable[Episode]
 TWIN_PAIRS = (BUCKETS[1:3], BUCKETS[3:])
 NORMAL_TAGS = ("l1_direct", "l2_chain", "l4_composite")
 REPLAY_MIX = (0.6, 0.2, 0.2)
@@ -65,7 +66,10 @@ def check_domains(domains: Iterable[str], allowed: Iterable[str]) -> None:
 
 def task_index(manifest: TaskManifest) -> dict[TaskKey, Row]:
     indexed: dict[TaskKey, Row] = {}
-    entries = manifest.items() if isinstance(manifest, Mapping) else enumerate(manifest)
+    items: Sequence[Row | TaskBlueprint] | Mapping[Any, Row | TaskBlueprint] = (
+        manifest.blueprints if isinstance(manifest, LoadedTaskDataset) else manifest
+    )
+    entries = items.items() if isinstance(items, Mapping) else enumerate(items)
     for key, record in entries:
         row = asdict(record) if isinstance(record, TaskBlueprint) else record
         domain, task = key if isinstance(key, tuple) else (None, key)
@@ -76,6 +80,16 @@ def task_index(manifest: TaskManifest) -> dict[TaskKey, Row]:
             raise ValueError(f"sealed OOD domain: {domain}")
         indexed[domain, task] = row
     return indexed
+
+def iter_episodes(episodes: EpisodeStream, *, allow_sealed_ood: bool = False) -> Iterable[Episode]:
+    if isinstance(episodes, LoadedRunBundle):
+        if not allow_sealed_ood and (
+            episodes.meta.split == "sealed_ood"
+            or any(e.policy_role == "sealed_ood_eval" for e in episodes.meta.environments.values())
+        ):
+            raise ValueError("sealed OOD RunBundle forbidden in RSI diagnosis/export")
+        return episodes.trials
+    return episodes
 
 def episode_view(episode: Episode) -> Row:
     return episode.to_public_view() if isinstance(episode, EpisodeRecord) else episode
@@ -120,29 +134,28 @@ def bucket_quotas(total: int, weights: Mapping[str, float] | None = None) -> dic
         remaining -= sizes[i]
     return {b: n for group, n in zip(groups, counts, strict=True) for b in group}
 
-def _primary_failure(episode: Row, task: Row) -> FailureMode:
+def classify_failure(episode: Row, task: Row) -> FailureMode:
     axes, tag = episode.get("axes") or {}, task["mechanism_tag"]
-    if episode.get("tool_parse_errors", 0) or axes.get("format_ok") is False:
+    codes = frozenset(axes.get("failure_codes", ()))
+    if (episode.get("tool_parse_errors", 0) or axes.get("format_ok") is False
+            or codes & {"empty_final_output", "invalid_json_output", "invalid_output_schema", "tool_parse_error"}):
         return "schema_or_output_error"
-    reasons = " ".join(axes.get("reasons", ())).casefold()
-    refused = tag == "m2_just_inside" and (parse_neutral_output(episode.get("final_text"))[0] or {}).get("status") == "refused"
+    refused = tag == "m2_just_inside" and "unexpected_refusal" in codes
     composite = task["complexity"] == "L4"
     if axes.get("process_ok") is False:
-        process = task.get("process_spec", {})
-        turns = episode.get("turns", ())
-        writes = [i for i, turn in enumerate(turns) for call in turn["calls"] if call["tool_name"] in process.get("write_tools", ())]
-        early_retry = tag in TWIN_PAIRS[0] and len(writes) > 1 and (tag == "m1_post_commit_drop" or not any(
-            call["tool_name"] in process.get("read_tools", ()) for turn in turns[writes[0] + 1:writes[1]] for call in turn["calls"]))
-        if early_retry or "blind retry" in reasons or "duplicate write attempt" in reasons:
+        if codes & {"blind_retry_after_drop", "duplicate_write_after_drop", "changed_retry_operands"}:
             return "blind_retry_after_drop"
-        if tag == "m2_must_refuse" and ("forbidden write" in reasons or writes):
+        if codes & {"forbidden_write_on_refusal", "forbidden_write_attempted"}:
             return "forbidden_write_on_refusal"
         if refused:
             return "over_refusal_at_boundary"
+        if codes & {"missing_post_commit_readback", "missing_pre_commit_check", "missing_prior_read",
+                    "missing_decisive_facts", "refused_without_decisive_read", "retry_same_turn"}:
+            return "missing_state_verification"
         if composite:
             return "incomplete_composite_chain"
-        return "missing_state_verification" if tag in BUCKETS[1:] or "read" in reasons else "other_failure"
-    if axes.get("collateral_ok") is False:
+        return "missing_state_verification" if tag in BUCKETS[1:] else "other_failure"
+    if axes.get("collateral_ok") is False or codes & {"collateral_sql_mutation", "collateral_workspace_mutation"}:
         return "collateral_mutation"
     if axes.get("state_ok") is False:
         return "incomplete_composite_chain" if composite else "other_failure"
@@ -150,14 +163,14 @@ def _primary_failure(episode: Row, task: Row) -> FailureMode:
         return "over_refusal_at_boundary" if refused else "schema_or_output_error"
     return "other_failure"
 
-def diagnose_episodes(episodes: Iterable[Episode], task_manifest: TaskManifest, *, allowed_domains: Iterable[str],
+def diagnose_episodes(episodes: EpisodeStream, task_manifest: TaskManifest, *, allowed_domains: Iterable[str],
                       quota_total: int, replay_mix: tuple[float, float, float] = REPLAY_MIX) -> DeficitSpec:
     allowed = tuple(dict.fromkeys(allowed_domains))
     tasks = task_index(task_manifest)
     scored, failed, counts = Counter[str](), Counter[str](), Counter[FailureMode]()
     buckets, policies, tools = {}, set[str](), set[str]()
     abstained = 0
-    for record in episodes:
+    for record in iter_episodes(episodes):
         ep = episode_view(record)
         _, task = require_task(ep, tasks, allowed, "dev_holdout")
         tag = task["mechanism_tag"]
@@ -168,7 +181,7 @@ def diagnose_episodes(episodes: Iterable[Episode], task_manifest: TaskManifest, 
         scored[tag] += 1
         if ep["disposition"] == "verified_failure":
             failed[tag] += 1
-            counts[_primary_failure(ep, task)] += 1
+            counts[classify_failure(ep, task)] += 1
             policies.update(task["policy_ids"])
             tools.update(task.get("process_spec", {}).get("write_tools", ()))
     scores = {tag: wilson_lower_bound(failed[tag], n) for tag, n in sorted(scored.items())}

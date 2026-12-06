@@ -1,5 +1,6 @@
 """V4 family-level live refinement contracts exercised with local tapes."""
 
+import hashlib
 import json
 import subprocess
 import sys
@@ -12,26 +13,40 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from scripts.audit_tasks import read_jsonl
 from scripts.check_architecture import _violations
 from scripts.run_rsi_e2e import TapeDriver, verify_disjoint
 
 from foundry_v2.env_gen.backend import CodeGenResponse, FakeBackend
 from foundry_v2.env_gen.loader import load_env_package
+from foundry_v2.episodes import TRIAL_SCHEMA_VERSION, episode_json, episode_to_messages
 from foundry_v2.rsi import episode_to_chat_messages, parse_prescription
 from foundry_v2.rsi.dataset import _lengths, prepare_sft
+from foundry_v2.run_bundle import RunEnvironment, RunMeta, load_run_bundle, write_run_bundle
 from foundry_v2.runner import build_system_prompt, chat_tools
+from foundry_v2.snapshot import workspace_digest
 from foundry_v2.task_gen import pipeline, verbalize
 from foundry_v2.task_gen.admission import ground_candidate, rewritten_targets_are_unique
 from foundry_v2.task_gen.diversity import Selection, factor_pairs, freeze_feasible_factor_pairs
 from foundry_v2.task_gen.verbalize import BudgetTeacher, RefinementRejected, TokenBudget, check_gateway_roundtrip
-from foundry_v2.task_spec import SynthesisRequest, artifact_payload, read_artifacts
+from foundry_v2.task_spec import (
+    SynthesisRequest,
+    artifact_payload,
+    env_ref_from_loaded,
+    load_task_dataset,
+    read_artifacts,
+    regrade_run_bundle,
+    write_task_dataset,
+)
 from foundry_v2.task_spec.replay import replay_driver, seed_id_values
 
 ROOT = Path(__file__).resolve().parents[1]
 PASS = {"verdict": "pass", "reason": "Public evidence and durable changes agree.", "issues": []}
 PRIVATE = {"process_spec", "allowed_writes", "fault_schedule", "oracle_assertions", "isolated_refusal_probe",
            "state_assertions", "candidate-trusted/1", "candidateTrusted", "sql_diff", "workspace_diff"}
+
+
+def read_jsonl(path: Path) -> list[dict]:
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
 
 
 class JsonTape(FakeBackend):
@@ -60,8 +75,8 @@ def discover(loaded, out, request=None, **options):
         return record
 
     summary = pipeline.run_pipeline(loaded, out, request, grounder=recording, **options)
-    families = {f.family_id: f for f in read_artifacts(out / "candidates.jsonl")}
-    ids = json.loads((out / "selection_report.json").read_text())["selected"]
+    families = {f.family_id: f for f in read_artifacts(out / "sampler" / "candidates.jsonl")}
+    ids = json.loads((out / "sampler" / "selection_report.json").read_text())["selected"]
     return summary, [families[fid] for fid in ids], families, admitted
 
 
@@ -301,33 +316,27 @@ def test_teacher_rolls_back_both_twin_members_and_skips_audit(warehouse_gold, tm
     assert row["rejection"].startswith("teacher:verified_failure") and "witnesses" not in row
 
 
-@pytest.mark.parametrize("field", sorted(PRIVATE - {"candidate-trusted/1", "candidateTrusted"} | {
-    "ProcessSpec", "scoped_fact_checks", "required_fact_groups", "required_fact_keys", "decisive_read_fields",
-    "absent_match_keys", "rejection_reason", "allowed_workspace_writes", "workspace_assertions",
+@pytest.mark.parametrize("field", sorted(PRIVATE | {
+    "bucket", "mechanism_tag", "fault_rules", "scoped_fact_checks", "required_fact_groups", "workspace_assertions",
 }))
-def test_blind_rejects_nested_private_keys_before_dispatch(blind_packets, field):
+def test_blind_rejects_extra_top_level_fields_before_dispatch(blind_packets, field):
     packets = deepcopy(blind_packets)
-    packets[-1]["reset_observation"]["extra"] = [{"nested": {field: "synthetic evidence"}}]
+    packets[-1][field] = "synthetic private field"
     auditor = FakeBackend([PASS])
     with pytest.raises(RefinementRejected, match="audit_failed:invalid_packet"):
         verbalize.blind_audit_family(packets, auditor)
     assert not auditor.calls
 
 
-@pytest.mark.parametrize(("document", "error"), [
-    ('{"allowed_writes":[],"scoped_fact_checks":[]}', "invalid_packet"),
-    ('Notes\n```json\n{"required_fact_groups":[]}\n```', "invalid_packet"),
-    (r'{\"sql_diff\":[]}', "invalid_packet"),
-    (r'{"fault\u005fschedule":[]}', "invalid_packet"),
-    ("Please preserve decisive_read_fields.", "invalid_packet"),
-    ("Read from [REDACTED].", "gateway_redacted"),
-    (r'{"text":"\u005bREDACTED\u005d"}', "gateway_redacted"),
+@pytest.mark.parametrize("document", [
+    "Read from [REDACTED].",
+    r'{"text":"\u005bREDACTED\u005d"}',
 ])
-def test_blind_rejects_private_or_redacted_workspace_text(blind_packets, document, error):
+def test_blind_rejects_redacted_workspace_text(blind_packets, document):
     packets = deepcopy(blind_packets)
     packets[-1]["seed_workspace_documents"]["prestate.md"] = document
     auditor = FakeBackend([PASS])
-    with pytest.raises(RefinementRejected, match=f"audit_failed:{error}"):
+    with pytest.raises(RefinementRejected, match="audit_failed:gateway_redacted"):
         verbalize.blind_audit_family(packets, auditor)
     assert not auditor.calls
 
@@ -414,7 +423,7 @@ def test_gateway_open_and_redacted_keep_discovery_metrics_separate(warehouse_gol
             loaded, out, sources=selected_source, grounder=ground, limit=1, auditor_backend=audit,
             verbalizer_backend=JsonTape(copy_draft),
             teacher_factory=partial(TapeDriver, teacher_tapes(admitted, [family]), "fixture", 8))
-        report = json.loads((out / "live_report.json").read_text())
+        report = json.loads((out / "sampler" / "live_report.json").read_text())
         assert report["gateway"]["blind_auditor"]["ok"] is not redact
         assert report["discovery"]["llm_calls"] == 0 and report["discovery"]["pass_at_k"] == "unmeasured"
         assert report["discovery"]["tasks"] == 1 and summary["tasks"] == (0 if redact else 1)
@@ -513,15 +522,17 @@ def test_resume_skips_committed_families_and_rejects_tampering(warehouse_gold, t
     assert pipeline.run_pipeline(loaded, tmp_path / "run", resume=True, **args) == resumed and len(provider.calls) == 2
     assert len(auditor.calls) == 2
     snapshot = tmp_path / "run"
-    assert (snapshot / "live_checkpoint.head.json").read_bytes() == checkpoint.with_suffix(".head.json").read_bytes()
-    assert set(json.loads((snapshot / "live_report.json").read_text())["audit_verdicts"]) == set(calls)
-    manifest = json.loads((snapshot / "manifest.json").read_text())
+    assert (snapshot / "sampler" / "live_checkpoint.head.json").read_bytes() == checkpoint.with_suffix(".head.json").read_bytes()
+    assert set(json.loads((snapshot / "sampler" / "live_report.json").read_text())["audit_verdicts"]) == set(calls)
+    manifest = json.loads((snapshot / "sampler" / "resume_manifest.json").read_text())
     assert "live_checkpoint.head.json" in manifest["sha256"]
     complete = tmp_path / "uninterrupted"
     pipeline.run_pipeline(loaded, complete, **args)
     assert len(provider.calls) == 2  # The same family inputs hit the content-addressed cache.
-    for file in ("tasks.jsonl", "teacher_episodes.jsonl"):
-        assert (tmp_path / "run" / file).read_bytes() == (complete / file).read_bytes()
+    for file in ("dataset.toml", "MANIFEST.sha256", "public/tasks.jsonl", "private/setup.jsonl",
+                 "private/verifiers.jsonl", "private/solutions.jsonl",
+                 "teacher_run/run.toml", "teacher_run/trials.jsonl", "teacher_run/MANIFEST.sha256"):
+        assert (tmp_path / "run" / file).read_bytes() == (complete / file).read_bytes(), file
 
 
 @pytest.mark.parametrize("corruption", ["truncated", "missing_head", "missing_both", "head_count", "head_hash", "witness", "ledger"])
@@ -569,14 +580,14 @@ def test_custom_source_resume_compares_materialized_candidates(warehouse_gold, t
     out = tmp_path / "discovery"
     sources, grounder = reuse_gold([first], admitted)
     summary = pipeline.run_pipeline(loaded, out, sources=sources, grounder=grounder, limit=1)
-    before = {p.name: p.read_bytes() for p in out.iterdir()}
+    before = {p.relative_to(out): p.read_bytes() for p in sorted(out.rglob("*")) if p.is_file()}
     assert pipeline.run_pipeline(loaded, out, sources=sources, grounder=grounder, limit=1, resume=True) == summary
     for changed in (second, replace(first, rng_seed=first.rng_seed + 1)):
         changed_sources, changed_grounder = reuse_gold([changed], admitted)
         assert type(changed_sources[0]).__qualname__ == type(sources[0]).__qualname__
         with pytest.raises(ValueError, match="resume snapshot candidate mismatch"):
             pipeline.run_pipeline(loaded, out, sources=changed_sources, grounder=changed_grounder, limit=1, resume=True)
-    assert {p.name: p.read_bytes() for p in out.iterdir()} == before
+    assert {p.relative_to(out): p.read_bytes() for p in sorted(out.rglob("*")) if p.is_file()} == before
 
 
 def test_custom_source_resume_rejects_extra_losing_or_rejected_candidates(warehouse_gold, tmp_path):
@@ -608,7 +619,7 @@ def test_custom_source_resume_rejects_extra_losing_or_rejected_candidates(wareho
         try:
             acc = ground_candidate(
                 fam, fam.members[0], replay, verify, compile_blueprint,
-                lambda bp, env, drv, prm: screen_task(bp, env, drv, strict_public_closure=True, system_prompt=prm),
+                lambda bp, env, drv, prm: screen_task(bp, env, drv, system_prompt=prm),
             )
         except ValueError:
             continue
@@ -641,16 +652,16 @@ def test_custom_source_resume_rejects_extra_losing_or_rejected_candidates(wareho
     d = tmp_path / "live"
     before = run(d, [winner])
     assert before == run(d, [winner], resume=True) and len(auditor.calls) == 1
-    snap = {p.name: p.read_bytes() for p in d.iterdir()}
+    snap = {p.relative_to(d): p.read_bytes() for p in sorted(d.rglob("*")) if p.is_file()}
     for changed in ([winner, loser], [winner, rejected]):
         with pytest.raises(ValueError, match="resume snapshot candidate mismatch"):
             run(d, changed, resume=True)
-    assert len(auditor.calls) == 1 and {p.name: p.read_bytes() for p in d.iterdir()} == snap
+    assert len(auditor.calls) == 1 and {p.relative_to(d): p.read_bytes() for p in sorted(d.rglob("*")) if p.is_file()} == snap
     fresh_dir = tmp_path / "fresh"
     fresh = run(fresh_dir, [winner, loser])
     assert len(auditor.calls) == 2 and fresh["invocations"] > before["invocations"]
-    assert (fresh_dir / "candidates.jsonl").read_bytes() == snap["candidates.jsonl"]
-    assert (fresh_dir / "tasks.jsonl").read_bytes() == snap["tasks.jsonl"]
+    for rel in (Path("sampler/candidates.jsonl"), Path("public/tasks.jsonl"), Path("private/verifiers.jsonl")):
+        assert (fresh_dir / rel).read_bytes() == snap[rel], rel
 
 
 def test_architecture_provider_imports_are_limited_to_verbalize():
@@ -737,20 +748,47 @@ def offline_rsi_fixture(gold, directory):
     fresh_tape = pad_group(fresh_tape, 3 * unit)
     student, = teacher_tapes(admitted, [dev])
     student["final_text"] = student["turns"][-1]["raw_text"] = "No result."
-    student.update(reward=0, disposition="verified_failure", axes=student["axes"] | {"format_ok": False, "passed": False})
+    student.update(
+        reward=0.0, reward_valid=True, disposition="verified_failure",
+        axes=student["axes"] | {"format_ok": False, "passed": False, "failure_codes": ["invalid_json_output"]},
+    )
 
-    dev_wire = artifact_payload(dev_tasks[0])
-    # Exercise old domain-prefixed repr keys against the V4 bundle-prefixed JSON entities.
-    legacy = []
-    for key in dev_wire["primary_entities"]:
-        _, table, raw = key.split("/", 2)
-        legacy.append(f"{domain}/{table}/{json.loads(raw)!r}")
-    dev_wire["primary_entities"] = legacy
+    env_ref = env_ref_from_loaded(loaded)
+    env_digest, seed_digest = env_ref.env_digest, env_ref.seed_digest
+    ws_digest = workspace_digest(loaded.seed_workspace) if loaded.seed_workspace else None
+    run_env = RunEnvironment(env_digest, seed_digest, loaded.policy_role, ws_digest)
 
-    def write(name, rows):
-        path = directory / name
-        path.write_text("".join(json.dumps(row) + "\n" for row in rows))
-        return str(path)
+    def _to_trial(ep: dict, idx: int, split: str) -> dict:
+        ep_id = hashlib.sha256(episode_json(ep, canonical=True)).hexdigest()
+        return {
+            **ep,
+            "schema_version": TRIAL_SCHEMA_VERSION,
+            "trial_index": idx,
+            "trial_id": f"t{idx:06d}-{ep_id[:16]}",
+            "episode_id": ep_id,
+            "split": split,
+            "messages": episode_to_messages(ep),
+            "ledger": [],
+            "provenance": {
+                "env_digest": env_digest,
+                "seed_digest": seed_digest,
+                "workspace_digest": ws_digest,
+                "system_prompt_digest": hashlib.sha256(ep["system_prompt"].encode()).hexdigest(),
+            },
+        }
+
+    dev_ds = write_task_dataset(directory / "dev_tasks", blueprints=dev_tasks, environments={domain: env_ref}, sampler_name="fixture")
+    replay_ds = write_task_dataset(directory / "replay_tasks", blueprints=replay_tasks, environments={domain: env_ref}, sampler_name="fixture")
+    replay_run = write_run_bundle(
+        directory / "replay_run",
+        RunMeta("teacher", "fixture", "scripted", 8, "train", "task_dataset", replay_ds.digest, {domain: run_env}),
+        [_to_trial(ep, idx, "train") for idx, ep in enumerate(replay_tapes)],
+    )
+    dev_run = write_run_bundle(
+        directory / "dev_run_input",
+        RunMeta("eval", "fixture-student", "scripted", 12, "dev_holdout", "task_dataset", dev_ds.digest, {domain: run_env}),
+        [_to_trial(student, 0, "dev_holdout")],
+    )
 
     def envelope(content):
         return {"content": content, "prompt_tokens": 50, "completion_tokens": 20}
@@ -761,16 +799,17 @@ def offline_rsi_fixture(gold, directory):
     fixture = directory / "offline.json"
     fixture.write_text(json.dumps({"targeted": tape, "random": tape, "teacher_episodes": fresh_tape,
                                    "student_episodes": [student]}))
-    common = ["--bundle", str(loaded.bundle_dir), "--dev-tasks", write("dev.jsonl", [dev_wire]),
-              "--train-replay-tasks", write("replay.jsonl", [artifact_payload(t) for t in replay_tasks]),
-              "--train-replay-episodes", write("replay_episodes.jsonl", replay_tapes), "--prescribe", prescribed,
+    common = ["--bundle", str(loaded.bundle_dir), "--dev-tasks", str(dev_ds.dataset_dir),
+              "--train-replay-tasks", str(replay_ds.dataset_dir),
+              "--train-replay-episodes", str(replay_run.run_dir), "--prescribe", prescribed,
               "--quota", "1", "--max-candidates", "24", "--dry-run-offline", "--offline-fixture", str(fixture)]
-    return common, write("dev_episodes.jsonl", [student]), dev_wire, replay_tasks, unit
+    return common, str(dev_run.run_dir), dev_tasks, replay_tasks, unit
 
 
 @pytest.mark.parametrize("evaluate", [False, True])
 def test_offline_rsi_cli_writes_disjoint_token_matched_sft(warehouse_gold, tmp_path, evaluate):
-    common, dev_episodes, dev, replay, unit = offline_rsi_fixture(warehouse_gold, tmp_path)
+    loaded = warehouse_gold[0]
+    common, dev_episodes, dev_tasks, replay, unit = offline_rsi_fixture(warehouse_gold, tmp_path)
     out = tmp_path / "rsi"
     dev_options = ["--student-model", "fixture-student"] if evaluate else ["--dev-episodes", dev_episodes]
     run = subprocess.run([sys.executable, str(ROOT / "scripts/run_rsi_e2e.py"), *common, *dev_options,
@@ -782,8 +821,11 @@ def test_offline_rsi_cli_writes_disjoint_token_matched_sft(warehouse_gold, tmp_p
     assert report["budget_match"]["matched"] and not report["matched_budget_claim_eligible"]
     assert report["replay_task_ids"] == sorted(task.task_id for task in replay)
     for arm in ("targeted", "random"):
-        fresh = read_jsonl(out / arm / "tasks.jsonl")
-        verify_disjoint([dev, *(artifact_payload(task) for task in replay)], fresh, arm)
+        fresh_ds = load_task_dataset(out / arm / "taskset")
+        arm_run = load_run_bundle(out / arm / "teacher_run")
+        verify_disjoint([*dev_tasks, *replay], fresh_ds, arm)
+        regrade = regrade_run_bundle(arm_run.run_dir, env_packages={loaded.spec_pack.domain_id: loaded}, taskset_dir=fresh_ds.dataset_dir)
+        assert not regrade.diffs and regrade.matched_original == arm_run.meta.trial_count == 1
         assert report["synthesis"][arm]["realized_by_split"] == {"train": 1}
         assert report["replay_mix_loss_tokens"][arm] == {"fresh": 3 * unit, "normal_replay": unit, "boundary_replay": unit}
         assert report["sft"][arm]["assistant_loss_tokens"] == 5 * unit

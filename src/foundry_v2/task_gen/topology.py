@@ -10,7 +10,7 @@ from typing import cast
 
 from foundry_v2.proxy import LedgerEntry
 from foundry_v2.snapshot import RowChange, WorkspaceChange
-from foundry_v2.task_spec.replay import _leaves
+from foundry_v2.task_spec.replay import json_leaves
 from foundry_v2.types import JSONObject, JSONValue, canonical_json_bytes
 
 type _Token = tuple[str, bytes] | bytes
@@ -23,7 +23,7 @@ class Execution:
     guards: tuple[str, ...] = ()
 
 def _fields(value: JSONValue) -> set[tuple[str, bytes]]:
-    return {(path[-1], canonical_json_bytes(item)) for path, item in _leaves(value)
+    return {(path[-1], canonical_json_bytes(item)) for path, item in json_leaves(value)
             if path and isinstance(path[-1], str) and item is not None and type(item) is not bool}
 
 def _waves(writes: list[int], operands: list[set[_Token]], produced: list[set[_Token]]) -> tuple[list[int], list[int]]:
@@ -50,7 +50,7 @@ def _waves(writes: list[int], operands: list[set[_Token]], produced: list[set[_T
 def causal_links(ledger: Sequence[LedgerEntry]) -> list[tuple[int, int, str, int]]:
     scopes = [_fields(e.arguments) for e in ledger]
     facts = [_fields(e.observation_data) if e.returned_ok else set() for e in ledger]
-    aliases = [{canonical_json_bytes(v) for _, v in _leaves(e.observation_data) if isinstance(v, str) and len(v) >= 4}
+    aliases = [{canonical_json_bytes(v) for _, v in json_leaves(e.observation_data) if isinstance(v, str) and len(v) >= 4}
                if e.returned_ok else set() for e in ledger]
     inputs = [{value for _, value in scope} for scope in scopes]
     operands: list[set[_Token]] = [scope | values for scope, values in zip(scopes, inputs, strict=True)]

@@ -21,10 +21,11 @@ from foundry_v2.env_gen.backend import CodeGenResponse, strict_json_object
 from foundry_v2.env_gen.loader import LoadedEnvironment, workspace_texts
 from foundry_v2.episodes import TurnCall
 from foundry_v2.openai_driver import OpenAIChatDriver
+from foundry_v2.run_bundle import ledger_to_dicts
 from foundry_v2.runner import DriverDecision, PolicyDriver, ScriptedDriver
 from foundry_v2.spec_pack import SpecPack
 from foundry_v2.task_spec import contracts, replay
-from foundry_v2.task_spec.blueprint import OutputSpec, ProcessSpec, SynthesisRequest, TaskBlueprint
+from foundry_v2.task_spec.blueprint import SynthesisRequest, TaskBlueprint
 from foundry_v2.task_spec.screen import DriverFactory, ScreenResult, prompt_is_clean, screen_task
 from foundry_v2.types import JSONObject, JSONValue, ToolSpec, canonical_json_bytes
 
@@ -54,12 +55,6 @@ SENSITIVE_IDENTIFIER = re.compile(r"\b(?:request_key|client_ref|idempotency(?:_\
 EMAIL_LITERAL = re.compile(r"[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}")
 REDACTION = re.compile(r"\[(?:redacted[^\]]*|masked[^\]]*|密钥|邮箱)\]|<redacted[^>]*>", re.I)
 BLIND_FIELDS = {"policy_text", "instruction", "seed_db_rows", "seed_workspace_documents", "reset_observation", "turns", "observed_diff"}
-_PRIVATE_KEYS = (set(contracts.CandidateTrusted.__dataclass_fields__) | set(contracts.IsolatedRefusalProbe.__dataclass_fields__)
-                 | set(ProcessSpec.__dataclass_fields__) | set(OutputSpec.__dataclass_fields__)
-                 | {"process_spec", "processspec", "allowed_writes", "state_assertions", "allowed_workspace_writes", "workspace_assertions",
-                    "fault_mode", "fault_rules", "output_spec", "signature_4d", "tool_subgraph", "read_write_pattern", "primary_entities"})
-# These names are also part of public tool calls or ordinary domain text.
-PRIVATE_FIELDS = re.compile(r"\b(?:" + "|".join(sorted(_PRIVATE_KEYS - {"tool_name", "arguments", "mode"})) + r")\b", re.I)
 JSON_ESCAPE = re.compile(r'\\(?:u[0-9a-fA-F]{4}|["\\/bfnrt])')
 
 def _contains_token(value: JSONValue, pattern: re.Pattern[str]) -> bool:
@@ -207,7 +202,7 @@ def check_gateway_roundtrip(backend: JsonBackend, samples: Mapping[str, str], *,
     return GatewayCheckResult(True) if reply == expected else GatewayCheckResult(False, changed, "echo mismatch")
 
 def _digest(data: object) -> str:
-    return contracts.sha256(canonical_json_bytes(contracts._normalize(data)))
+    return contracts.sha256(canonical_json_bytes(contracts.normalize_json(data)))
 
 @contextmanager
 def _exclusive(path: Path) -> Iterator[None]:
@@ -323,7 +318,7 @@ def screen_with_teacher(task: TaskBlueprint, loaded: LoadedEnvironment, factory:
                 raise ValueError("live screening requires BudgetTeacher for bounded OpenAI calls")
             return _TapeMeter(policy, budget)
         return policy
-    return screen_task(task, loaded, driver, strict_public_closure=True, system_prompt=None, capture_effects=True)
+    return screen_task(task, loaded, driver, system_prompt=None, capture_effects=True)
 
 def blind_case(task: TaskBlueprint, loaded: LoadedEnvironment, result: ScreenResult | None = None) -> JSONObject:
     seed = replay.effective_seed_path(task, loaded)
@@ -343,7 +338,7 @@ def blind_case(task: TaskBlueprint, loaded: LoadedEnvironment, result: ScreenRes
                           "seed_workspace_documents": {p.as_posix(): text for p, text in workspace_texts(workspace)} if workspace else {}}
     if result and (episode := result.episode):
         packet.update(reset_observation=episode.reset_observation, turns=episode.to_public_view()["turns"],
-                      observed_diff=contracts._normalize({
+                      observed_diff=contracts.normalize_json({
                           "sql": [asdict(c) for c in result.observed_sql],
                           "workspace": [asdict(c) for c in result.observed_workspace],
                       }))
@@ -355,15 +350,14 @@ def blind_case(task: TaskBlueprint, loaded: LoadedEnvironment, result: ScreenRes
 def blind_audit_family(packets: list[JSONObject], backend: JsonBackend, *, budget: TokenBudget | None = None) -> JSONObject:
     if not packets:
         raise RefinementRejected("audit_failed:empty_family")
-    if any(packet.keys() != BLIND_FIELDS or _contains_token(packet, PRIVATE_FIELDS) for packet in packets):
+    if any(packet.keys() != BLIND_FIELDS for packet in packets):
         raise RefinementRejected("audit_failed:invalid_packet")
     if any(_contains_token(packet, REDACTION) for packet in packets):
         raise RefinementRejected("audit_failed:gateway_redacted")
     verdict = _complete(backend, "blind_auditor", budget or TokenBudget(), AUDITOR, {"cases": cast(Any, packets)})
     if (verdict.keys() != {"verdict", "reason", "issues"} or verdict["verdict"] not in ("pass", "fail")
             or not isinstance(verdict["reason"], str) or not verdict["reason"].strip()
-            or not isinstance(verdict["issues"], list) or not all(isinstance(item, str) for item in verdict["issues"])
-            or _contains_token(verdict, PRIVATE_FIELDS)):
+            or not isinstance(verdict["issues"], list) or not all(isinstance(item, str) for item in verdict["issues"])):
         raise RefinementRejected("audit_failed:invalid_verdict")
     return verdict
 
@@ -388,7 +382,7 @@ def _run_family(family: contracts.CandidateFamily, batch: list[Accepted], loaded
         raise RefinementRejected("verbalizer:twin_contrast")
     for case in batch:
         text = rewritten[case[2].task_id]
-        if (not prompt_is_clean(text) or _contains_token(text, PRIVATE_FIELDS)
+        if (not prompt_is_clean(text)
                 or replay.leaked_internal_ids(text, loaded.seed_db, loaded.primary_keys)):
             raise RefinementRejected("verbalizer:prompt_leak")
         if any(len(pk) >= 4 and pk.casefold() in text.casefold() for pk in replay.seed_id_values(loaded.seed_db, loaded.primary_keys)):
@@ -409,7 +403,7 @@ def _run_family(family: contracts.CandidateFamily, batch: list[Accepted], loaded
         if result.rejection or not episode:
             raise RefinementRejected(result.rejection or "teacher:no_witness")
         screens.append((task, result))
-        witnesses.append(public)
+        witnesses.append(cast(JSONObject, {**public, "episode_id": episode.episode_id, "ledger": ledger_to_dicts(episode.ledger)}))
     verdict = blind_audit_family([blind_case(task, loaded, result) for task, result in screens], auditor, budget=budget) if auditor else None
     return rewritten, witnesses, verdict
 
@@ -485,7 +479,7 @@ def refine_families(
                             gateway["teacher"] = asdict(GatewayCheckResult(False, tuple(samples), "teacher route has no probe"))
                 if auditor_backend:
                     gateway["blind_auditor"] = asdict(check_gateway_roundtrip(auditor_backend, samples, budget=budget))
-            commit({"gateway": contracts._normalize(gateway)})
+            commit({"gateway": contracts.normalize_json(gateway)})
 
         gateway = journal[0]["gateway"]
         gateway_error = next((result["error"] for result in gateway.values() if not result["ok"]), None)

@@ -91,10 +91,11 @@ def operations(pool: ProvenanceEntityPool, tool: ToolContract, seed: int) -> Ite
         floor = ceil(chronology_floor(pool, targets, fields))
         token = contracts.sha256(types.canonical_json_bytes([seed, tool.name, *(row.key for row in targets)]))[:10]
         base: types.JSONObject = {k: fields[k] for k in sorted(bound)}
+        ws_arg = pool.workspace_path_arg
         for k in sorted(args - bound):
             prop = properties(schema)[k]
             kind = prop.get("type")
-            if k == "path" and tool.mutates_workspace_paths:
+            if k == ws_arg and tool.mutates_workspace_paths:
                 base[k] = targets[0].pk_tuple[0]
             elif token_field(k) or k.endswith("_code"):
                 base[k] = f"review-{token}"
@@ -107,8 +108,8 @@ def operations(pool: ProvenanceEntityPool, tool: ToolContract, seed: int) -> Ite
             if not args <= supplied.keys():
                 continue
             alternate: tuple[types.JSONObject, ...] = ()
-            if tool.mutates_workspace_paths and isinstance(path := supplied.get("path"), str):
-                alternate = (supplied | {"path": str(PurePosixPath(path).with_stem(f"review-{token}"))},)
+            if tool.mutates_workspace_paths and isinstance(path := supplied.get(ws_arg), str):
+                alternate = (supplied | {ws_arg: str(PurePosixPath(path).with_stem(f"review-{token}"))},)
             for proposal in (supplied, *alternate):
                 if (serialized := types.canonical_json_bytes(proposal)) not in seen:
                     seen.add(serialized)
@@ -141,11 +142,12 @@ def provisional_family(pool: ProvenanceEntityPool, identity: Identity, request: 
     label = contracts.sha256(types.canonical_json_bytes([list(identity), request.rng_seed, clock, variable, policy, fault, info,
                                        [asdict(call) for call in calls]]))[:24]
     bd = contracts.BehaviorDescriptor((), (), "none", None, 0, fault)
+    ws_arg = pool.workspace_path_arg
     member = contracts.CandidateMember(label, clock, (), tuple(contracts.TurnGroup(i, (call,)) for i, call in enumerate(calls, 1)),
                              variable, bd, (), (policy,) if policy else (), role=role,
                              expected_status="refused" if refused else "completed",
                              target_entities=tuple(f"{identity[0]}/{r.key}" for r in targets if r.table),
-                             workspace_paths=tuple(sorted({str(c.arguments["path"]) for c in calls if "path" in c.arguments})),
+                             workspace_paths=tuple(sorted({str(c.arguments[ws_arg]) for c in calls if ws_arg in c.arguments})),
                              expected_policy_id=policy, metadata=info)
     return contracts.CandidateFamily(label, "boundary_twin" if variable else "explore", *identity, request.rng_seed, (member,))
 
@@ -264,7 +266,7 @@ class ExploreCandidateSource:
                 if not second.targets:
                     continue
                 b = second.targets[0]
-                insert = b.pk_tuple[0] != second.call.arguments.get("path")
+                insert = b.pk_tuple[0] != second.call.arguments.get(self.pool.workspace_path_arg)
                 motif = "sibling_batch" if writer == follower else "cross_plane"
                 key = writer.name, follower.name, motif + ("_insert" if motif == "cross_plane" and insert else "")
                 if key in emitted:

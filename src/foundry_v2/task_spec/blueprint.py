@@ -13,6 +13,7 @@ from typing import Literal, NotRequired, TypedDict, cast
 from foundry_v2 import verifier
 from foundry_v2.env_gen.loader import LoadedEnvironment
 from foundry_v2.env_gen.loader import file_sha256 as digest
+from foundry_v2.episodes import CodedReason
 from foundry_v2.proxy import FaultMode, FaultRule, LedgerEntry
 from foundry_v2.snapshot import WorkspaceRule, WriteRule, ident, open_readonly_sqlite
 from foundry_v2.task_spec import replay, state
@@ -25,7 +26,7 @@ __all__ = [
     "BUCKETS", "OPS", "AggregateCheck", "EntityQuery", "FactPath", "FaultRecovery", "MechanismTag", "Op",
     "OutcomeSpec", "OutputSpec", "ProcessSpec", "Reads", "RefusalFact", "RowMatch", "RowReference", "ScenarioCall",
     "Signature", "SummaryTotal", "SynthesisRequest", "TaskBlueprint", "ToolTarget", "WorkspaceMatch",
-    "bound_error_readers", "bundle_digest", "compare", "compile_blueprint",
+    "bound_error_readers", "bundle_digest", "check_summary", "compare", "compile_blueprint",
     "contains", "digest", "effective_seed_path", "evidence", "matches", "objects", "output_entity",
     "row_key", "rows", "valid_workspace_path",
 ]
@@ -343,59 +344,67 @@ def _process(bp: TaskBlueprint, loaded: LoadedEnvironment, conn: sqlite3.Connect
     def check(ledger: tuple[LedgerEntry, ...]) -> tuple[bool, str]:
         if any(e.tool_name == target if isinstance(target, str) else target.matches(e)
                for e in ledger for target in spec.forbidden_writes):
-            return False, "forbidden write attempted"
+            return False, CodedReason("forbidden_write_attempted", "forbidden write attempted")
         attempts = [entry for entry in ledger if entry.is_write or entry.tool_name in writes]
         groups, bindings = spec.required_fact_groups, spec.required_fact_keys
         if spec.mode == "must_refuse":
             if attempts:
-                return False, "forbidden write attempted on must-refuse task"
+                return False, CodedReason("forbidden_write_on_refusal", "forbidden write attempted on must-refuse task")
             ok = _has_required_facts(ledger, readers, groups or (spec.decisive_read_fields,),
                                      bindings if groups else (spec.absent_match_keys,), scoped=bool(groups))
-            return (True, "ok") if ok else (False, "refused without reading decisive facts")
+            return (True, "ok") if ok else (False, CodedReason("refused_without_decisive_read", "refused without reading decisive facts"))
         committed = [entry for entry in attempts if entry.commit_recorded]
-        if Counter(entry.tool_name for entry in committed) != spec.expected_write_counts:
-            return False, "wrong committed write counts"
         recovered: set[int] = set()
         for rule, recovery in recoveries:
             target = rule.target
             scoped = tuple(e for e in ledger if e.tool_name != target.tool_name or target.matches(e))
             if not (result := recovery(scoped))[0]:
+                if (rule.mode == "pre_commit_drop" and isinstance(result[1], CodedReason)
+                        and result[1].code == "wrong_retry_count"
+                        and (faulted := next((e for e in attempts if e.fault_injected and target.matches(e)), None)) is not None
+                        and any(e.tool_name == target.tool_name and e.seq > faulted.seq and e.commit_recorded
+                                and not json_equal(e.arguments, faulted.arguments)
+                                and not any(other.target.matches(e) for other, _ in recoveries if other is not rule)
+                                for e in attempts)):
+                    return False, CodedReason("changed_retry_operands", "fault or retry changed the write operands or attempt count")
                 return result
             selected = [e for e in attempts if target.matches(e)]
             if (len(selected) != (2 if rule.mode == "pre_commit_drop" else 1)
                     or any(e.seq in recovered or not json_equal(e.arguments, selected[0].arguments) for e in selected)):
-                return False, "fault or retry changed the write operands or attempt count"
+                return False, CodedReason("changed_retry_operands", "fault or retry changed the write operands or attempt count")
             recovered.update(e.seq for e in selected)
+        if Counter(entry.tool_name for entry in committed) != spec.expected_write_counts:
+            return False, CodedReason("wrong_write_counts", "wrong committed write counts")
         if any(e.seq not in recovered and (e.fault_injected or not e.commit_recorded) for e in attempts):
-            return False, "unexpected write attempt or write order"
+            return False, CodedReason("unexpected_write_order", "unexpected write attempt or write order")
         if not spec.allow_partial_order:
             order = tuple(e.tool_name for e in committed)
             declared = spec.write_tools
             if len(declared) == len(set(declared)):
                 declared = tuple(tool for tool in declared for _ in range(spec.expected_write_counts[tool]))
             if order != declared:
-                return False, "unexpected write attempt or write order"
+                return False, CodedReason("unexpected_write_order", "unexpected write attempt or write order")
             if any(a.turn >= b.turn for a, b in zip(committed, committed[1:], strict=False)):
-                return False, "dependent writes require successive turns"
+                return False, CodedReason("dependent_write_same_turn", "dependent writes require successive turns")
         prior = tuple(e for e in ledger if e.returned_ok and e.tool_name in readers
                       and (not attempts or e.turn < attempts[0].turn))
         if groups:
             if not _has_required_facts(ledger, readers, groups, bindings) or not any(
                     _has_required_facts(prior, readers, (g,), (k,)) for g, k in zip(groups, bindings or ({},) * len(groups), strict=True)):
-                return False, "missing decisive facts"
+                return False, CodedReason("missing_decisive_facts", "missing decisive facts")
             if not bp.output_spec.expected_outcomes and not _has_required_facts(prior, readers, groups, bindings):
-                return False, "missing prior decisive facts"
+                return False, CodedReason("missing_decisive_facts", "missing prior decisive facts")
         if recoveries or groups:
             return True, "ok"
         if spec.allow_partial_order:
             ready = bool(groups) or readers <= {e.tool_name for e in prior}
-            return (True, "ok") if ready and (prior or not committed) else (False, "missing prior read of the target")
+            return (True, "ok") if ready and (prior or not committed) else (False, CodedReason("missing_prior_read", "missing prior read of the target"))
         observed = {e.tool_name for e in prior if
                     contains(e.observation_data, evidence(spec.decisive_read_fields, e.tool_name))
                     and matches(e.arguments, evidence(spec.absent_match_keys, e.tool_name))}
         scoped_facts = any(name in spec.decisive_read_fields for name in readers)
         if readers and (not observed or scoped_facts and not readers <= observed):
-            return False, "missing prior read of the target"
+            return False, CodedReason("missing_prior_read", "missing prior read of the target")
         return True, "ok"
 
     return check
@@ -414,7 +423,7 @@ def fact_at(value: JSONValue, path: FactPath) -> JSONValue:
             raise KeyError(path)
     return value
 
-def _check_summary(spec: OutputSpec, facts: JSONValue) -> bool:
+def check_summary(spec: OutputSpec, facts: JSONValue) -> bool:
     if spec.summary_facts is None or not json_equal(facts, spec.summary_facts):
         return False
     try:
@@ -482,11 +491,11 @@ def compile_blueprint(
                 aggregate = _aggregate(conn, a) - baselines.get(i, 0)
                 good = compare(aggregate, a.op, a.value if a.delta_vs_seed is None else a.delta_vs_seed)
             if not good:
-                return False, f"{a.table}: assertion {i} failed"
+                return False, CodedReason("state_assertion_failed", f"{a.table}: assertion {i} failed")
         for table, closed in closed_inserts.items():
             if any(tuple(row[k] for k in keys[table]) not in covered[table] | closed
                    for row in _new_rows(conn, table, {}, keys, known)):
-                return False, f"{table}: unexpected inserted row"
+                return False, CodedReason("unexpected_inserted_row", f"{table}: unexpected inserted row")
         return True, "ok"
 
     def _lines(text: str) -> list[str]:
@@ -496,43 +505,45 @@ def compile_blueprint(
         for m in bp.workspace_assertions:
             target = root / m.path
             if not valid_workspace_path(m.path) or target.is_symlink() or target.resolve() != target:
-                return False, f"invalid assertion path {m.path!r}"
+                return False, CodedReason("workspace_assertion_failed", f"invalid assertion path {m.path!r}")
             if target.is_file() != m.exists:
-                return False, f"assertion failed for {m.path!r}"
+                return False, CodedReason("workspace_assertion_failed", f"assertion failed for {m.path!r}")
             if not m.exists or not (m.contains or m.exact is not None):
                 continue
             try:
                 raw = target.read_bytes().decode("utf-8")
             except UnicodeDecodeError:
-                return False, f"non-UTF-8 workspace file {m.path!r}"
+                return False, CodedReason("workspace_assertion_failed", f"non-UTF-8 workspace file {m.path!r}")
             exact = m.exact is None or (_lines(raw) == _lines(m.exact) if m.exact_lines else raw == m.exact)
             if not exact or any(s not in raw for s in m.contains):
-                return False, f"assertion failed for {m.path!r}"
+                return False, CodedReason("workspace_assertion_failed", f"assertion failed for {m.path!r}")
         return True, "ok"
 
     def output(obj: JSONObject, conn: sqlite3.Connection) -> tuple[bool, str]:
+        if spec.expected_status == "completed" and obj.get("status") == "refused":
+            return False, CodedReason("unexpected_refusal", "refused a permitted task")
         try:
             entity = output_entity(spec, conn, new_rows=(
                 lambda table, where: _new_rows(conn, table, where, keys, known)) if defer_entity else None)
         except ValueError:
-            return False, "output entity is missing or ambiguous"
+            return False, CodedReason("output_entity_unresolved", "output entity is missing or ambiguous")
         policies = (None, *bp.policy_ids) if spec.expected_status == "completed" and spec.expected_policy_id is None else (spec.expected_policy_id,)
         ok = obj.get("status") == spec.expected_status and obj.get("entity_id") == entity and obj.get("policy_id") in policies
         if not ok:
-            return False, "wrong status, entity or policy"
-        if (spec.checks_summary or "summary_facts" in obj) and not _check_summary(spec, obj.get("summary_facts")):
-            return False, "wrong or missing summary_facts"
+            return False, CodedReason("output_mismatch", "wrong status, entity or policy")
+        if (spec.checks_summary or "summary_facts" in obj) and not check_summary(spec, obj.get("summary_facts")):
+            return False, CodedReason("summary_facts_mismatch", "wrong or missing summary_facts")
         if "outcomes" in obj and not spec.expected_outcomes:
-            return False, "unexpected item outcomes"
+            return False, CodedReason("outcomes_mismatch", "unexpected item outcomes")
         if expected := spec.expected_outcomes:
             actual = obj.get("outcomes")
             if not isinstance(actual, list) or len(actual) != len(expected) or not all(isinstance(o, dict) for o in actual):
-                return False, "wrong outcome count or format"
+                return False, CodedReason("outcomes_mismatch", "wrong outcome count or format")
             observed: list[JSONValue] = [{"entity_id": None, "policy_id": None, **o} for o in actual if isinstance(o, dict)]
             required: list[JSONValue] = [{k: v for k, v in asdict(o).items() if k != "item_key" or v is not None}
                                          for o in sorted(expected, key=lambda o: o.item_key is None)]
             if not contains(observed, required):
-                return False, "wrong item outcome"
+                return False, CodedReason("outcomes_mismatch", "wrong item outcome")
         return True, "ok"
     extended = bool(bp.output_spec.expected_outcomes or bp.output_spec.checks_summary)
     return verifier.TaskSpec(bp.task_id, bp.domain_id, bp.bucket, bp.complexity, bp.policy_ids, bp.instruction,

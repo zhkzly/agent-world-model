@@ -9,7 +9,6 @@ from types import SimpleNamespace
 
 import pytest
 from scripts import train_qlora_3060
-from scripts.audit_tasks import read_jsonl
 from scripts.run_rsi_e2e import choose_training_groups
 from scripts.train_qlora_3060 import training_examples
 
@@ -36,6 +35,10 @@ from foundry_v2.spec_pack import save_spec_pack
 from foundry_v2.task_spec import BUCKETS, screen_task
 from test_task_blueprint_and_mutations import answer
 from test_task_synthesis_pipeline import LibraryTeacher, library_bundle, library_plans, library_tasks, renewal
+
+
+def read_jsonl(path: Path) -> list[dict]:
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
 
 DOMAIN = "library_ops"
 ROOT = Path(__file__).resolve().parents[1]
@@ -66,10 +69,12 @@ def test_wilson_join_primary_axis_and_twin_coupling(tmp_path):
     post = public["m1_post_commit_drop"]
     denied = public["m2_must_refuse"]
     failure = {"process_ok": False, "collateral_ok": False, "state_ok": False, "output_ok": False,
-               "reasons": ["process: duplicate write attempt after post-commit drop"]}
+               "reasons": ["process: duplicate write attempt after post-commit drop"],
+               "failure_codes": ["duplicate_write_after_drop"]}
     evals = [with_status(post, "verified_failure", failure) for _ in range(4)] + [
         post, with_status(post, "abstain"), with_status(denied, "verified_failure",
-        failure | {"format_ok": False, "reasons": ["process: forbidden write"]}),
+        failure | {"format_ok": False, "reasons": ["process: forbidden write"],
+                   "failure_codes": ["forbidden_write_on_refusal", "empty_final_output"]}),
     ]
     deficit = diagnose_episodes(evals, {(t.domain_id, t.task_id): t for t in tasks}, allowed_domains=(DOMAIN,), quota_total=21)
     assert deficit.mechanism_scores["m1_post_commit_drop"] == wilson_lower_bound(4, 5)

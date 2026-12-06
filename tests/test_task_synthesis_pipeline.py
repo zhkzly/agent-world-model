@@ -16,7 +16,7 @@ from foundry_v2.env_gen.backend import OpenAIJSONBackend
 from foundry_v2.env_gen.loader import LoadedEnvironment, load_env_package, write_env_package
 from foundry_v2.openai_driver import OpenAIChatDriver
 from foundry_v2.proxy import FaultRule
-from foundry_v2.runner import ScriptedDriver, run_episode
+from foundry_v2.runner import DriverCall, DriverDecision, ScriptedDriver, run_episode
 from foundry_v2.spec_pack import EntitySpec, PolicyClause, SpecPack, ToolContract
 from foundry_v2.task_gen.admission import capture
 from foundry_v2.task_gen.grounding import bind_fault_recovery, obligations
@@ -72,7 +72,10 @@ class Library:
             def query(sql, *values):
                 row = conn.execute(sql, values).fetchone()
                 return success_observation(dict(row)) if row else failure_observation("library.not_found", "No such record")
-            if name in ("view_card", "inspect_reader"):
+            if name == "lookup_catalog":
+                table = "members" if args["kind"] == "members" else "books"
+                return success_observation({table: [dict(r) for r in conn.execute(f"SELECT * FROM {table}").fetchall()]})
+            if name == "inspect_reader":
                 return query("SELECT * FROM members WHERE card=?", args["card"])
             if name == "book_record":
                 return query("SELECT * FROM books WHERE accession=?", args["accession"])
@@ -154,7 +157,8 @@ def library_bundle(path: Path, service: str = LIBRARY_SERVICE) -> LoadedEnvironm
         PolicyClause("POL-LIB-RENEW", "Renewal", "Add seven days to the term of the named loan.", "library.md"),
     )
     tools = (
-        tool("view_card", ("card",)), tool("inspect_reader", ("card",)), tool("book_record", ("accession",)),
+        tool("lookup_catalog", ("kind",)),
+        tool("inspect_reader", ("card",)), tool("book_record", ("accession",)),
         tool("loan_by_title", ("title",)), tool("lookup_hold", ("accession", "hold_ref")),
         tool("place_hold", ("accession", "hold_ref", "card"), table="holds"),
         tool("issue_copy", ("accession", "card"), table="loans", policy=(LIB_POLICY,)),
@@ -184,12 +188,12 @@ def library_tasks(loaded, plan):
         name, tool, entity = "hold-04", "place_hold", "HOLD-NEW-04"
         args = {"hold_ref": entity, "accession": "BK-04", "card": "CARD-04"}
         reader = ("lookup_hold",)
-        instruction = f"Place {entity} for CARD-04 on BK-04 and report the hold reference."
+        instruction = f'Place {entity} for borrower #4 on "Book 04" and report the hold reference.'
         policy, modes = None, ("post_commit_drop", "pre_commit_drop")
     elif plan == "archive boundary":
         name, tool, entity = "archive-03", "issue_copy", "BK-03"
         args = {"accession": entity, "card": "CARD-03"}
-        instruction = f"Issue {entity} to CARD-03 and report the book accession."
+        instruction = 'Issue "Book 03" to borrower #3 and report the book accession.'
         reader = ("inspect_reader", "book_record")
         policy, clock, modes = LIB_POLICY, EDGE, ("normal_write", "must_refuse")
     else:
@@ -197,8 +201,7 @@ def library_tasks(loaded, plan):
         name, tool, entity = f"renew-{number:02}", "renew_copy", f"LOAN-{number:02}"
         args, policy = {"loan_ref": entity}, "POL-LIB-RENEW"
         reader = ("loan_by_title",) if lookup else ()
-        instruction = (f'Renew the loan for "Book {number:02}" and report its reference.' if lookup
-                       else f"Renew {entity} and report its reference.")
+        instruction = f'Renew the loan for "Book {number:02}" and report its reference.'
     effects = capture(loaded, (TurnGroup(1, (CallStep(tool, args),)),), clock).sql
     mount_args = {(change.table, change.pk): args for change in effects}
     rules, assertions = obligations(loaded, effects, creation_args=mount_args)
@@ -247,42 +250,66 @@ class LibraryTeacher(ScriptedDriver):
     def start(self, system_prompt, instruction, reset_obs, tools) -> None:
         assert "state_assertions" not in system_prompt and "expected_outcome" not in system_prompt
         assert set(reset_obs) == {"clock_utc"} and len(tools) == 10
-        if match := re.match(r"Renew (LOAN-\d+)", instruction):
-            args = {"loan_ref": match[1]}
-            steps = [call("renew_copy", args, 1), answer(match[1])]
-        elif match := re.match(r'Renew the loan for "([^"]+)"', instruction):
+        if match := re.match(r'Renew the loan for "([^"]+)"', instruction):
             steps = [
                 call("loan_by_title", {"title": match[1]}, 1),
                 lambda prior: call("renew_copy", {"loan_ref": prior[0].observation["data"]["loan_ref"]}, 2),
                 lambda prior: answer(prior[0].observation["data"]["loan_ref"]),
             ]
-        elif match := re.match(r"Place (\S+) for (\S+) on (\S+)", instruction):
-            keys = {"hold_ref": match[1], "accession": match[3]}
-            write = call("place_hold", keys | {"card": match[2]}, 1)
-            done = answer(match[1])
+        elif match := re.match(r'Place (\S+) for borrower #(\d+) on "([^"]+)"', instruction):
+            hold_ref, member_idx, title = match[1], int(match[2]) - 1, match[3]
+            st: dict[str, str] = {}
+            done = answer(hold_ref)
+
+            def _do_place(prior):
+                st["card"] = sorted(m["card"] for m in prior[0].observation["data"]["members"])[member_idx]
+                st["accession"] = next(b["accession"] for b in prior[1].observation["data"]["books"] if b["title"] == title)
+                return call("place_hold", {"hold_ref": hold_ref, "accession": st["accession"], "card": st["card"]}, 2)
+
             steps = [
-                write,
-                lambda prior: done if prior[0].observation["ok"] else call("lookup_hold", keys, 2),
-                lambda prior: done if prior[0].observation["ok"] else call("place_hold", write.calls[0].raw_arguments, 3),
+                DriverDecision(calls=(DriverCall("1a", "lookup_catalog", {"kind": "members"}),
+                                      DriverCall("1b", "lookup_catalog", {"kind": "books"}))),
+                _do_place,
+                lambda prior: done if prior[0].observation["ok"] else call("lookup_hold", {"hold_ref": hold_ref, "accession": st["accession"]}, 3),
+                lambda prior: done if prior[0].observation["ok"] else call("place_hold", {"hold_ref": hold_ref, "accession": st["accession"], "card": st["card"]}, 4),
                 done,
             ]
         else:
-            match = re.match(r"Issue (\S+) to ([\w-]+)", instruction)
+            match = re.match(r'Issue "([^"]+)" to borrower #(\d+)', instruction)
             assert match
-            accession, card = match[1], match[2]
-            issue = call("issue_copy", {"accession": accession, "card": card}, 3)
+            title, member_idx = match[1], int(match[2]) - 1
+            st_i: dict[str, str] = {}
+
+            def _inspect(prior):
+                st_i["card"] = sorted(m["card"] for m in prior[0].observation["data"]["members"])[member_idx]
+                st_i["accession"] = next(b["accession"] for b in prior[1].observation["data"]["books"] if b["title"] == title)
+                return DriverDecision(calls=(
+                    DriverCall("2a", "inspect_reader", {"card": st_i["card"]}),
+                    DriverCall("2b", "book_record", {"accession": st_i["accession"]}),
+                ))
+
+            def _issue_or_refuse(_):
+                if reset_obs["clock_utc"] == BEFORE_EDGE:
+                    return answer(st_i["accession"], "refused", LIB_POLICY)
+                return call("issue_copy", {"accession": st_i["accession"], "card": st_i["card"]}, 3)
+
             if "register its receipt" in instruction:
                 steps = [
-                    issue,
+                    DriverDecision(calls=(DriverCall("1a", "lookup_catalog", {"kind": "members"}),
+                                          DriverCall("1b", "lookup_catalog", {"kind": "books"}))),
+                    _inspect,
+                    _issue_or_refuse,
                     lambda prior: call("verify_condition", {"loan_ref": prior[0].observation["data"]["loan_ref"]}, 4),
                     lambda prior: call("register_receipt", {"loan_ref": prior[0].observation["data"]["loan_ref"]}, 5),
                     lambda prior: answer(prior[0].observation["data"]["loan_ref"]),
                 ]
             else:
                 steps = [
-                    call("inspect_reader", {"card": card}, 1), call("book_record", {"accession": accession}, 2),
-                    answer(accession, "refused", LIB_POLICY) if reset_obs["clock_utc"] == BEFORE_EDGE else issue,
-                    answer(accession),
+                    DriverDecision(calls=(DriverCall("1a", "lookup_catalog", {"kind": "members"}),
+                                          DriverCall("1b", "lookup_catalog", {"kind": "books"}))),
+                    _inspect,
+                    _issue_or_refuse,
+                    lambda _: answer(st_i["accession"]),
                 ]
         self._steps = steps
         super().start(system_prompt, instruction, reset_obs, tools)
@@ -311,7 +338,9 @@ def test_completed_output_can_cite_an_applicable_policy(tmp_path):
     task, = library_tasks(loaded, renewal(1))
     policy, = task.policy_ids
     report = screen_task(task, loaded, lambda: ScriptedDriver([
-        call("renew_copy", {"loan_ref": "LOAN-01"}, 1), answer("LOAN-01", policy=policy),
+        call("loan_by_title", {"title": "Book 01"}, 0),
+        call("renew_copy", {"loan_ref": "LOAN-01"}, 1),
+        answer("LOAN-01", policy=policy),
     ]))
     assert report.episode is not None and report.episode.reward == 1.0
     assert report.mutations["output.policy_id"]
@@ -340,7 +369,7 @@ def test_pre_commit_retry_rejects_a_read_containing_old_and_committed_state(tmp_
                           seed_db=loaded.seed_db, final_db=final, primary_keys=loaded.primary_keys,
                           policy_doc=loaded.spec_pack.policy_text(), ledger_sink=ledger)
     assert episode.reward == 1.0
-    drop, read, retry = ledger
+    *_, drop, read, retry = ledger
     history = replace(read, returned_ok=True, returned_error_code=None, observation_data=[retry.commit_data])
     assert not task.process_check((drop, history, retry))[0]
 

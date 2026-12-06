@@ -55,8 +55,14 @@ def make_bundle(path: Path) -> LoadedEnvironment:
     find = ToolContract("find_hold", "Find a hold by slot", {
         "type": "object", "properties": {"slot_id": {"type": "string"}}, "required": ["slot_id"],
     }, getter.output_schema, False)
-    pack = replace(pack, tools=(*pack.tools, find))
+    list_slots = ToolContract("list_slots", "List warehouse slots", {
+        "type": "object", "properties": {}, "required": [], "additionalProperties": False,
+    }, {"type": "object"}, False)
+    pack = replace(pack, tools=(*pack.tools, find, list_slots))
     service_src = SERVICE.replace('            hold_id = args["hold_id"]', '''
+            if name == "list_slots":
+                rows = [dict(zip(("slot_id", "free_units"), r)) for r in conn.execute("SELECT slot_id, free_units FROM slots ORDER BY slot_id")]
+                return success_observation({"slots": rows})
             if name == "find_hold":
                 row = conn.execute("SELECT hold_id, status FROM holds WHERE slot_id=?", (args["slot_id"],)).fetchone()
                 return success_observation(dict(zip(("hold_id", "status"), row))) if row else failure_observation(
@@ -86,7 +92,7 @@ def blueprint(loaded: LoadedEnvironment, *, mode: str = "pre_commit_drop") -> Ta
     return TaskBlueprint("task", "family", loaded.spec_pack.domain_id, mechanism if fault else "normal_l1_l2",
                          "L3" if fault else "L1", mechanism, ("POL-WH-01",),
                          bundle_digest(loaded), digest(loaded.seed_db), None, {"clock_utc": CLOCK},
-                         "Create hold hold-NEW in slot-1. Report the hold ID.", "operations ticket", fault,
+                         "Create hold hold-NEW in the second warehouse slot. Report the hold ID.", "operations ticket", fault,
                          (WriteRule("holds", frozenset({"insert"}), frozenset({"slot_id", "status", "hold_id"}),
                                     frozenset({("hold-NEW",)})),),
                          (RowMatch("holds", FIND, {"slot_id": ("==", "slot-1"), "status": ("==", "active")}),
@@ -105,7 +111,10 @@ def answer(entity: str = "hold-NEW", status: str = "completed", policy: str | No
 
 
 def witness(mode: str = "pre_commit_drop") -> ScriptedDriver:
-    steps = [call("reserve", ARGS, 1, assistant_text="I can check the outcome.", prompt_tokens=4090, completion_tokens=8)]
+    steps = [
+        call("list_slots", {}, 0),
+        call("reserve", ARGS, 1, assistant_text="I can check the outcome.", prompt_tokens=4090, completion_tokens=8),
+    ]
     if mode.endswith("_drop"):
         steps.append(call("get_hold", FIND, 2))
     if mode == "pre_commit_drop":
@@ -128,7 +137,7 @@ def test_public_witness_passes_all_applicable_mutations(tmp_path: Path, mode: st
     assert report.rejection is None and report.episode is not None, report
     assert report.episode.reset_observation == {"clock_utc": CLOCK}
     assert f"clock={CLOCK}" in report.episode.system_prompt
-    assert report.episode.turns[0].raw_text == "I can check the outcome."
+    assert report.episode.turns[1].raw_text == "I can check the outcome."
     assert "ledger" not in report.episode.to_public_view()
     assert not report.sft_eligible
     assert all(report.mutations.values())
@@ -147,7 +156,7 @@ def test_not_found_requires_same_key_designated_code_and_unchanged_retry(tmp_pat
                           seed_db=loaded.seed_db, final_db=final, primary_keys=loaded.primary_keys,
                           policy_doc=loaded.spec_pack.policy_text(CLOCK), ledger_sink=ledger)
     assert episode.reward == 1.0
-    drop, read, retry = ledger
+    _, drop, read, retry = ledger
     assert read.returned_error_code == "warehouse.not_found"
     for bad in (replace(read, arguments={"hold_id": "hold-OTHER"}), replace(read, returned_error_code="warehouse.timeout"),
                 replace(read, returned_error_code="contract.invalid_arguments"), replace(read, turn=drop.turn)):
@@ -166,7 +175,7 @@ def test_not_found_at_parent_only_is_not_hold_absence(tmp_path: Path) -> None:
                           driver=witness(), seed_db=loaded.seed_db, final_db=final, primary_keys=loaded.primary_keys,
                           policy_doc=loaded.spec_pack.policy_text(CLOCK), ledger_sink=ledger)
     assert episode.reward == 1.0
-    drop, lookup, retry = ledger
+    _, drop, lookup, retry = ledger
     parent_args = {"slot_id": ARGS["slot_id"]}
     parent_only = replace(bp.process_spec, read_tools=("find_hold",), absent_match_keys=parent_args)
     unbound = replace(bp, process_spec=parent_only, tool_subgraph=("reserve", "find_hold"))
@@ -191,7 +200,8 @@ def test_post_commit_release_needs_reservation_evidence(tmp_path: Path) -> None:
     pack = loaded.spec_pack
     tools = tuple(replace(tool, name="release_reservation", mutates_tables=("holds", "slots"))
                   if tool.name == "release" else tool for tool in pack.tools)
-    get_stock = ToolContract("get_stock", "Read stock totals by slot", tools[-1].input_schema, {"type": "object"}, False)
+    get_stock = ToolContract("get_stock", "Read stock totals by slot",
+                             next(t.input_schema for t in pack.tools if t.name == "find_hold"), {"type": "object"}, False)
     updated_pack = replace(pack, tools=(*tools, get_stock))
     save_spec_pack(updated_pack, loaded.bundle_dir / "spec_pack.json")
     write_env_toml(loaded.bundle_dir, updated_pack)
@@ -264,8 +274,10 @@ def test_static_anti_triviality_and_provenance_reject_at_separate_gates(tmp_path
     weak = replace(bp, state_assertions=(), process_spec=ProcessSpec("normal_read"), allowed_writes=(), tool_subgraph=(),
                    signature_4d=(frozenset(), bp.read_write_pattern, bp.mechanism_tag, "L1"))
     assert screen_task(weak, loaded, forbidden_teacher).rejection == "anti_triviality:completed"
-    hidden = replace(bp, instruction="Create the requested hold in slot-1. Report the hold ID.")
+    hidden = replace(bp, instruction="Create the requested hold in the second warehouse slot. Report the hold ID.")
     assert screen_task(hidden, loaded, lambda: witness("normal_write")).rejection == "teacher:argument_provenance"
+    leaked = replace(bp, instruction="Create hold hold-NEW in slot-1. Report the hold ID.")
+    assert screen_task(leaked, loaded, forbidden_teacher).rejection == "static:leaked_internal_ids"
     failed = screen_task(bp, loaded, lambda: ScriptedDriver([DriverDecision(defect_owner="provider", defect_code="offline")]))
     assert failed.rejection == "teacher:abstain:offline"
 
@@ -284,7 +296,7 @@ def test_refusal_requires_decisive_fact_and_no_write(
                  output_spec=OutputSpec("refused", "POL-WH-01", "hold-0"),
                  primary_entities=(f"{loaded.spec_pack.domain_id}/slots/['slot-0']",))
     correct = answer("hold-0", "refused", "POL-WH-01")
-    report = screen_task(bp, loaded, lambda: ScriptedDriver([call("find_hold", {"slot_id": "slot-0"}, 1), correct]))
+    report = screen_task(bp, loaded, lambda: ScriptedDriver([call("list_slots", {}, 0), call("find_hold", {"slot_id": "slot-0"}, 1), correct]))
     assert report.rejection is None
     assert report.mutations["process.drop_reads"] and report.mutations["process.extra_write"]
     assert report.mutations["collateral.forbidden"]
@@ -311,7 +323,7 @@ def test_l4_final_subgoal_and_value_mutations_kill_weak_state(tmp_path: Path) ->
                      signature_4d=(frozenset(write_tools), bp.read_write_pattern, "l4_composite", "L4"),
                      state_assertions=(RowMatch("holds", FIND, {"slot_id": ("==", "slot-1"), "status": ("==", "released")}),
                                        bp.state_assertions[1]))
-    driver = lambda: ScriptedDriver([call("reserve", ARGS, 1), call("release", FIND, 2), answer()])  # noqa: E731
+    driver = lambda: ScriptedDriver([call("list_slots", {}, 0), call("reserve", ARGS, 1), call("release", FIND, 2), answer()])  # noqa: E731
     report = screen_task(strong, loaded, driver)
     assert report.rejection is None and report.mutations["state.skipped_subgoal.1"]
     weak = replace(strong, state_assertions=(bp.state_assertions[1],))

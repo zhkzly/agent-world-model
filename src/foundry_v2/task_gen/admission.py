@@ -69,8 +69,8 @@ def observable_driver(witness: EpisodeRecord, identity_fields: frozenset[str]) -
     def step(actual: tuple[TurnCall, ...], *, previous: tuple[TurnCall, ...], decision: DriverDecision) -> DriverDecision:
         for old, new in zip(previous, actual, strict=True):
             if old.observation["ok"] and new.observation["ok"]:
-                current = dict(replay._leaves(new.observation["data"]))
-                for path, value in replay._leaves(old.observation["data"]):
+                current = dict(replay.json_leaves(new.observation["data"]))
+                for path, value in replay.json_leaves(old.observation["data"]):
                     if path and path[-1] in identity_fields and path in current and not types.json_equal(value, current[path]):
                         rebound[types.canonical_json_bytes(value)] = current[path]
         return replace(decision, calls=tuple(
@@ -86,7 +86,7 @@ def _instruction(loaded: LoadedEnvironment, ops: Sequence[contracts.CallStep], r
     ids = replay.seed_id_values(loaded.seed_db, loaded.primary_keys) | generated
     def public_fields(fields: types.JSONObject) -> list[str]:
         return [f"{k.replace('_', ' ')} is {json.dumps(v) if not isinstance(v, str) else v}"
-                for k, v in sorted(fields.items()) if v != "" and not any(replay._visible(token, str(v)) for token in ids)]
+                for k, v in sorted(fields.items()) if v != "" and not any(replay.token_visible(token, str(v)) for token in ids)]
     def description(step: contracts.CallStep, parts: list[str]) -> str:
         return step.tool_name.replace("_", " ") + (" with " + ", ".join(parts) if parts else "")
     lookup = dict.fromkeys(description(c, parts) for g in reads for c in g.calls if (parts := public_fields(c.arguments)))
@@ -148,14 +148,14 @@ def _output(loaded: LoadedEnvironment, member: contracts.CandidateMember, effect
 
 def _refs(episode: EpisodeRecord, member: contracts.CandidateMember) -> tuple[contracts.ProvenanceRef, ...]:
     sources: list[tuple[int, str, types.JSONObject, int, blueprint.FactPath, types.JSONValue]] = [
-        (0, "", {}, 0, path, value) for path, value in replay._leaves(episode.reset_observation)]
+        (0, "", {}, 0, path, value) for path, value in replay.json_leaves(episode.reset_observation)]
     result = []
     for turn in episode.turns:
         for index, call in enumerate(turn.calls):
-            for operand, value in replay._leaves(call.arguments):
-                ref = next((s for s in reversed(sources) if replay._public_value(value, (s[-1],))), None)
+            for operand, value in replay.json_leaves(call.arguments):
+                ref = next((s for s in reversed(sources) if replay.is_public_value(value, (s[-1],))), None)
                 if ref is None:
-                    prompt = "instruction" if replay._public_value(value, (episode.instruction,)) else "system_prompt"
+                    prompt = "instruction" if replay.is_public_value(value, (episode.instruction,)) else "system_prompt"
                     ref = 0, "", {}, 0, (prompt,), value
                 prior, tool, args, pos, path, _ = ref
                 result.append(contracts.ProvenanceRef(prior, tool, args, "$." + ".".join(map(str, path)),
@@ -163,7 +163,7 @@ def _refs(episode: EpisodeRecord, member: contracts.CandidateMember) -> tuple[co
                                             ".".join(map(str, operand)), turn.turn_index, call.tool_name, pos, index))
         sources.extend((turn.turn_index, c.tool_name, c.arguments, i, path, value)
                        for i, c in enumerate(turn.calls) if c.observation["ok"]
-                       for path, value in replay._leaves(c.observation["data"]))
+                       for path, value in replay.json_leaves(c.observation["data"]))
     return tuple(result)
 
 def _decisive(process: blueprint.ProcessSpec, groups: Sequence[types.JSONObject], keys: tuple[types.JSONObject, ...] = ()) -> blueprint.ProcessSpec:
@@ -191,7 +191,7 @@ def _causal_groups(entries: Sequence[LedgerEntry], required: Sequence[PublicReco
     return tuple(groups) or tuple({e.tool_name: e.observation_data} for e in entries)
 
 def _seed_scope(loaded: LoadedEnvironment, member: contracts.CandidateMember, targets: Sequence[contracts.CallStep], changes: Sequence[RowChange], paths: Sequence[str]) -> tuple[ProvenanceEntityPool, tuple[PublicRecord, ...], float]:
-    pool = ProvenanceEntityPool(loaded.spec_pack, build_static_mechanism_graph(loaded).tables)
+    pool = ProvenanceEntityPool(loaded.spec_pack, build_static_mechanism_graph(loaded).tables, loaded.capabilities)
     records = (PublicRecord(t, tuple(row[k] for k in loaded.primary_keys[t]), None, (), row, row) for t, rows in load_seed_rows(loaded.seed_db, loaded.primary_keys).items() for row in rows)
     pool.rows.update((r.key, r) for r in records)
     docs = (PublicRecord("", (p.as_posix(),), None, (), {}, {"text": text}) for p, text in workspace_texts(loaded.seed_workspace)) if loaded.seed_workspace else ()
@@ -222,7 +222,7 @@ def rewritten_targets_are_unique(loaded: LoadedEnvironment, admitted: Accepted, 
                 return False
             left, right = (pool.argument_targets(call, role=arg) for arg in (a, b))
             shared = "\n" + "\n".join(str(v) for key in sorted(left & right) for v in pool.rows[key].fields.values()
-                                     if type(v) in (int, str) and replay._visible(str(v), instruction))
+                                     if type(v) in (int, str) and replay.token_visible(str(v), instruction))
             for scoped, own, opposite in ((left - right, clauses[0], clauses[1]), (right - left, clauses[1], clauses[0])):
                 if not (scoped := scoped & targets.keys()):
                     return False
@@ -240,7 +240,8 @@ def ground_candidate(family: contracts.CandidateFamily, member: contracts.Candid
     targets = ((contracts.CallStep(**cast(replay.ScenarioCall, member.metadata["isolated_probe"])),) if mode == "must_refuse"
                else tuple(contracts.CallStep(e.tool_name, e.arguments) for e in writes))
     calls: tuple[contracts.CallStep | LedgerEntry, ...] = (*targets, *effect.ledger)
-    paths = tuple(sorted({*member.workspace_paths, *(w.path for w in effect.files), *(p for c in calls if isinstance(p := c.arguments.get("path"), str))}))
+    ws_arg = loaded.capabilities.workspace.path_arg if loaded.capabilities.workspace else "path"
+    paths = tuple(sorted({*member.workspace_paths, *(w.path for w in effect.files), *(p for c in calls if isinstance(p := c.arguments.get(ws_arg), str))}))
     seed, required, floor = _seed_scope(loaded, member, targets, effect.sql, paths)
     if (time := event_time(clock)) is None or time < floor:
         raise ValueError("candidate clock precedes scoped public events")
@@ -334,9 +335,9 @@ def ground_candidate(family: contracts.CandidateFamily, member: contracts.Candid
     if isolated:
         assert obs is not None
         transcript = replace(screened.episode, turns=(*screened.episode.turns, PolicyTurn(len(groups) + 1, (TurnCall("isolated", isolated.tool_name, isolated.arguments, obs),), None)))
-        if replay.missing_provenance(transcript, loaded.write_tools, strict_public_closure=True, seed_ids=replay.seed_id_values(loaded.seed_db, loaded.primary_keys)):
+        if replay.missing_provenance(transcript, loaded.write_tools, seed_ids=replay.seed_id_values(loaded.seed_db, loaded.primary_keys)):
             raise ValueError("isolated refusal operands are outside public closure")
-    episode = replay.prune_witness(compiler(bp, loaded), loaded, screened.episode, strict_public_closure=True,
+    episode = replay.prune_witness(compiler(bp, loaded), loaded, screened.episode,
                                   make_driver=lambda trace: observable_driver(trace, frozenset(k for ks in loaded.primary_keys.values() for k in ks)),
                                   protected_read=(lambda _: True) if family.source_kind == "boundary_twin" else None)
     groups = tuple(contracts.TurnGroup(t.turn_index, tuple(contracts.CallStep(c.tool_name, c.arguments) for c in t.calls), tuple(c.observation for c in t.calls))

@@ -6,12 +6,12 @@ import json
 import shutil
 import sqlite3
 from contextlib import closing
-from dataclasses import asdict, replace
+from dataclasses import replace
 from itertools import count
 from pathlib import Path
 
 import pytest
-from scripts.audit_tasks import automated_audit, blind_case, brief_system_prompt, read_blueprint
+from scripts.audit_tasks import automated_audit, blind_case, brief_system_prompt
 
 from foundry_v2.env_gen.loader import (
     LoadedEnvironment,
@@ -34,7 +34,7 @@ from foundry_v2.snapshot import (
 from foundry_v2.spec_pack import ToolContract
 from foundry_v2.task_gen.admission import observable_driver
 from foundry_v2.task_gen.grounding import natural_attribute_uniqueness_ok
-from foundry_v2.task_gen.pipeline import FILES, verify_snapshot
+from foundry_v2.task_gen.pipeline import SAMPLER_FILES, SAMPLER_RESUME_SCHEMA, verify_snapshot
 from foundry_v2.task_spec.blueprint import OutcomeSpec, WorkspaceMatch, compile_blueprint
 from foundry_v2.task_spec.contracts import (
     BehaviorDescriptor,
@@ -43,9 +43,11 @@ from foundry_v2.task_spec.contracts import (
     CandidateMember,
     CandidateTrusted,
     TurnGroup,
-    _normalize,
+    artifact_payload,
+    decode_blueprint,
     write_artifacts,
 )
+from foundry_v2.task_spec.dataset import env_ref_from_loaded, solution_from_episode, write_task_dataset
 from foundry_v2.task_spec.replay import prune_witness, replay_driver, run_witness
 from foundry_v2.task_spec.screen import leaked_internal_ids, missing_provenance, mutation_checks, screen_task
 from foundry_v2.types import failure_observation, success_observation
@@ -126,7 +128,8 @@ def _workspace_blueprint(loaded, mode="normal_write"):
                       allow_partial_order=bool(base.fault_rules),
                       absent_match_keys={"get_hold": FIND} if base.fault_rules else {})
     pattern = (*base.read_write_pattern, "write:write_note")
-    return replace(base, process_spec=process, tool_subgraph=(*base.tool_subgraph, "write_note"),
+    return replace(base, instruction=base.instruction + f" Update {DOC['path']} with: {DOC['body']}",
+                   process_spec=process, tool_subgraph=(*base.tool_subgraph, "write_note"),
                    read_write_pattern=pattern, signature_4d=(frozenset(process.write_tools), pattern, *base.signature_4d[2:]),
                    allowed_workspace_writes=(WorkspaceRule(DOC["path"], frozenset({"update"})),),
                    workspace_assertions=(WorkspaceMatch(DOC["path"], exact=DOC["body"]),))
@@ -147,7 +150,7 @@ def _run(bp, loaded, tmp, steps, *, system_prompt=None):
 def test_workspace_changes_are_verified_and_mutated_after_reopen(tmp_path: Path) -> None:
     loaded = _workspace_bundle(tmp_path)
     bp = _workspace_blueprint(loaded)
-    steps = [call("write_note", DOC, 1), call("reserve", ARGS, 2), answer()]
+    steps = [call("list_slots", {}, 0), call("write_note", DOC, 1), call("reserve", ARGS, 2), answer()]
     prompt = brief_system_prompt(bp, loaded)
     task, final, ledger, episode = _run(bp, loaded, tmp_path, steps, system_prompt=prompt)
     assert episode.reward == 1
@@ -192,7 +195,7 @@ def test_workspace_changes_are_verified_and_mutated_after_reopen(tmp_path: Path)
     (root / DOC["path"]).unlink()
     (root / DOC["path"]).symlink_to(loaded.seed_workspace / DOC["path"])
     assert not task.workspace_check(root)[0]
-    assert read_blueprint(json.loads(json.dumps(_normalize(asdict(bp))))) == bp
+    assert decode_blueprint(artifact_payload(bp)) == bp
     assert blind_case(bp, loaded)["seed_workspace_documents"] == {DOC["path"]: "Pending review."}
 
 
@@ -223,9 +226,9 @@ def test_fault_recovery_targets_explicit_writer_and_keeps_downstream_write(tmp_p
     record = CandidateTrusted(family.family_id, member.member_id, bp.fault_rules,
                               diff_sqlite(loaded.seed_db, final, loaded.primary_keys),
                               diff_workspace(loaded.seed_workspace, episode_workspace(final)), bp.state_assertions)
-    for filename, item in zip(FILES, (family, record), strict=False):
+    for filename, item in zip(SAMPLER_FILES, (family, record), strict=False):
         write_artifacts(tmp_path / filename, (item,))
-    public, trusted = (json.loads((tmp_path / f).read_text()) for f in FILES[:2])
+    public, trusted = (json.loads((tmp_path / f).read_text()) for f in SAMPLER_FILES[:2])
     private_fields = {"sql_diff", "workspace_diff", "fault_schedule", "oracle_assertions"}
     assert all(trusted[key] for key in private_fields)
     assert public["members"][0]["member_id"] == trusted["member_id"]
@@ -260,7 +263,7 @@ def test_mixed_result_needs_both_decisive_facts_and_item_outcomes(tmp_path: Path
     checks = mutation_checks(bp, loaded, task, loaded.seed_db, final, ledger, episode.final_text,
                              seed_workspace=loaded.seed_workspace, final_workspace=episode_workspace(final))
     assert checks["output.outcomes_drop"] and checks["output.outcomes_flip"]
-    assert read_blueprint(json.loads(json.dumps(_normalize(asdict(bp))))) == bp
+    assert decode_blueprint(artifact_payload(bp)) == bp
 
 
 def test_strict_provenance_requires_seeded_ids_from_prior_observations(tmp_path: Path) -> None:
@@ -274,13 +277,12 @@ def test_strict_provenance_requires_seeded_ids_from_prior_observations(tmp_path:
                             (PolicyTurn(1, (reveal, hidden_read, good_write), None),), None, None,
                             "verified_failure", 0.0)
     writes = frozenset({"write"})
-    assert not missing_provenance(episode, writes)
-    assert missing_provenance(episode, writes, strict_public_closure=True, seed_ids=frozenset(ids)) == ids
+    assert missing_provenance(episode, writes, seed_ids=frozenset(ids)) == ids
     grounded = replace(episode, turns=(PolicyTurn(1, (reveal,), None), PolicyTurn(2, (hidden_read, good_write), None)))
-    assert not missing_provenance(grounded, writes, strict_public_closure=True, seed_ids=frozenset(ids))
+    assert not missing_provenance(grounded, writes, seed_ids=frozenset(ids))
     assert leaked_internal_ids("Compare (hold-2), hold-22suffix, and slot-1.", loaded.seed_db, loaded.primary_keys) == {"hold-2", "slot-1"}
-    assert screen_task(blueprint(loaded), loaded, lambda: ScriptedDriver([]), strict_public_closure=True).rejection == (
-        "static:leaked_internal_ids")
+    leaked_bp = replace(blueprint(loaded), instruction="Create hold hold-NEW in slot-1. Report the hold ID.")
+    assert screen_task(leaked_bp, loaded, lambda: ScriptedDriver([])).rejection == "static:leaked_internal_ids"
 
 
 def test_pruning_rebinds_generated_ids_with_fresh_reset_and_keeps_decisive_reads(tmp_path: Path) -> None:
@@ -342,7 +344,7 @@ def test_pruning_rebinds_generated_ids_with_fresh_reset_and_keeps_decisive_reads
                 for c in changes], workspace
 
     result = prune_witness(
-        task, wrapped, witness, strict_public_closure=True,
+        task, wrapped, witness,
         protected_read=lambda c: c.tool_name == "get_hold",
         make_driver=lambda trace: observable_driver(trace, frozenset({"hold_id", "slot_id"})),
         effects_key=generated_identity_erased,
@@ -360,7 +362,7 @@ def test_pruning_flags_a_single_public_call_that_already_solves_the_goal(tmp_pat
     bp = _workspace_blueprint(loaded)
     task = compile_blueprint(bp, loaded)
     task = replace(task, allowed_writes=(), state_check=lambda _: (True, ""), process_check=lambda _: (True, ""))
-    steps = [call("get_hold", DENIED, 1), call("write_note", DOC, 2), answer()]
+    steps = [call("list_slots", {}, 1), call("write_note", DOC, 2), answer()]
     witness = run_witness(task, loaded, ScriptedDriver(steps), loaded.seed_db, tmp_path / "recording.db")
     result = prune_witness(task, loaded, witness)
     calls = [c for group in result.turns for c in group.calls]
@@ -431,15 +433,14 @@ def test_premature_write_and_audit_fixes_regression(tmp_path: Path) -> None:
     disk = make_bundle(tmp_path / "disk_bundle")
     disk_bp = blueprint(disk, mode="normal_write")
     disk_ep = list(eval_local_qwen._generated_episodes(
-        [disk_bp], {disk_bp.domain_id: disk}, ScriptedDriver([call("reserve", ARGS, 1), answer()]),
+        [disk_bp], {disk_bp.domain_id: disk}, ScriptedDriver([call("list_slots", {}, 0), call("reserve", ARGS, 1), answer()]),
         tmp_path / "disk_eval"))[0]
     assert disk_ep.reward == 1.0
     synth_dir = tmp_path / "synth"
-    synth_dir.mkdir()
-    (synth_dir / "synthesis_manifest.json").write_text(json.dumps({"request": {"domain_bundles": {
-        disk.spec_pack.domain_id: str(tmp_path / "missing_bundle_path")}}}))
-    (synth_dir / "tasks.jsonl").write_text(json.dumps(_normalize(asdict(disk_bp))) + "\n")
-    (synth_dir / "teacher_episodes.jsonl").write_text(json.dumps(disk_ep.to_public_view()) + "\n")
+    write_task_dataset(
+        synth_dir, [disk_bp], environments={disk.spec_pack.domain_id: env_ref_from_loaded(disk)},
+        sampler_name="test", solutions=[solution_from_episode(disk_ep)],
+    )
     assert audit_tasks.main(["--input", str(synth_dir), "--out", str(tmp_path / "audit_out"),
                              "--bundle", str(disk.bundle_dir), "--automated-only"]) == 0
     assert "summary_facts" not in brief_system_prompt(disk_bp, disk)
@@ -454,7 +455,7 @@ def test_premature_write_and_audit_fixes_regression(tmp_path: Path) -> None:
     int_ep = EpisodeRecord("t", "d", "normal_l1_l2", PolicySpec("test", "test", "", 4), "x", "Inspect item.", {}, (),
                            (PolicyTurn(1, (TurnCall("1", "write", {"id": 4711}, success_observation({})),), None),),
                            None, None, "verified_failure", 0.0)
-    assert missing_provenance(int_ep, frozenset({"write"}), strict_public_closure=True, seed_ids=frozenset({"4711", "X7"})) == {"4711"}
+    assert missing_provenance(int_ep, frozenset({"write"}), seed_ids=frozenset({"4711", "X7"})) == {"4711"}
 
     strict_dir = tmp_path / "strict_resume"
     strict_dir.mkdir()
@@ -476,8 +477,7 @@ def test_premature_write_and_audit_fixes_regression(tmp_path: Path) -> None:
         tmp_path / "ws_eval"))[0]
     assert ws_ep.reward == 1.0
     supplied = ws_ep.to_public_view()
-    audited = automated_audit([ws_bp], {ws_bp.task_id: supplied}, {ws_bp.domain_id: strict_bundle},
-                              strict_public_closure=True)
+    audited = automated_audit([ws_bp], {ws_bp.task_id: supplied}, {ws_bp.domain_id: strict_bundle})
     evidence = audited["by_bucket"][ws_bp.bucket]
     assert audited["passed"] == 1, audited
     assert evidence["mutations"] > 1 and evidence["killed"] == evidence["mutations"]
@@ -492,8 +492,7 @@ def test_premature_write_and_audit_fixes_regression(tmp_path: Path) -> None:
              {"observation": success_observation({"tampered": True})}]}, *supplied["turns"][1:]],
     ):
         malformed = supplied | {"turns": bad_turns}
-        audited = automated_audit([ws_bp], {ws_bp.task_id: malformed}, {ws_bp.domain_id: strict_bundle},
-                                  strict_public_closure=True)
+        audited = automated_audit([ws_bp], {ws_bp.task_id: malformed}, {ws_bp.domain_id: strict_bundle})
         assert audited["passed"] == 0 and audited["failures"]
     ext_ans = json.loads(answer().final_text) | {"summary_facts": {"note": 1}}
     ws_bp = replace(ws_bp, output_spec=replace(ws_bp.output_spec, summary_facts={"note": 1}))
@@ -504,15 +503,22 @@ def test_premature_write_and_audit_fixes_regression(tmp_path: Path) -> None:
     assert ws_ext_ep.reward == 1.0
     parsed, _ = parse_neutral_output(ws_ext_ep.final_text, allow_extended=True)
     assert parsed == ext_ans
-    # Step 2 resumes an atomically published, hashed snapshot and rejects corruption.
-    # Semantic teacher identity and blind-audit redaction on resume belong to the Step 3 pipeline.
+    # Step 2 resumes an atomically published, hashed TaskDataset + sampler snapshot and rejects corruption.
     snapshot = {"tasks": 1, "llm_calls": 0}
-    for name in FILES:
-        (strict_dir / name).write_text(json.dumps(snapshot if name == "summary.json" else {}))
-    (strict_dir / "manifest.json").write_text(json.dumps({"schema_version": "discovery-snapshot/1",
-        "request_sha256": "fixture", "sha256": {name: file_sha256(strict_dir / name) for name in FILES}}))
+    strict_ds = write_task_dataset(
+        strict_dir, [disk_bp], environments={disk.spec_pack.domain_id: env_ref_from_loaded(disk)}, sampler_name="test",
+    )
+    sampler_dir = strict_dir / "sampler"
+    sampler_dir.mkdir()
+    for name in SAMPLER_FILES:
+        (sampler_dir / name).write_text(json.dumps(snapshot if name == "summary.json" else {}))
+    (sampler_dir / "resume_manifest.json").write_text(json.dumps({
+        "schema_version": SAMPLER_RESUME_SCHEMA, "live": False, "request_sha256": "fixture",
+        "taskset_digest": strict_ds.digest,
+        "sha256": {name: file_sha256(sampler_dir / name) for name in SAMPLER_FILES},
+    }))
     assert verify_snapshot(strict_dir, "fixture") == snapshot
-    (strict_dir / "summary.json").write_text(json.dumps(snapshot | {"tasks": 0}))
+    (sampler_dir / "summary.json").write_text(json.dumps(snapshot | {"tasks": 0}))
     with pytest.raises(ValueError, match="SHA-256 mismatch"):
         verify_snapshot(strict_dir, "fixture")
 

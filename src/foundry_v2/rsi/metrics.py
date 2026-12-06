@@ -2,11 +2,11 @@
 
 import random
 from collections import defaultdict
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from math import comb
 from typing import Any
 
-from foundry_v2.rsi.diagnose import Episode, Row, TaskKey, episode_view
+from foundry_v2.rsi.diagnose import EpisodeStream, Row, TaskKey, episode_view, iter_episodes
 
 
 def mcnemar_exact_pvalue(b: int, c: int) -> float:
@@ -31,11 +31,11 @@ def paired_bootstrap_ci(pairs: Sequence[tuple[str, float, float]], *, n_resample
     estimates.sort()
     return estimates[round(0.025 * (n_resamples - 1))], estimates[round(0.975 * (n_resamples - 1))]
 
-def compare_arms(arm_a_episodes: Iterable[Episode], arm_b_episodes: Iterable[Episode], *,
+def compare_arms(arm_a_episodes: EpisodeStream, arm_b_episodes: EpisodeStream, *,
                  family_by_task: Mapping[Any, str] | None = None, rng_seed: int = 0) -> Row:
-    def index(episodes: Iterable[Episode]) -> dict[TaskKey, Row]:
+    def index(episodes: EpisodeStream) -> dict[TaskKey, Row]:
         rows: dict[TaskKey, Row] = {}
-        for record in episodes:
+        for record in iter_episodes(episodes, allow_sealed_ood=True):
             episode = episode_view(record)
             key = (episode.get("domain_id", ""), episode["task_id"])
             if key in rows:

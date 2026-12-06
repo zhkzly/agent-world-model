@@ -7,7 +7,19 @@ from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import Any, cast
 
-from foundry_v2.rsi.diagnose import TWIN_PAIRS, Row, TaskKey, TaskManifest, check_domains, require_task, task_index
+from foundry_v2.episodes import episode_to_messages
+from foundry_v2.rsi.diagnose import (
+    TWIN_PAIRS,
+    EpisodeStream,
+    Row,
+    TaskKey,
+    TaskManifest,
+    check_domains,
+    episode_view,
+    iter_episodes,
+    require_task,
+    task_index,
+)
 from foundry_v2.runner import chat_tools
 from foundry_v2.types import canonical_json_bytes
 
@@ -15,20 +27,7 @@ QWEN_MODEL = "Qwen/Qwen2.5-Coder-3B-Instruct"
 type SFTGroup = list[Row]
 
 def episode_to_chat_messages(episode: Row) -> list[Row]:
-    context = canonical_json_bytes(episode["reset_observation"]).decode()
-    messages = [{"role": "system", "content": episode["system_prompt"]},
-                {"role": "user", "content": f"{episode['instruction']}\n\nInitial context: {context}"}]
-    for index, turn in enumerate(episode["turns"], 1):
-        if calls := turn["calls"]:
-            messages.append({"role": "assistant", "content": turn["raw_text"] or "", "tool_calls": [
-                {"id": c["call_id"], "type": "function", "function": {"name": c["tool_name"],
-                 "arguments": c.get("raw_arguments") or json.dumps(c["arguments"], ensure_ascii=False)}} for c in calls]})
-            if index != episode.get("policy", {}).get("max_turns"):
-                messages.extend({"role": "tool", "tool_call_id": c["call_id"],
-                                "content": canonical_json_bytes(c["observation"]).decode()} for c in calls)
-    if episode["final_text"] is not None:
-        messages.append({"role": "assistant", "content": episode["final_text"]})
-    return messages
+    return episode_to_messages(episode)
 
 def prepare_chat_messages(messages: list[Row]) -> list[Row]:
     """Convert wire-format arguments to objects for the Qwen chat template."""
@@ -73,7 +72,7 @@ def _lengths(messages: list[Row], tools: list[Row], counter: Any) -> tuple[int, 
     return count(rendered), sum(count(body) for msg, (_, body) in zip(messages, blocks, strict=True)
                                 if msg["role"] == "assistant")
 
-def prepare_sft(episodes: Iterable[Row], tasks_by_id: TaskManifest, *, allowed_domains: Iterable[str],
+def prepare_sft(episodes: EpisodeStream, tasks_by_id: TaskManifest, *, allowed_domains: Iterable[str],
                 allowed_split: str = "train", max_seq_tokens: int = 4096,
                 token_counter: Any = None) -> tuple[list[SFTGroup], int]:
     allowed, tasks = tuple(allowed_domains), task_index(tasks_by_id)
@@ -82,7 +81,8 @@ def prepare_sft(episodes: Iterable[Row], tasks_by_id: TaskManifest, *, allowed_d
         raise ValueError("SFT requires the train split and a positive context limit of at most 8192")
     families: dict[TaskKey, SFTGroup] = defaultdict(list)
     seen: set[TaskKey] = set()
-    for episode in episodes:
+    for record in iter_episodes(episodes):
+        episode = episode_view(record)
         key, task = require_task(episode, tasks, allowed, allowed_split)
         if (episode["disposition"] != "verified_success" or episode["reward"] != 1.0
                 or episode["tool_parse_errors"] != 0 or key in seen):
@@ -161,7 +161,7 @@ def write_sft(groups: list[SFTGroup], out_path: Path, replay: set[str], dropped:
                 dropped_overlength=dropped, dropped_abstain=0, replay_count=replay_count, fresh_count=len(rows) - replay_count)
 
 def export_verified_sft(
-    episodes: Iterable[Row], tasks_by_id: TaskManifest, *, out_path: Path, allowed_domains: Iterable[str],
+    episodes: EpisodeStream, tasks_by_id: TaskManifest, *, out_path: Path, allowed_domains: Iterable[str],
     allowed_split: str = "train", max_seq_tokens: int = 4096, token_counter: Any = None,
     replay_task_ids: Iterable[str] = (), target_loss_tokens: int | None = None, rng_seed: int = 0,
 ) -> Row:
@@ -179,12 +179,13 @@ def export_verified_sft(
         groups = fixed + select_sft_groups(fresh, budget, rng_seed)
     return write_sft(groups, out_path, replay, dropped)
 
-def export_contrastive_dpo(success_episodes: Iterable[Row], failure_episodes: Iterable[Row], tasks_by_id: TaskManifest,
+def export_contrastive_dpo(success_episodes: EpisodeStream, failure_episodes: EpisodeStream, tasks_by_id: TaskManifest,
                            *, out_path: Path, allowed_domains: Iterable[str]) -> Row:
     tasks, allowed = task_index(tasks_by_id), tuple(allowed_domains)
     check_domains((), allowed)
-    def eligible(episodes: Iterable[Row], disposition: str, reward: float) -> Iterable[tuple[tuple[Any, ...], Row]]:
-        for ep in episodes:
+    def eligible(episodes: EpisodeStream, disposition: str, reward: float) -> Iterable[tuple[tuple[Any, ...], Row]]:
+        for record in iter_episodes(episodes):
+            ep = episode_view(record)
             key, task = require_task(ep, tasks, allowed, "train")
             if ep["disposition"] != disposition or ep["reward"] != reward or ep["tool_parse_errors"] != 0:
                 continue
