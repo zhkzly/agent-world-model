@@ -2,7 +2,7 @@
 
 **Plan Epoch**: `v1`  
 **Constraint Anchor**: [`CHARTER.md`](CHARTER.md)  
-**Active Milestone**: Idle *(M0–M5 complete; post-M5 Inbox eval next)*  
+**Active Milestone**: Idle *(M0–M5 complete)*  
 **Active Detour**: *(none — if set, include `Return to: <milestone>`)*  
 **Hardware Note**: Remote RTX 5090 (`wsl5090`) is offline; `M5` executes on `desktop` (`RTX 3060 12GB`, satisfying `C-05` `<= 12,000 MB` VRAM budget).
 
@@ -22,7 +22,7 @@
 | 2026-12-06 | Dual Plan+Delivery audits (`C-12`) and pure clean-break zero-shim refactoring (`C-10`, `NO-09`) | None | Applied to `M0` (`CHARTER.md` + `MILESTONES.md`) | Done |
 | 2026-12-07 | CPU-only Pull-Mode `EpisodeSession` & thin zero-dep `verl` interop while 5090 is offline | None (`NO-06` honored) | Inserted as `M4`; GPU pilot renumbered to `M5` | Done |
 | 2026-12-07 | Adopt `mainline-workflow` in `foundry-v2-clean` (`AGENTS.md`, `CLAUDE.md`, folded `MILESTONES.md`) | None | Bound existing `CHARTER.md` + `MILESTONES.md` in place | Done |
-| 2026-12-07 | After M5 completes, evaluate localhost OpenAI-compatible `gpt-6.2-sol` on frozen `clinic_ops` as a reference ceiling arm in the unified `Scorecard` | None (eval-only reference ceiling; `C-02`/`C-08` honored) | Queue after M5 (via `foundry eval clinic` -> merge into `Scorecard`) | Queued |
+| 2026-12-07 | After M5 completes, evaluate localhost OpenAI-compatible `gpt-6.2-sol` on frozen `clinic_ops` as a reference ceiling arm in the unified `Scorecard` | None (eval-only reference ceiling; `C-02`/`C-08` honored) | Completed: 40/40 (100.00% Pass@1, regrade diff=0) merged into 5-arm Scorecard | Done |
 
 ---
 
