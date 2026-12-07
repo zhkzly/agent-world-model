@@ -16,7 +16,7 @@ from tempfile import TemporaryDirectory
 
 _COMMANDS = (
     "verify-freeze", "serve-mcp", "build-env", "v4-discover", "synthesize",
-    "audit", "run", "dataset", "train", "eval", "scorecard", "rsi",
+    "audit", "run", "dataset", "export", "train", "eval", "scorecard", "rsi",
 )
 
 
@@ -42,6 +42,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _run(args.args)
     if cmd == "dataset":
         return _dataset(args.args)
+    if cmd == "export":
+        return _export(args.args)
     if cmd == "train":
         return _train(args.args)
     if cmd == "eval":
@@ -209,6 +211,16 @@ def _dataset(argv: Sequence[str]) -> int:
     from foundry_v2.train.qlora import load_tokenizer
 
     return publish_main(args.args, token_counter_loader=load_tokenizer)
+
+
+def _export(argv: Sequence[str]) -> int:
+    parser = argparse.ArgumentParser(prog="foundry export", description="External trainer dataset exporters.")
+    parser.add_argument("subcommand", choices=("verl-prompts",))
+    parser.add_argument("args", nargs=argparse.REMAINDER)
+    args = parser.parse_args(argv)
+    from foundry_v2.rsi.verl_adapter import main as verl_main
+
+    return verl_main(args.args)
 
 
 def _train(argv: Sequence[str]) -> int:

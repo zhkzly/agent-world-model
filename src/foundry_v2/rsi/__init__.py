@@ -30,6 +30,14 @@ from foundry_v2.rsi.dpo import build_contrastive_dpo_pairs, encode_post_prefix_c
 from foundry_v2.rsi.metrics import check_budget_match, compare_arms, mcnemar_exact_pvalue, paired_bootstrap_ci
 from foundry_v2.rsi.publish import publish_dataset, verify_derived_dataset
 from foundry_v2.rsi.scorecard import ArmInput, build_scorecard, render_scorecard_markdown
+from foundry_v2.rsi.session import (
+    SessionPurpose,
+    SessionVerdict,
+    TaskSessionPool,
+    open_clinic_session_pool,
+    open_task_session_pool,
+)
+from foundry_v2.rsi.verl_adapter import VERL_PROMPT_SCHEMA_VERSION, FoundryVerlAdapter, export_verl_prompts
 
 __all__ = [
     "GRAD_ACCUM",
@@ -37,10 +45,15 @@ __all__ = [
     "MICRO_BATCH",
     "QWEN_MODEL",
     "SEALED_OOD_DOMAINS",
+    "VERL_PROMPT_SCHEMA_VERSION",
     "ArmInput",
     "CheckpointMeta",
     "DeficitSpec",
     "FailureMode",
+    "FoundryVerlAdapter",
+    "SessionPurpose",
+    "SessionVerdict",
+    "TaskSessionPool",
     "build_contrastive_dpo_pairs",
     "build_scorecard",
     "check_budget_match",
@@ -54,8 +67,11 @@ __all__ = [
     "episode_to_chat_messages",
     "estimate_chat_lengths",
     "export_verified_sft",
+    "export_verl_prompts",
     "load_checkpoint_meta",
     "mcnemar_exact_pvalue",
+    "open_clinic_session_pool",
+    "open_task_session_pool",
     "paired_bootstrap_ci",
     "parse_prescription",
     "publish_dataset",

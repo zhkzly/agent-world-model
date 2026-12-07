@@ -14,6 +14,7 @@ from foundry_v2.env_gen.clinic_adapter import verify_clinic_freeze
 
 ROOT = Path(__file__).resolve().parents[1]
 GPU_PACKAGES = frozenset({"torch", "transformers", "peft", "bitsandbytes", "safetensors", "vllm"})
+EXTERNAL_RL_PACKAGES = frozenset({"verl", "ray", "deepspeed", "pyarrow"})
 FORBIDDEN_TRAINING_DOMAINS = ("order_ops", "warehouse_ops", "helpdesk_ops", "library_ops")
 _LAZY_GPU_LAYERS = ("train/",)
 
@@ -177,7 +178,7 @@ def test_charter_and_milestones_structure() -> None:
 
     assert "Active Milestone" in milestones and "Inbox" in milestones
     assert "Plan Audit Verdict" in milestones and "Delivery Audit Verdict" in milestones
-    for idx in range(5):
+    for idx in range(6):
         assert re.search(rf"^### M{idx}\b", milestones, re.MULTILINE), f"Missing M{idx} in MILESTONES.md"
 
 
@@ -225,11 +226,14 @@ def test_cpu_import_and_gpu_isolation() -> None:
             sys.executable,
             "-c",
             (
-                "import sys, foundry_v2, foundry_v2.rsi, foundry_v2.cli, foundry_v2.train, "
-                "foundry_v2.train.qlora, foundry_v2.train.rollout, foundry_v2.train.sft, "
-                "foundry_v2.train.dpo, foundry_v2.train.grpo; "
-                "bad = {'torch','transformers','peft','bitsandbytes','safetensors','vllm'} & set(sys.modules); "
-                "assert not bad, f'GPU modules loaded on import: {sorted(bad)}'"
+                "import sys, foundry_v2, foundry_v2.rsi, foundry_v2.rsi.session, "
+                "foundry_v2.rsi.verl_adapter, foundry_v2.cli; "
+                "assert 'foundry_v2.env_gen.clinic_adapter' not in sys.modules, 'rsi must import clinic_adapter lazily'; "
+                "import foundry_v2.train, foundry_v2.train.qlora, foundry_v2.train.rollout, "
+                "foundry_v2.train.sft, foundry_v2.train.dpo, foundry_v2.train.grpo; "
+                "bad = {'torch','transformers','peft','bitsandbytes','safetensors','vllm',"
+                "'verl','ray','deepspeed','pyarrow'} & set(sys.modules); "
+                "assert not bad, f'GPU/external-RL modules loaded on import: {sorted(bad)}'"
             ),
         ],
         cwd=ROOT,
@@ -242,6 +246,7 @@ def test_cpu_import_and_gpu_isolation() -> None:
 
     top_level_violations: list[tuple[str, str]] = []
     zero_gpu_violations: list[tuple[str, str]] = []
+    external_rl_violations: list[tuple[str, str]] = []
     for path in _iter_py("src/foundry_v2"):
         rel = path.relative_to(ROOT / "src" / "foundry_v2").as_posix()
         pkg = ".".join(("foundry_v2", *path.relative_to(ROOT / "src" / "foundry_v2").parts[:-1]))
@@ -252,14 +257,16 @@ def test_cpu_import_and_gpu_isolation() -> None:
                 norm = root.removeprefix("dynamic:").split(".")[0]
                 if norm in GPU_PACKAGES:
                     top_level_violations.append((rel, root))
-        if not rel.startswith(_LAZY_GPU_LAYERS):
-            for node in ast.walk(tree):
-                for root in _imported_roots(node, aliases):
-                    norm = root.removeprefix("dynamic:").split(".")[0]
-                    if norm in GPU_PACKAGES:
-                        zero_gpu_violations.append((rel, root))
+        for node in ast.walk(tree):
+            for root in _imported_roots(node, aliases):
+                norm = root.removeprefix("dynamic:").split(".")[0]
+                if norm in EXTERNAL_RL_PACKAGES:
+                    external_rl_violations.append((rel, root))
+                if not rel.startswith(_LAZY_GPU_LAYERS) and norm in GPU_PACKAGES:
+                    zero_gpu_violations.append((rel, root))
     assert not top_level_violations, f"Module-init GPU imports forbidden in src/: {top_level_violations}"
     assert not zero_gpu_violations, f"GPU imports forbidden outside {_LAZY_GPU_LAYERS}: {zero_gpu_violations}"
+    assert not external_rl_violations, f"External RL libs forbidden anywhere in src/ (NO-06): {external_rl_violations}"
 
 
 def test_clinic_ops_freeze_intact() -> None:

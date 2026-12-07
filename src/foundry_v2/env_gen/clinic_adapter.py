@@ -5,6 +5,8 @@ from __future__ import annotations
 import hashlib
 import json
 import sys
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from importlib.util import find_spec
 from pathlib import Path
 from typing import Any, cast
@@ -18,28 +20,48 @@ _FROZEN_FILES = ("service.py", "suite.py", "spec_pack.json")
 
 
 class _ClinicAdapterEnv:
-    """Thin adapter normalizing ClinicOpsEnvironment.reset() to expose clock_utc."""
+    """Thin adapter normalizing ClinicOpsEnvironment.reset() and pinning SQLite calls to one worker thread."""
 
     def __init__(self, inner: Environment, expected_clock: str) -> None:
         self._inner = inner
         self._expected_clock = expected_clock
+        self._exec: ThreadPoolExecutor | None = None
+        self._closed = False
+
+    def _run[T](self, fn: Callable[[], T]) -> T:
+        if self._closed:
+            raise RuntimeError("clinic environment is closed")
+        if self._exec is None:
+            self._exec = ThreadPoolExecutor(max_workers=1, thread_name_prefix="clinic-env")
+        return self._exec.submit(fn).result()
 
     def reset(self, start: JSONObject | None = None) -> JSONValue:
         if start is not None and "clock_utc" in start and start["clock_utc"] != self._expected_clock:
             raise ValueError(
                 f"frozen clinic_ops clock_utc must equal {self._expected_clock!r}, got {start['clock_utc']!r}",
             )
-        obs = self._inner.reset(start)
+        obs = self._run(lambda: self._inner.reset(start))
         return {**obs, "clock_utc": self._expected_clock} if isinstance(obs, dict) else {"clock_utc": self._expected_clock}
 
     def tools(self) -> tuple[ToolSpec, ...]:
         return self._inner.tools()
 
     def invoke(self, tool_name: str, arguments: JSONObject) -> ToolObservation:
-        return self._inner.invoke(tool_name, arguments)
+        return self._run(lambda: self._inner.invoke(tool_name, arguments))
 
     def close(self) -> None:
-        self._inner.close()
+        if self._closed:
+            return
+        self._closed = True
+        if self._exec is None:
+            self._inner.close()
+            return
+        exec_pool = self._exec
+        self._exec = None
+        try:
+            exec_pool.submit(self._inner.close).result()
+        finally:
+            exec_pool.shutdown(wait=True)
 
 
 def default_clinic_bench_dir() -> Path:

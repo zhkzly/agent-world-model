@@ -1,10 +1,10 @@
 # Foundry V2 Milestones & Anti-Drift Ledger
 
-**Active Milestone**: `M4` *(Pending RTX 5090 & M4 Pre-Code Plan Audit)*  
+**Active Milestone**: `M5` *(Pending GPU & M5 Pre-Code Plan Audit)*  
 **Charter**: [`CHARTER.md`](CHARTER.md)  
 **Audit Rule (`C-12`)**: Every milestone requires BOTH an independent **Pre-Code Plan Audit (`PASS`)** before coding and a **Post-Code Delivery Audit (`PASS`)** before commit/closure.  
 **Clean-Break Rule (`C-10`, `NO-09`)**: Delete obsolete internal code/formats/wrappers outright with zero backward-compatibility shims; ONLY frozen `benchmarks/clinic_ops/` (`7df5e8c`) remains untouched.  
-**Hardware Constraint Note**: Remote RTX 5090 (`wsl5090`) is currently unavailable; `M0–M3` are 100% locally CPU-executable without GPU. `M4` activates once 5090 returns.
+**Hardware Constraint Note**: Remote RTX 5090 (`wsl5090`) is currently unavailable; `M0–M4` are 100% locally CPU-executable without GPU. `M5` activates once a GPU host returns.
 
 ---
 
@@ -14,6 +14,7 @@
 | Date | Request Summary | Conflicts with `C-*` / `NO-*`? | Decision (`Queue M<k>` / `Interrupt & Snapshot` / `Rejected`) | Status |
 |---|---|---|---|---|
 | 2026-12-06 | Require independent audit on Plans as well as Deliverables; enforce pure clean-break refactoring (delete old internal code with zero compat shims) | None (tightens `C-10` & `C-12`, adds `NO-09`) | Applied directly to `M0` (`CHARTER.md` + `MILESTONES.md`) | Done |
+| 2026-12-07 | Add CPU-only Pull-Mode `EpisodeSession` & thin `verl`-compatible external RL/SFT interop while RTX 5090 is unavailable | None (strengthens `C-01`/`C-07`/`C-08`; complies with `NO-06` — zero distributed RL / `verl` / `ray` runtime inside `foundry_v2`, only pull-mode env/verifier contract + thin adapter) | Insert as `M4` (CPU-only); renumber RTX 5090 GPU verification to `M5` | Done |
 
 ---
 
@@ -87,11 +88,28 @@
 
 ---
 
-### M4 — Remote RTX 5090 GPU Verification & End-to-End Pilot *(Triggered when 5090 returns)*
-- **Goal**: On the clean refactored codebase (`wsl5090`), verify unified SFT, DPO, and GRPO `--vram-smoke-test`, run fresh clean-break SFT -> DPO -> GRPO (`p4_grpo_s0`, chunked to avoid desktop lag) + frozen `clinic_ops` / `dev_holdout` evals, and emit the unified multi-arm `Scorecard`.
+### M4 — Pull-Mode `EpisodeSession` & External RL/SFT Trainer Interop (`verl`-Ready) *(CPU-only, done)*
+- **Goal**:
+  1. **Single Push/Pull Execution Kernel (`EpisodeSession`)**: Refactor `runner.py` so ONE shared `EpisodeSession` (`reset -> step -> finish | abstain`, context-managed) owns `FaultProxy`, `clock_utc` verification, JSON arg parsing & malformed write-tool poisoning, turn budget, exception-to-`DefectOwner` attribution, and `verify_reopened_episode`; turn push-mode `run_episode(...)` into a thin loop driving `EpisodeSession` (zero duplicated execution/verification logic, guaranteeing bit-for-bit push/pull parity).
+  2. **Thread-Safe Pull-Mode Session Pool & `RunBundle` Recording (`rsi/session.py`)**: Provide 0-GPU `TaskSessionPool` (plus read-only `open_clinic_session_pool` over frozen `clinic_ops` via `clinic_adapter`, `C-02`) managing per-instance isolated temp SQLite+Workspace dirs, enforcing `C-08` split/policy-role isolation (`purpose="train"` fails closed on `dev_holdout`/`sealed_ood`/`sealed_ood_eval`/`SEALED_OOD_DOMAINS`), preserving `C-07` (`1.0 / 0.0 / None`, `reward_valid=False` for `abstain`), and optionally streaming finalized trials directly into a canonical `RunBundleWriter` (`seal_run()`).
+  3. **Zero-Dependency `verl`-Compatible Interop (`rsi/verl_adapter.py` + CLI `foundry export verl-prompts`)**: Provide `export_verl_prompts(...)` emitting `verl`-compatible RL prompt JSONL (`data_source`, `prompt`, `tools`, `ability`, opaque `reward_model` task pointer with zero private verifier leakage, `extra_info`; failing closed on `sealed_ood`/`dev_holdout` leakage for `train` and marking `eval_only=True` for `dev_holdout`) plus thin `FoundryVerlAdapter` (`create`, `execute_turn`, `execute_tool`, `calc_reward`, `release`, `seal_run`) with ZERO `verl`/`ray`/`torch`/`pyarrow` dependencies in `src/foundry_v2/`.
+- **Artifact Contracts Produced**: Pull-mode `EpisodeSession` / `SessionVerdict` runtime contract, `verl` RL prompt JSONL (`"foundry-verl-prompt/1"`), and canonical `RunBundle` emitted from external pull-mode rollouts.
+- **Explicitly Out of Scope**: Importing or rewriting distributed RL (`verl`, `ray`, `deepspeed`, `vllm`, `NO-06`), modifying `benchmarks/clinic_ops/` (`C-02`), speculative multi-framework `BaseExternalTrainer` hierarchies (`C-11`, `NO-04`), GPU runs (`M5`).
 - **Machine-Verifiable Acceptance Criteria**:
-  1. All 3 `--vram-smoke-test`s exit `0` on `wsl5090` with BOTH `peak_vram_allocated_mb <= 12000.0` AND `peak_vram_reserved_mb <= 12000.0`; `trainable_tokens_delta` unfreezes in fresh SFT and stays bitwise frozen in DPO & GRPO.
+  1. Push/pull parity test proves `EpisodeSession` (`reset -> step -> finish | abstain`) produces bit-for-bit identical `EpisodeRecord`, `LedgerEntry`s, `VerificationAxes`, `failure_codes`, and `abstain` outcomes as push-mode `run_episode` on both a 2-plane `TaskDataset` (incl. `post_commit_drop`, `retry_same_turn`, malformed write JSON) and frozen `clinic_ops`.
+  2. `TaskSessionPool` & `FoundryVerlAdapter` support concurrent isolated instances, preserve `C-07` (`abstain` -> `reward=None, reward_valid=False`), reject `sealed_ood`/`dev_holdout` when `purpose="train"` (`C-08`), and clean up temp workspaces on `release()`/`close()`.
+  3. End-to-end pure-CPU simulated `verl` multi-turn rollout test consumes `foundry export verl-prompts` JSONL (verifying exact prompt parity with `EpisodeSession.reset()` and zero oracle/private field leakage), drives `FoundryVerlAdapter` (`create -> execute_turn/execute_tool -> calc_reward -> release -> seal_run`), and feeds the resulting `RunBundle` directly into `regrade_run_bundle`, `build_scorecard`, and `publish_dataset`.
+  4. All existing M0–M3 invariant gates remain green (`import foundry_v2` loads zero GPU/verl/ray libs, every AST layer `<= 75%`, `FN_STMT_ALLOWLIST = {}`, zero coupling debt, `benchmarks/clinic_ops/` untouched), and both M4 **Pre-Code Plan Audit** and **Post-Code Delivery Audit** issue `PASS`.
+- **Plan Audit Verdict**: `PASS` (2026-12-07, `M4 Round-3 Pre-Code Plan Auditor` — Rev 3)
+- **Delivery Audit Verdict**: `PASS` (2026-12-07, `M4 Post-Code Delivery Auditor`)
+
+---
+
+### M5 — Remote RTX 5090 GPU Verification & End-to-End Pilot *(Blocked until GPU returns)*
+- **Goal**: On the clean refactored codebase (`wsl5090` or equivalent GPU host), verify unified SFT, DPO, and GRPO `--vram-smoke-test`, run fresh clean-break SFT -> DPO -> GRPO (`p4_grpo_s0`, chunked to avoid desktop lag) + frozen `clinic_ops` / `dev_holdout` evals, and emit the unified multi-arm `Scorecard`.
+- **Machine-Verifiable Acceptance Criteria**:
+  1. All 3 `--vram-smoke-test`s exit `0` with BOTH `peak_vram_allocated_mb <= 12000.0` AND `peak_vram_reserved_mb <= 12000.0`; `trainable_tokens_delta` unfreezes in fresh SFT and stays bitwise frozen in DPO & GRPO.
   2. Unified multi-arm `Scorecard` renders SFT vs DPO vs GRPO on `dev_holdout` & frozen `clinic_ops` with zero `clinic_ops` modifications (`git diff 7df5e8c`).
-  3. Both M4 **Pre-Code Plan Audit** and **Post-Code Delivery Audit** issue `PASS`.
+  3. Both M5 **Pre-Code Plan Audit** and **Post-Code Delivery Audit** issue `PASS`.
 - **Plan Audit Verdict**: *Not Started*
 - **Delivery Audit Verdict**: *Not Started*
