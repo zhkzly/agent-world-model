@@ -2,22 +2,15 @@
 
 **Plan Epoch**: `v1`  
 **Constraint Anchor**: [`CHARTER.md`](CHARTER.md)  
-**Active Milestone**: `M5` *(Pending GPU & M5 Pre-Code Plan Audit)*  
+**Active Milestone**: Idle *(M0–M5 complete; post-M5 Inbox eval next)*  
 **Active Detour**: *(none — if set, include `Return to: <milestone>`)*  
-**Hardware Note**: Remote RTX 5090 (`wsl5090`) is currently unavailable; `M0–M4` are 100% locally CPU-verified (`M5` activates once a GPU host returns).
+**Hardware Note**: Remote RTX 5090 (`wsl5090`) is offline; `M5` executes on `desktop` (`RTX 3060 12GB`, satisfying `C-05` `<= 12,000 MB` VRAM budget).
 
 ---
 
 ## Active Roadmap
 
-### M5 — Remote RTX 5090 GPU Verification & End-to-End Pilot *(Blocked until GPU returns)*
-- **Goal**: On `wsl5090` (or equivalent 12GB+ GPU host), verify unified SFT, DPO, and GRPO `--vram-smoke-test`, run fresh clean-break SFT -> DPO -> GRPO (`p4_grpo_s0`, chunked to avoid desktop lag) + frozen `clinic_ops` / `dev_holdout` evals, and emit the unified multi-arm `Scorecard`.
-- **Machine-Verifiable Acceptance Criteria**:
-  1. All 3 `--vram-smoke-test`s exit `0` with BOTH `peak_vram_allocated_mb <= 12000.0` AND `peak_vram_reserved_mb <= 12000.0`; `trainable_tokens_delta` unfreezes in fresh SFT and stays bitwise frozen in DPO & GRPO.
-  2. Unified multi-arm `Scorecard` renders SFT vs DPO vs GRPO on `dev_holdout` & frozen `clinic_ops` with zero `clinic_ops` modifications (`git diff 7df5e8c`).
-  3. Both M5 **Pre-Code Plan Audit** and **Post-Code Delivery Audit** issue `PASS`.
-- **Plan Audit Verdict**: *Not Started*
-- **Delivery Audit Verdict**: *Not Started*
+*(none — M0–M5 complete)*
 
 ---
 
@@ -29,6 +22,7 @@
 | 2026-12-06 | Dual Plan+Delivery audits (`C-12`) and pure clean-break zero-shim refactoring (`C-10`, `NO-09`) | None | Applied to `M0` (`CHARTER.md` + `MILESTONES.md`) | Done |
 | 2026-12-07 | CPU-only Pull-Mode `EpisodeSession` & thin zero-dep `verl` interop while 5090 is offline | None (`NO-06` honored) | Inserted as `M4`; GPU pilot renumbered to `M5` | Done |
 | 2026-12-07 | Adopt `mainline-workflow` in `foundry-v2-clean` (`AGENTS.md`, `CLAUDE.md`, folded `MILESTONES.md`) | None | Bound existing `CHARTER.md` + `MILESTONES.md` in place | Done |
+| 2026-12-07 | After M5 completes, evaluate localhost OpenAI-compatible `gpt-6.2-sol` on frozen `clinic_ops` as a reference ceiling arm in the unified `Scorecard` | None (eval-only reference ceiling; `C-02`/`C-08` honored) | Queue after M5 (via `foundry eval clinic` -> merge into `Scorecard`) | Queued |
 
 ---
 
@@ -48,6 +42,9 @@
 
 ### M4 — Pull-Mode `EpisodeSession` & `verl`-Ready Interop *(CPU-only, done — `870798e`)*
 - `[x]` Unified push/pull `EpisodeSession`, added thread-affine `clinic_adapter`, thread-safe `TaskSessionPool` (`C-07`/`C-08`), zero-dep `FoundryVerlAdapter`, and `foundry export verl-prompts` (`Plan Audit Verdict: PASS` 2026-12-07; `Delivery Audit Verdict: PASS` 2026-12-07).
+
+### M5 — Remote GPU Verification (`desktop` RTX 3060 12GB) & End-to-End Pilot *(done)*
+- `[x]` Passed all 3 `<=12,000 MB` VRAM smokes (`SFT 7000.3`, `DPO 8210.4`, `GRPO 8422.2 MB`), verified `trainable_tokens_delta` unfreeze in `sft_r0` (L2 `1.4119`) & bitwise freeze in `dpo_r1`/`grpo_r1`, emitted 4-arm `Scorecard` (`clinic_ops` OOD: `base 0%`, `sft_r0 52.5%`, `dpo_r1 12.5%`, `grpo_r1 47.5%`; `regrade` `diff=0`, `clinic_ops` untouched) (`Plan Audit Verdict: PASS` 2026-12-07; `Delivery Audit Verdict: PASS` 2026-12-07).
 
 ---
 
