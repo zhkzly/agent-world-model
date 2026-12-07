@@ -1,6 +1,6 @@
 # Foundry V2 Milestones & Anti-Drift Ledger
 
-**Active Milestone**: `M3` *(Pending M3 Pre-Code Plan Audit)*  
+**Active Milestone**: `M4` *(Pending RTX 5090 & M4 Pre-Code Plan Audit)*  
 **Charter**: [`CHARTER.md`](CHARTER.md)  
 **Audit Rule (`C-12`)**: Every milestone requires BOTH an independent **Pre-Code Plan Audit (`PASS`)** before coding and a **Post-Code Delivery Audit (`PASS`)** before commit/closure.  
 **Clean-Break Rule (`C-10`, `NO-09`)**: Delete obsolete internal code/formats/wrappers outright with zero backward-compatibility shims; ONLY frozen `benchmarks/clinic_ops/` (`7df5e8c`) remains untouched.  
@@ -71,7 +71,7 @@
 
 ---
 
-### M3 — Consumers, Unified 12GB Training Stack, Dataset Publishing, Generic `Scorecard` & Zero-Debt Closure *(CPU-only)*
+### M3 — Consumers, Unified 12GB Training Stack, Dataset Publishing, Generic `Scorecard` & Zero-Debt Closure *(CPU-only, done)*
 - **Goal**:
   1. **Unified Lazy-GPU Core & Consumer Functions**: extract plain shared functions for lazy-GPU `qlora` (restoring `logit_scale/final_logit_softcapping` guards across all methods + explicit `fresh_sft` special-token unfreeze vs `dpo`/`grpo` bitwise freeze + `ensure_nofile_limit`) and `rollout` (no `BaseRLTrainer` class hierarchy, `C-11`); unify SFT, single canonical first-divergence DPO, and GRPO on shared helpers; add `foundry dataset publish` emitting clean HF/JSONL datasets with explicit split policy preventing silent OOD/dev bleed into training; replace hardcoded V2.2 paths in `summarize_gpu_results.py` with generic multi-arm `Scorecard` + structured `DeficitSpec` RSI orchestrator.
   2. **Complete Debt Deletion & Wheel Cleanup**: delete `experiments/grpo_rlvr.py` (retire `experiments/` cleanly and update `Makefile` + `tests/test_architecture_invariants.py`), delete duplicate `rsi/dataset.py` DPO exporter and obsolete cross-importing `scripts/*.py` glue, remove `"scripts"` and `"benchmarks"` from `pyproject.toml` wheel `packages`, eliminate all `order_ops`/`warehouse_ops` literals from `src/` & `scripts/` (incl. `bench_env_layer.py`), and drive ALL shrink-only coupling debt (`src->scripts`, `scripts->scripts`, cross-module `_private` `ImportFrom` + `Attribute` accesses) to **exact zero**.
@@ -82,8 +82,8 @@
   2. Static AST audit across ALL code confirms: **1** masked logp fn (with `logit_scale`/`softcap` guards), **1** Qwen parser/rollout path, **1** DPO pair builder, **0** `src->scripts`, **0** `scripts->scripts`, **0** cross-module `_private` `ImportFrom` or `Attribute` accesses, **0** hardcoded training domain names across `src/` & `scripts/`, `import foundry_v2` loads zero GPU libs, and **0** `< 2`-impl `Protocol`/`ABC`.
   3. Unconditional pure-CPU fake-model unit tests (running without `torch`/`peft` skips) prove `fresh_sft` unfreezes `<tool_call>` while `dpo`/`grpo` freeze `trainable_tokens_delta`, and `sealed_ood`/`dev_holdout` fail closed in training/export/train-publish.
   4. Both M3 **Pre-Code Plan Audit** and **Post-Code Delivery Audit** issue `PASS`.
-- **Plan Audit Verdict**: *Not Started*
-- **Delivery Audit Verdict**: *Not Started*
+- **Plan Audit Verdict**: `PASS` (2026-12-07, `M3 Round-2 Pre-Code Plan Auditor` — Rev 2)
+- **Delivery Audit Verdict**: `PASS` (2026-12-07, `M3 Round-2 Post-Code Delivery Auditor`)
 
 ---
 

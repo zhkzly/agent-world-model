@@ -1,4 +1,4 @@
-"""M0 structural invariant, anti-drift governance, and shrink-only coupling debt gates."""
+"""Structural invariants, anti-drift governance, zero coupling debt, and M3 AC #2 static AST gates."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ import os
 import re
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
 
 from foundry_v2.env_gen.clinic_adapter import verify_clinic_freeze
@@ -14,33 +15,19 @@ from foundry_v2.env_gen.clinic_adapter import verify_clinic_freeze
 ROOT = Path(__file__).resolve().parents[1]
 GPU_PACKAGES = frozenset({"torch", "transformers", "peft", "bitsandbytes", "safetensors", "vllm"})
 FORBIDDEN_TRAINING_DOMAINS = ("order_ops", "warehouse_ops", "helpdesk_ops", "library_ops")
-_LAZY_GPU_LAYERS = ("rsi/",)
+_LAZY_GPU_LAYERS = ("train/",)
 
-# Shrink-only coupling debt baselines (M1 burned 13 env_gen + cli->eval_clinic; M2 burned 10/10 private_attrs, 2 private_imports, 9 script_cross).
-_PREEXISTING_PRIVATE_IMPORTS = {
-    ("experiments/grpo_rlvr.py", "foundry_v2.rsi.dpo._load_anchor_sft"),
-    ("experiments/grpo_rlvr.py", "foundry_v2.rsi.dpo._next_idx"),
-    ("src/foundry_v2/mcp/server.py", "foundry_v2.runner._strip_examples"),
-}
+# M3 Goal #2: ALL shrink-only coupling debt baselines driven to EXACT ZERO!
+_PREEXISTING_PRIVATE_IMPORTS: set[tuple[str, str]] = set()
 _PREEXISTING_PRIVATE_ATTR_ACCESSES: set[tuple[str, str]] = set()
-_PREEXISTING_SCRIPT_CROSS_IMPORTS = {
-    ("experiments/grpo_rlvr.py", "scripts.eval_local_qwen.LocalQwenDriver"),
-    ("experiments/grpo_rlvr.py", "scripts.eval_local_qwen.parse_reply"),
-    ("scripts/run_rsi_e2e.py", "scripts.train_qlora_3060.GRAD_ACCUM"),
-    ("scripts/run_rsi_e2e.py", "scripts.train_qlora_3060.MICRO_BATCH"),
-}
-_PREEXISTING_SRC_TO_SCRIPTS = {
-    ("src/foundry_v2/cli.py", "dynamic:scripts."),
-}
-_PREEXISTING_DOMAIN_LITERALS = {
-    ("experiments/grpo_rlvr.py", "order_ops"),
-    ("experiments/grpo_rlvr.py", "warehouse_ops"),
-    ("scripts/bench_env_layer.py", "order_ops"),
-}
+_PREEXISTING_SCRIPT_CROSS_IMPORTS: set[tuple[str, str]] = set()
+_PREEXISTING_SRC_TO_SCRIPTS: set[tuple[str, str]] = set()
+_PREEXISTING_DOMAIN_LITERALS: set[tuple[str, str]] = set()
 
 
 def _iter_py(rel_root: str) -> list[Path]:
-    return sorted((ROOT / rel_root).rglob("*.py"))
+    base = ROOT / rel_root
+    return sorted(base.rglob("*.py")) if base.exists() else []
 
 
 def _resolve_import_from(node: ast.ImportFrom, pkg: str) -> str:
@@ -140,7 +127,7 @@ def _scan_file_couplings(tree: ast.AST, *, folder: str, rel: str, pkg: str) -> d
             for alias in node.names:
                 if folder == "src/foundry_v2" and alias.name.startswith("scripts"):
                     src_to_scripts.add((rel, alias.name))
-                if folder in ("scripts", "experiments") and alias.name.startswith("scripts"):
+                if folder == "scripts" and alias.name.startswith("scripts"):
                     script_cross.add((rel, alias.name))
         elif isinstance(node, ast.ImportFrom):
             mod = "." * node.level + (node.module or "")
@@ -149,14 +136,14 @@ def _scan_file_couplings(tree: ast.AST, *, folder: str, rel: str, pkg: str) -> d
                     private_imports.add((rel, f"{mod}.{alias.name}"))
                 if folder == "src/foundry_v2" and node.module and node.module.startswith("scripts"):
                     src_to_scripts.add((rel, f"{node.module}.{alias.name}"))
-                if folder in ("scripts", "experiments") and node.module and node.module.startswith("scripts"):
+                if folder == "scripts" and node.module and node.module.startswith("scripts"):
                     script_cross.add((rel, f"{node.module}.{alias.name}"))
         elif isinstance(node, ast.Call):
             for root in _imported_roots(node, aliases):
                 if root == "scripts" or root.startswith("dynamic:scripts"):
                     if folder == "src/foundry_v2":
                         src_to_scripts.add((rel, root))
-                    elif folder in ("scripts", "experiments"):
+                    elif folder == "scripts":
                         script_cross.add((rel, root))
         if isinstance(node, ast.Constant) and isinstance(node.value, str):
             lowered = node.value.lower()
@@ -194,10 +181,29 @@ def test_charter_and_milestones_structure() -> None:
         assert re.search(rf"^### M{idx}\b", milestones, re.MULTILINE), f"Missing M{idx} in MILESTONES.md"
 
 
-def test_makefile_covers_experiments_and_nothing_imports_experiments() -> None:
+def test_experiments_retired_wheel_clean_and_makefile_updated(tmp_path: Path) -> None:
+    assert not (ROOT / "experiments").exists(), "experiments/ must be deleted in M3"
+    pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    assert pyproject["tool"]["hatch"]["build"]["targets"]["wheel"]["packages"] == ["src/foundry_v2"]
+
     makefile = (ROOT / "Makefile").read_text(encoding="utf-8")
-    assert "ruff check src benchmarks scripts experiments tests" in makefile
-    assert "mypy src benchmarks scripts experiments" in makefile
+    assert "ruff check src benchmarks scripts tests" in makefile
+    assert "mypy src benchmarks scripts" in makefile
+    assert "experiments" not in makefile
+    assert ".artifacts/v22_" not in makefile
+
+    # Subprocess wheel-isolation test: PYTHONPATH=src only, cwd=tmp_path (repo root NOT on sys.path!).
+    env = {**os.environ, "PYTHONPATH": str(ROOT / "src")}
+    proc = subprocess.run(
+        [sys.executable, "-m", "foundry_v2.cli", "verify-freeze"],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert '"task_count": 40' in proc.stdout
 
     offenders: list[tuple[str, str]] = []
     for folder in ("src/foundry_v2", "scripts"):
@@ -219,7 +225,9 @@ def test_cpu_import_and_gpu_isolation() -> None:
             sys.executable,
             "-c",
             (
-                "import sys, foundry_v2; "
+                "import sys, foundry_v2, foundry_v2.rsi, foundry_v2.cli, foundry_v2.train, "
+                "foundry_v2.train.qlora, foundry_v2.train.rollout, foundry_v2.train.sft, "
+                "foundry_v2.train.dpo, foundry_v2.train.grpo; "
                 "bad = {'torch','transformers','peft','bitsandbytes','safetensors','vllm'} & set(sys.modules); "
                 "assert not bad, f'GPU modules loaded on import: {sorted(bad)}'"
             ),
@@ -259,26 +267,28 @@ def test_clinic_ops_freeze_intact() -> None:
     assert manifest["task_count"] == 40
 
 
-def test_no_english_reason_substring_matching_or_deleted_m2_shims() -> None:
+def test_no_english_reason_substring_matching_or_deleted_shims() -> None:
     deleted_tokens = (
         "append_episode_jsonl", "_looks_like_id", "strict_public_closure", "PRIVATE_FIELDS",
         "v3_manifest.json", "synthesis_manifest.json", "live-discovery-snapshot/1", "discovery-snapshot/1",
+        "export_contrastive_dpo", "train_qlora_3060", "train_dpo_3060", "eval_local_qwen",
+        "scripts.eval_clinic", "eval_clinic.py", "summarize_gpu_results", "run_rsi_e2e", "grpo_rlvr", "train_metadata.json",
     )
     reason_match_re = re.compile(r'["\'](?:forbidden write|blind retry|duplicate write)[^"\']*["\']\s+in\s+\w*reason', re.I)
     offenders: list[tuple[str, str]] = []
-    for folder in ("src/foundry_v2", "scripts", "experiments"):
+    for folder in ("src/foundry_v2", "scripts"):
         for path in _iter_py(folder):
             rel = path.relative_to(ROOT).as_posix()
             text = path.read_text(encoding="utf-8")
             for tok in deleted_tokens:
                 if tok in text:
-                    offenders.append((rel, f"deleted M2 token: {tok}"))
+                    offenders.append((rel, f"deleted token: {tok}"))
             if reason_match_re.search(text):
                 offenders.append((rel, "English-reason substring matching"))
-    assert not offenders, f"M2 clean-break / typed FailureCode violations: {offenders}"
+    assert not offenders, f"Clean-break / typed FailureCode violations: {offenders}"
 
 
-def test_shrink_only_coupling_debt_budgets() -> None:
+def test_zero_coupling_debt_budgets() -> None:
     totals: dict[str, set[tuple[str, str]]] = {
         "private": set(),
         "private_attrs": set(),
@@ -286,7 +296,7 @@ def test_shrink_only_coupling_debt_budgets() -> None:
         "src_to_scripts": set(),
         "domains": set(),
     }
-    for folder in ("src/foundry_v2", "scripts", "experiments"):
+    for folder in ("src/foundry_v2", "scripts"):
         for path in _iter_py(folder):
             rel = path.relative_to(ROOT).as_posix()
             pkg = ".".join(("foundry_v2", *path.relative_to(ROOT / "src" / "foundry_v2").parts[:-1])) if folder == "src/foundry_v2" else ""
@@ -295,21 +305,90 @@ def test_shrink_only_coupling_debt_budgets() -> None:
             for key, items in found.items():
                 totals[key].update(items)
 
-    assert totals["private"] <= _PREEXISTING_PRIVATE_IMPORTS, (
-        f"New cross-module private imports introduced: {sorted(totals['private'] - _PREEXISTING_PRIVATE_IMPORTS)}"
-    )
-    assert totals["private_attrs"] <= _PREEXISTING_PRIVATE_ATTR_ACCESSES, (
-        f"New cross-module _private attribute accesses introduced: {sorted(totals['private_attrs'] - _PREEXISTING_PRIVATE_ATTR_ACCESSES)}"
-    )
-    assert totals["script_cross"] <= _PREEXISTING_SCRIPT_CROSS_IMPORTS, (
-        f"New scripts/experiments cross-imports introduced: {sorted(totals['script_cross'] - _PREEXISTING_SCRIPT_CROSS_IMPORTS)}"
-    )
-    assert totals["src_to_scripts"] <= _PREEXISTING_SRC_TO_SCRIPTS, (
-        f"New src->scripts imports introduced: {sorted(totals['src_to_scripts'] - _PREEXISTING_SRC_TO_SCRIPTS)}"
-    )
-    assert totals["domains"] <= _PREEXISTING_DOMAIN_LITERALS, (
-        f"New hardcoded training domain literals introduced: {sorted(totals['domains'] - _PREEXISTING_DOMAIN_LITERALS)}"
-    )
+    assert totals["private"] <= _PREEXISTING_PRIVATE_IMPORTS, f"Cross-module private imports: {sorted(totals['private'])}"
+    assert totals["private_attrs"] <= _PREEXISTING_PRIVATE_ATTR_ACCESSES, f"Private attr accesses: {sorted(totals['private_attrs'])}"
+    assert totals["script_cross"] <= _PREEXISTING_SCRIPT_CROSS_IMPORTS, f"Script cross-imports: {sorted(totals['script_cross'])}"
+    assert totals["src_to_scripts"] <= _PREEXISTING_SRC_TO_SCRIPTS, f"src->scripts imports: {sorted(totals['src_to_scripts'])}"
+    assert totals["domains"] <= _PREEXISTING_DOMAIN_LITERALS, f"Hardcoded domain literals: {sorted(totals['domains'])}"
+
+
+def test_m3_single_implementations_and_zero_underused_protocols() -> None:
+    """M3 AC #2: 1 masked logp kernel (w/ all 4 guards), 1 Qwen parser/rollout, 1 DPO builder, 0 <2-impl Protocol/ABC."""
+    masked_logp_fns: list[str] = []
+    qwen_parser_modules: set[str] = set()
+    dpo_builder_fns: list[str] = []
+    abcs: list[str] = []
+    protocols: dict[str, tuple[str, set[str]]] = {}
+    all_classes: list[tuple[str, ast.ClassDef]] = []
+
+    for folder in ("src/foundry_v2", "scripts", "benchmarks"):
+        for path in _iter_py(folder):
+            rel = path.relative_to(ROOT).as_posix()
+            tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.ClassDef):
+                    all_classes.append((rel, node))
+                    if folder == "src/foundry_v2":
+                        bases = [ast.unparse(b) for b in node.bases]
+                        if any(b == "ABC" or b.endswith(".ABC") for b in bases):
+                            abcs.append(f"{rel}:{node.name}")
+                        if any(b == "Protocol" or b.endswith(".Protocol") for b in bases):
+                            methods = {
+                                item.name for item in node.body
+                                if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef))
+                            }
+                            protocols[node.name] = (rel, methods)
+                if folder in ("src/foundry_v2", "scripts") and isinstance(node, ast.FunctionDef):
+                    src = ast.unparse(node)
+                    if "last_hidden_state" in src and ("lm_head" in src or "get_output_embeddings" in src):
+                        masked_logp_fns.append(f"{rel}::{node.name}")
+                    if "parse_qwen_reply" in node.name or ("_TOOL_START" in src and "raw_decode" in src):
+                        qwen_parser_modules.add(rel)
+                    if node.name != "first_divergence_index" and (
+                        "build_contrastive_dpo_pairs" in node.name or ("first_divergence_index" in src and "rejected" in src)
+                    ):
+                        dpo_builder_fns.append(f"{rel}::{node.name}")
+
+    # 1. Single masked logp kernel with all 4 guards in qlora.py
+    assert masked_logp_fns == ["src/foundry_v2/train/qlora.py::masked_token_logps"], masked_logp_fns
+    qlora_src = (ROOT / "src/foundry_v2/train/qlora.py").read_text(encoding="utf-8")
+    for guard in ("model_type", "final_logit_softcapping", "logit_scale", "logits_scaling"):
+        assert guard in qlora_src, f"Missing guard {guard} in train/qlora.py"
+
+    # 2. Single Qwen parser / rollout module
+    assert qwen_parser_modules == {"src/foundry_v2/train/rollout.py"}, qwen_parser_modules
+    qwen_drivers = [f"{rel}:{cls.name}" for rel, cls in all_classes if "QwenDriver" in cls.name]
+    assert set(qwen_drivers) == {
+        "src/foundry_v2/train/rollout.py:LocalQwenDriver",
+        "src/foundry_v2/train/rollout.py:BatchedQwenDriver",
+    }, qwen_drivers
+
+    # 3. Single canonical DPO pair builder
+    assert dpo_builder_fns == ["src/foundry_v2/rsi/dpo.py::build_contrastive_dpo_pairs"], dpo_builder_fns
+
+    # 4. Zero ABCs and zero <2-impl Protocols in src/foundry_v2/
+    assert abcs == [], f"ABC classes forbidden: {abcs}"
+    for proto_name, (proto_rel, req_methods) in protocols.items():
+        if proto_name == "EnvironmentFactory" and req_methods == {"__call__"}:
+            # Callable protocols (EnvironmentFactory) verified via concrete factory defs across distinct modules.
+            impl_modules = {
+                path.relative_to(ROOT).as_posix()
+                for path in _iter_py("src/foundry_v2")
+                if "def env_factory(" in path.read_text(encoding="utf-8")
+                or "def build(" in path.read_text(encoding="utf-8") and "work_db" in path.read_text(encoding="utf-8")
+            }
+            assert len(impl_modules) >= 2, f"Protocol {proto_name} ({proto_rel}) has <2 implementations: {impl_modules}"
+        else:
+            impls = [
+                f"{rel}:{cls.name}"
+                for rel, cls in all_classes
+                if cls.name != proto_name
+                and req_methods <= {
+                    item.name for item in cls.body
+                    if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef))
+                }
+            ]
+            assert len(impls) >= 2, f"Protocol {proto_name} ({proto_rel}) has <2 concrete implementations: {impls}"
 
 
 def test_ast_helpers_catch_bypass_patterns() -> None:

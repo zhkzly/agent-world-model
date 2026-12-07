@@ -16,8 +16,6 @@ from typing import Any
 import pytest
 from benchmarks.clinic_ops.service import build_clinic_spec_pack
 from benchmarks.clinic_ops.suite import build_clinic_suite
-from experiments import grpo_rlvr
-from scripts import eval_clinic, run_rsi_e2e
 
 from foundry_v2.env_gen import clinic_taskset_digest, load_clinic_env_package
 from foundry_v2.env_gen.loader import (
@@ -34,8 +32,13 @@ from foundry_v2.env_gen.loader import (
 from foundry_v2.env_gen.mechanism_graph import build_static_mechanism_graph
 from foundry_v2.env_gen.qualify import qualify_stage1
 from foundry_v2.episodes import EpisodeRecord, PolicySpec
-from foundry_v2.rsi import compare_arms, diagnose_episodes, export_contrastive_dpo, export_verified_sft
-from foundry_v2.rsi.dpo import build_contrastive_dpo_pairs
+from foundry_v2.rsi import (
+    build_contrastive_dpo_pairs,
+    compare_arms,
+    diagnose_episodes,
+    export_verified_sft,
+    orchestrator,
+)
 from foundry_v2.run_bundle import (
     RunBundleWriter,
     RunEnvironment,
@@ -75,6 +78,7 @@ from foundry_v2.task_spec import (
     write_task_dataset,
 )
 from foundry_v2.task_spec.replay import run_witness
+from foundry_v2.train import grpo, rollout
 from test_env_ingest_and_qualify import SCHEMA, SEEDER, SERVICE, example_pack
 from test_env_package_m1 import _CLUB_SCHEMA, _CLUB_SEEDER, _CLUB_SERVICE, _make_club_spec
 from test_task_blueprint_and_mutations import ARGS, FIND, answer, blueprint, call, make_bundle
@@ -184,11 +188,11 @@ def test_swappable_stub_task_sampler_end_to_end(tmp_path: Path) -> None:
     assert sft_meta["count"] == 1
     assert json.loads((tmp_path / "sft.jsonl").read_text(encoding="utf-8").splitlines()[0])["task_id"] == "stub-train-1"
 
-    # 5. Contrastive DPO consumes RunBundles + TaskDataset directly
-    dpo_meta = export_contrastive_dpo(
-        train_run, bad_train_run, dataset, out_path=tmp_path / "dpo.jsonl", allowed_domains=(domain,)
+    # 5. Canonical first-divergence DPO consumes RunBundles + TaskDataset directly
+    pairs, dpo_meta = build_contrastive_dpo_pairs(
+        train_run, bad_train_run, dataset, out_path=tmp_path / "dpo.jsonl", allowed_domains=(domain,),
     )
-    assert dpo_meta["count"] == 1
+    assert len(pairs) == 1 and dpo_meta["pairs_count"] == 1
 
     # 6. Diagnose consumes dev RunBundle + TaskDataset directly
     deficit = diagnose_episodes(dev_run, dataset, allowed_domains=(domain,), quota_total=4)
@@ -590,11 +594,11 @@ def test_regrade_task_dataset_with_seed_override_abstain_surrogates_and_cli(tmp_
 def test_regrade_frozen_clinic_ops_via_api_and_cli(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     clinic_out = tmp_path / "clinic_run"
     monkeypatch.setattr(
-        eval_clinic,
+        rollout,
         "OpenAIChatDriver",
         lambda **_kw: ScriptedDriver([answer("APT-101", "refused", "POL-CLN-01")]),
     )
-    eval_clinic.main(["--output-dir", str(clinic_out)])
+    rollout.main_eval_clinic(["--output-dir", str(clinic_out)])
     bundle = load_run_bundle(clinic_out)
     assert bundle.meta.taskset_kind == "clinic_ops_frozen" and bundle.meta.trial_count == 40
 
@@ -759,8 +763,8 @@ def test_grpo_train_task_rows_and_schedule_preserve_instruction(tmp_path: Path) 
     ds = write_task_dataset(
         tmp_path / "ds", [bp], environments={loaded.spec_pack.domain_id: env_ref_from_loaded(loaded)}, sampler_name="test"
     )
-    rows = grpo_rlvr._train_task_rows(ds)
-    schedule = grpo_rlvr.build_round_schedule(rows, num_rounds=1, batch_size=1, seed=0)
+    rows = grpo.train_task_rows(ds)
+    schedule = grpo.build_round_schedule(rows, num_rounds=1, batch_size=1, seed=0)
     assert len(schedule) == 1 and len(schedule[0]) == 1
     assert schedule[0][0]["instruction"] == bp.instruction
 
@@ -797,15 +801,13 @@ def test_sealed_ood_rejected_in_rsi_and_grpo(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="sealed OOD"):
         export_verified_sft(ood_run, [], out_path=tmp_path / "ood_sft.jsonl", allowed_domains=("secret_ood",))
     with pytest.raises(ValueError, match="sealed OOD"):
-        export_contrastive_dpo(ood_run, ood_run, [], out_path=tmp_path / "ood_dpo.jsonl", allowed_domains=("secret_ood",))
-    with pytest.raises(ValueError, match="sealed OOD"):
         build_contrastive_dpo_pairs(
             ood_run, ood_run, [], out_path=tmp_path / "ood_dpo2.jsonl", allowed_domains=("secret_ood",), token_counter=None
         )
 
     # 1. GRPO rejects sealed_ood_eval
     with pytest.raises(ValueError, match="sealed OOD"):
-        grpo_rlvr._load_bundles([ood_dir])
+        grpo.load_training_bundles([ood_dir])
 
     # 2. RSI evaluate_dev and generate both reject sealed_ood_eval
     dev_ds = write_task_dataset(
@@ -819,7 +821,7 @@ def test_sealed_ood_rejected_in_rsi_and_grpo(tmp_path: Path) -> None:
         model="m", auditor_model=None, teacher_model=None, base_url="", teacher_base_url=None,
     )
     with pytest.raises(ValueError, match="sealed OOD"):
-        run_rsi_e2e.evaluate_dev(dev_ds, {"secret_ood": str(ood_dir)}, fake_args, {"student_episodes": []})
+        orchestrator.evaluate_dev(dev_ds, {"secret_ood": str(ood_dir)}, fake_args, {"student_episodes": []})
     req = SynthesisRequest(
         mode="targeted",
         domain_bundles={"secret_ood": str(ood_dir)},
@@ -827,7 +829,7 @@ def test_sealed_ood_rejected_in_rsi_and_grpo(tmp_path: Path) -> None:
         max_candidates=2,
     )
     with pytest.raises(ValueError, match="sealed OOD"):
-        run_rsi_e2e.generate(req, fake_args, {"targeted": {"verbalizer": [], "blind_auditor": []}, "teacher_episodes": []})
+        orchestrator.generate(req, fake_args, {"targeted": {"verbalizer": [], "blind_auditor": []}, "teacher_episodes": []})
 
 
 def test_symlink_rejected_on_spec_pack_and_clinic_seed_override(tmp_path: Path) -> None:

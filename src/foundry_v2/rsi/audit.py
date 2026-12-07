@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Replay every admitted witness in a TaskDataset/RunBundle and export a spec-only blind packet."""
 
 from __future__ import annotations
@@ -63,9 +62,11 @@ def automated_audit(
             continue
         bundle = bundles[task.domain_id]
         prompt = str(witness.get("system_prompt", ""))
-        result = screen_task(task, bundle, partial(replay_driver, witness),
-                             compact_context=COMPACT_CONTEXT_PROMPT in prompt,
-                             system_prompt=brief_system_prompt(task, bundle) if prompt.startswith(BRIEF_SYSTEM_PREFIX) else None)
+        result = screen_task(
+            task, bundle, partial(replay_driver, witness),
+            compact_context=COMPACT_CONTEXT_PROMPT in prompt,
+            system_prompt=brief_system_prompt(task, bundle) if prompt.startswith(BRIEF_SYSTEM_PREFIX) else None,
+        )
         report["mutations"] += len(result.mutations)
         report["killed"] += sum(result.mutations.values())
         public = result.episode.to_public_view() if result.episode else {}
@@ -105,12 +106,14 @@ def clopper_pearson(successes: int, trials: int, confidence: float = 0.95) -> tu
                 hi = p
         return (lo + hi) / 2
 
-    return (invert(successes - 1, 1 - alpha) if successes else 0.0,
-            invert(successes, alpha) if successes < trials else 1.0)
+    return (
+        invert(successes - 1, 1 - alpha) if successes else 0.0,
+        invert(successes, alpha) if successes < trials else 1.0,
+    )
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(prog="foundry audit", description=__doc__)
     parser.add_argument("--input", required=True, type=Path, help="Canonical TaskDataset directory")
     parser.add_argument("--run", type=Path, help="Optional RunBundle directory supplying witnesses")
     parser.add_argument("--out", required=True, type=Path)
@@ -152,7 +155,3 @@ def main(argv: Sequence[str] | None = None) -> int:
             **({"95_percent_interval_if_0_failures": clopper_pearson(0, len(tasks))} if tasks else {}),
         }, indent=2) + "\n", encoding="utf-8")
     return 0 if tasks and automated["passed"] == len(tasks) else 1
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())

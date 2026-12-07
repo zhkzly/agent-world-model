@@ -14,13 +14,13 @@ from types import SimpleNamespace
 
 import pytest
 from scripts.check_architecture import _violations
-from scripts.run_rsi_e2e import TapeDriver, verify_disjoint
 
 from foundry_v2.env_gen.backend import CodeGenResponse, FakeBackend
 from foundry_v2.env_gen.loader import load_env_package
 from foundry_v2.episodes import TRIAL_SCHEMA_VERSION, episode_json, episode_to_messages
 from foundry_v2.rsi import episode_to_chat_messages, parse_prescription
-from foundry_v2.rsi.dataset import _lengths, prepare_sft
+from foundry_v2.rsi.dataset import estimate_chat_lengths, prepare_sft
+from foundry_v2.rsi.orchestrator import TapeDriver, verify_disjoint
 from foundry_v2.run_bundle import RunEnvironment, RunMeta, load_run_bundle, write_run_bundle
 from foundry_v2.runner import build_system_prompt, chat_tools
 from foundry_v2.snapshot import workspace_digest
@@ -700,7 +700,7 @@ def test_rsi_disjointness_recognizes_legacy_and_current_entity_encodings(warehou
 
 
 def loss(episodes):
-    return sum(_lengths(episode_to_chat_messages(ep), chat_tools(ep["tool_specs"]), None)[1] for ep in episodes)
+    return sum(estimate_chat_lengths(episode_to_chat_messages(ep), chat_tools(ep["tool_specs"]), None)[1] for ep in episodes)
 
 
 def pad_group(records, target):
@@ -812,7 +812,7 @@ def test_offline_rsi_cli_writes_disjoint_token_matched_sft(warehouse_gold, tmp_p
     common, dev_episodes, dev_tasks, replay, unit = offline_rsi_fixture(warehouse_gold, tmp_path)
     out = tmp_path / "rsi"
     dev_options = ["--student-model", "fixture-student"] if evaluate else ["--dev-episodes", dev_episodes]
-    run = subprocess.run([sys.executable, str(ROOT / "scripts/run_rsi_e2e.py"), *common, *dev_options,
+    run = subprocess.run([sys.executable, "-m", "foundry_v2.cli", "rsi", *common, *dev_options,
                           "--out", str(out)], cwd=ROOT, capture_output=True, text=True, timeout=90)
     assert run.returncode == 0, run.stdout + run.stderr
     report = json.loads((out / "rsi_manifest.json").read_text())

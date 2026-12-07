@@ -11,7 +11,6 @@ from itertools import count
 from pathlib import Path
 
 import pytest
-from scripts.audit_tasks import automated_audit, blind_case, brief_system_prompt
 
 from foundry_v2.env_gen.loader import (
     LoadedEnvironment,
@@ -22,6 +21,7 @@ from foundry_v2.env_gen.loader import (
     write_env_toml,
 )
 from foundry_v2.episodes import EpisodeRecord, PolicySpec, PolicyTurn, TurnCall
+from foundry_v2.rsi.audit import automated_audit, blind_case, brief_system_prompt
 from foundry_v2.runner import DriverDecision, ScriptedDriver, run_episode
 from foundry_v2.snapshot import (
     WorkspaceRule,
@@ -394,7 +394,9 @@ def test_natural_attribute_uniqueness_uses_target_distractors_and_docs(tmp_path:
 def test_premature_write_and_audit_fixes_regression(tmp_path: Path) -> None:
     from benchmarks.clinic_ops.service import PRIMARY_KEYS, WRITE_TOOLS, ClinicOpsEnvironment, seed_clinic_db
     from benchmarks.clinic_ops.suite import build_clinic_suite
-    from scripts import audit_tasks, eval_local_qwen
+
+    from foundry_v2.rsi import audit as audit_tasks
+    from foundry_v2.train import rollout
 
     clinic_db = tmp_path / "clinic.db"
     seed_clinic_db(clinic_db)
@@ -426,13 +428,13 @@ def test_premature_write_and_audit_fixes_regression(tmp_path: Path) -> None:
     mixed_steps = [call("get_hold", {"hold_id": "hold-1"}, 1), call("reserve", ARGS, 2),
                    call("get_hold", DENIED, 3), call("write_note", DOC, 4), DriverDecision(final_text=json.dumps(out))]
     ep_dir = tmp_path / "eval_out"
-    episode_ok = list(eval_local_qwen._generated_episodes([mixed_bp], {mixed_bp.domain_id: loaded},
+    episode_ok = list(rollout.generated_episodes([mixed_bp], {mixed_bp.domain_id: loaded},
         ScriptedDriver(mixed_steps), ep_dir))[0]
     assert episode_ok.reward == 1.0 and episode_ok.disposition == "verified_success"
 
     disk = make_bundle(tmp_path / "disk_bundle")
     disk_bp = blueprint(disk, mode="normal_write")
-    disk_ep = list(eval_local_qwen._generated_episodes(
+    disk_ep = list(rollout.generated_episodes(
         [disk_bp], {disk_bp.domain_id: disk}, ScriptedDriver([call("list_slots", {}, 0), call("reserve", ARGS, 1), answer()]),
         tmp_path / "disk_eval"))[0]
     assert disk_ep.reward == 1.0
@@ -471,7 +473,7 @@ def test_premature_write_and_audit_fixes_regression(tmp_path: Path) -> None:
     strict_bundle = replace(loaded, env_factory=wrap_factory)
     ws_bp = replace(_workspace_blueprint(strict_bundle),
                     instruction=f"Set {DOC['path']} to the exact text {DOC['body']} Create hold-NEW for the reviewed slot.")
-    ws_ep = list(eval_local_qwen._generated_episodes(
+    ws_ep = list(rollout.generated_episodes(
         [ws_bp], {ws_bp.domain_id: strict_bundle},
         ScriptedDriver([call("write_note", DOC, 1), call("reserve", ARGS, 2), answer()]),
         tmp_path / "ws_eval"))[0]
@@ -496,7 +498,7 @@ def test_premature_write_and_audit_fixes_regression(tmp_path: Path) -> None:
         assert audited["passed"] == 0 and audited["failures"]
     ext_ans = json.loads(answer().final_text) | {"summary_facts": {"note": 1}}
     ws_bp = replace(ws_bp, output_spec=replace(ws_bp.output_spec, summary_facts={"note": 1}))
-    ws_ext_ep = list(eval_local_qwen._generated_episodes(
+    ws_ext_ep = list(rollout.generated_episodes(
         [ws_bp], {ws_bp.domain_id: strict_bundle},
         ScriptedDriver([call("write_note", DOC, 1), call("reserve", ARGS, 2), DriverDecision(final_text=json.dumps(ext_ans))]),
         tmp_path / "ws_ext_eval"))[0]

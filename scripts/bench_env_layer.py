@@ -14,11 +14,12 @@ from pathlib import Path
 from statistics import mean, median
 from tempfile import TemporaryDirectory
 from time import perf_counter
-from typing import Any
+from typing import cast
 
 from foundry_v2.env_gen.loader import LoadedEnvironment, episode_workspace, load_env_package
 from foundry_v2.snapshot import diff_sqlite, diff_workspace
-from foundry_v2.types import JSONObject, JSONValue, ToolObservation, ValidatedEnvironment, canonical_json_bytes
+from foundry_v2.task_spec import load_task_dataset
+from foundry_v2.types import JSONObject, ToolObservation, ValidatedEnvironment, canonical_json_bytes
 
 type TraceStep = tuple[str, JSONObject, ToolObservation]
 CALLS_PER_EPISODE = 8
@@ -83,50 +84,53 @@ def assert_mcp_parity(
     return len(rows), len(files)
 
 
-def _order_return_trace(env: ValidatedEnvironment) -> list[TraceStep]:
-    trace: list[TraceStep] = []
-
-    def call(tool: str, **arguments: JSONValue) -> dict[str, Any]:
-        observation = env.invoke(tool, arguments)
-        data = observation["data"]
-        assert observation["ok"] and isinstance(data, dict), f"{tool} failed: {observation!r}"
-        trace.append((tool, arguments, observation))
-        return data
-
-    customers = call("search_customers", query="Maya Chen")["customers"]
-    assert sum(customer["display_name"] == "Maya Chen" for customer in customers) >= 2
-    [inbox_doc] = call("list_workspace_docs", folder="inbox", query="Damaged Mechanical Keyboard at North Quay")["docs"]
-    message = json.loads(call("read_workspace_doc", path=inbox_doc["path"])["content"])
-    [customer] = [row for row in customers if row["display_name"] == message["customer_name"]
-                  and row["email"] == message["email"] and row["office"] == message["office"]]
-    inspections = call("list_workspace_docs", folder="returns", query="Mechanical Keyboard inspection")["docs"]
-    [inspection] = [doc for doc in inspections if message["email"] in doc["preview"]]
-    inspection_text = call("read_workspace_doc", path=inspection["path"])["content"]
-    delivered_at = "2026-02-10T12:00:00Z"
-    assert all(clue in inspection_text for clue in (message["email"], message["office"], delivered_at, "MK-104"))
-
-    orders = call("find_orders", customer_id=customer["customer_id"], status="delivered")["orders"]
-    [order] = [row for row in orders if row["delivered_utc"] == delivered_at
-               and row["shipping_office"] == message["office"]]
-    order_id = order["order_id"]
-    items = call("get_order", order_id=order_id)["items"]
-    [keyboard] = [item for item in items if item["sku"] == "MK-104"]
-    shipments = call("list_shipments", order_id=order_id)["shipments"]
-    assert any(row["status"] == "delivered" and row["delivered_utc"] == delivered_at for row in shipments)
-    prior_refunds = call("list_refunds", order_id=order_id)["refunds"]
-    request_key = "foundry-mcp-keyboard-parity"
-    assert prior_refunds and all(row["request_key"] != request_key for row in prior_refunds)
-    refund = call("issue_refund", order_id=order_id, item_id=keyboard["item_id"], quantity=1,
-                  reason="damaged", request_key=request_key)
-    readback = call("get_refund_by_key", order_id=order_id, request_key=request_key)
-    assert readback["refund_id"] == refund["refund_id"] and readback["total_cents"] == keyboard["unit_price_cents"]
-
-    note_path = "returns/maya-north-keyboard-mcp-parity.md"
-    note = (f"# Keyboard refund — {message['office']}\n\n"
-            f"Refund {refund['refund_id']} covers one damaged MK-104 for {message['email']}.\n")
-    call("write_return_note", path=note_path, content=note)
-    assert call("read_workspace_doc", path=note_path)["content"] == note
-    return trace
+def _select_solution_trace(
+    loaded: LoadedEnvironment,
+    taskset_dir: Path,
+    core_db: Path,
+    *,
+    task_id: str | None = None,
+    clock_override: str | None = None,
+) -> tuple[str | None, list[TraceStep]]:
+    if loaded.seed_workspace is None:
+        raise ValueError(f"{loaded.bundle_dir}: two-plane MCP parity benchmark requires a seed workspace")
+    dataset = load_task_dataset(taskset_dir)
+    domain = loaded.spec_pack.domain_id
+    candidates = [
+        bp for bp in dataset.blueprints
+        if bp.domain_id == domain and (task_id is None or bp.task_id == task_id)
+        and (bp.domain_id, bp.task_id) in dataset.solutions
+    ]
+    for bp in candidates:
+        solution = dataset.solutions[(bp.domain_id, bp.task_id)]
+        raw_turns = solution.get("turns")
+        turns = raw_turns if isinstance(raw_turns, list) else []
+        calls: list[JSONObject] = []
+        for turn in turns:
+            if isinstance(turn, dict):
+                raw_calls = turn.get("calls")
+                if isinstance(raw_calls, list):
+                    calls.extend(c for c in raw_calls if isinstance(c, dict))
+        if len(calls) < 7:
+            continue
+        clock = clock_override or cast(str | None, (bp.reset_start or {}).get("clock_utc"))
+        start: JSONObject | None = {"clock_utc": clock} if clock else None
+        trace: list[TraceStep] = []
+        with closing(ValidatedEnvironment(loaded.env_factory(core_db))) as env:
+            env.reset(start)
+            for call in calls:
+                name = str(call["tool_name"])
+                arguments = cast(JSONObject, call["arguments"])
+                obs = env.invoke(name, arguments)
+                trace.append((name, arguments, obs))
+        if diff_sqlite(loaded.seed_db, core_db, loaded.primary_keys) and diff_workspace(
+            loaded.seed_workspace, episode_workspace(core_db),
+        ):
+            return clock, trace
+    raise ValueError(
+        f"no qualifying solution in {taskset_dir} for domain {domain!r} "
+        "(need >= 7 tool calls mutating both SQLite and workspace)"
+    )
 
 
 def _measure_core(
@@ -144,7 +148,6 @@ def _measure_core(
 
     elapsed = 0.0
     for index, (tool, arguments, expected) in enumerate(islice(cycle(trace), steps)):
-        # Restore the seed between traces so every timed write changes state.
         if index % len(trace) == 0:
             env.reset(start)
         before = perf_counter()
@@ -167,30 +170,33 @@ def _measure_core(
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--bundle", type=Path, default=Path(".artifacts/envs/order_ops_v3"))
-    parser.add_argument("--clock-utc", help="UTC episode clock within the seeded keyboard refund window")
+    parser.add_argument("--bundle", type=Path, required=True, help="Two-plane EnvPackage directory")
+    parser.add_argument("--taskset", type=Path, required=True, help="Canonical TaskDataset with verified solutions")
+    parser.add_argument("--task-id", help="Optional specific task_id to replay")
+    parser.add_argument("--clock-utc", help="Optional UTC clock override")
     parser.add_argument("--resets", type=int, default=50)
     parser.add_argument("--steps", type=int, default=500)
-    parser.add_argument("--out", type=Path, default=Path(".artifacts/v3_slice1/mcp_bench.json"))
+    parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args(argv)
     if args.resets < 1 or args.steps < 1:
         parser.error("--resets and --steps must be positive")
 
-    start: JSONObject | None = {"clock_utc": args.clock_utc} if args.clock_utc else None
     with redirect_stdout(sys.stderr), TemporaryDirectory(prefix="foundry-mcp-bench-") as directory:
         loaded = load_env_package(args.bundle)
         scratch = Path(directory)
         core_db = scratch / "core.db"
-        with closing(ValidatedEnvironment(loaded.env_factory(core_db))) as env:
-            env.reset(start)
-            trace = _order_return_trace(env)
-        sqlite_changes, workspace_changes = assert_mcp_parity(loaded, core_db, scratch / "mcp.db", args.clock_utc, trace)
+        clock_utc, trace = _select_solution_trace(
+            loaded, args.taskset, core_db, task_id=args.task_id, clock_override=args.clock_utc,
+        )
+        start: JSONObject | None = {"clock_utc": clock_utc} if clock_utc else None
+        sqlite_changes, workspace_changes = assert_mcp_parity(loaded, core_db, scratch / "mcp.db", clock_utc, trace)
         with closing(ValidatedEnvironment(loaded.env_factory(scratch / "timing.db"))) as env:
             timings = _measure_core(env, start, trace, args.resets, args.steps)
 
     summary = {
         "bundle": str(args.bundle),
-        "clock_utc": args.clock_utc or loaded.spec_pack.clock_utc,
+        "taskset": str(args.taskset),
+        "clock_utc": clock_utc or loaded.spec_pack.clock_utc,
         "resets": args.resets,
         "steps": args.steps,
         "calls_per_episode": CALLS_PER_EPISODE,

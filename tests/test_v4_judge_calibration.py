@@ -18,12 +18,12 @@ from benchmarks.clinic_ops.service import (
     seed_clinic_db,
 )
 from benchmarks.clinic_ops.suite import build_clinic_suite
-from scripts import eval_local_qwen, summarize_gpu_results
-from scripts.eval_clinic import verify_freeze_manifest
 
+from foundry_v2.env_gen.clinic_adapter import verify_clinic_freeze as verify_freeze_manifest
 from foundry_v2.env_gen.loader import load_env_package
 from foundry_v2.episodes import PolicySpec, TurnCall
 from foundry_v2.rsi.dataset import prepare_sft
+from foundry_v2.rsi.scorecard import render_scorecard_markdown
 from foundry_v2.run_bundle import load_run_bundle
 from foundry_v2.runner import DriverCall, DriverDecision, PolicyDriver, ScriptedDriver, run_episode
 from foundry_v2.task_gen import admission, pipeline
@@ -37,6 +37,7 @@ from foundry_v2.task_spec.contracts import (
     read_artifacts,
 )
 from foundry_v2.task_spec.replay import run_witness
+from foundry_v2.train import rollout
 from foundry_v2.types import JSONObject, JSONValue
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -197,21 +198,22 @@ def test_telemetry_max_seq_len_malformed_tags_and_gpu_name(tmp_path: Path, monke
             pass
 
     out = tmp_path / "clinic_eval"
-    monkeypatch.setattr(eval_local_qwen, "_load_driver", lambda _args: FakeClinicDriver())
-    assert eval_local_qwen.main(["--clinic", "--out", str(out)]) == 0
+    monkeypatch.setattr(rollout, "load_local_qwen_driver", lambda *_a, **_kw: FakeClinicDriver())
+    assert rollout.main_eval_local(["--clinic", "--out", str(out)]) == 0
     summary = json.loads((out / "summary.json").read_text())
     loaded_run = load_run_bundle(out)
     assert summary["malformed_tool_tags"] == 1
     assert loaded_run.meta.trial_count == 40 and loaded_run.meta.split == "sealed_ood"
 
     fake_report: dict[str, Any] = {
-        "schema_version": "foundry-v2-gpu-scorecard/1",
-        "hardware": {"target_gpu": "NVIDIA GeForce RTX 3060", "target_vram_gb": 12, "recorded_gpus": ["NVIDIA GeForce RTX 5090"]},
-        "training": {"r0": {"base_model": "Qwen/Qwen2.5-Coder-3B-Instruct", "gpu_name": "NVIDIA GeForce RTX 5090",
-                            "global_step": 1, "max_steps": 1, "peak_vram_mb": 100.0, "sample_count": 1, "assistant_loss_tokens": 10}},
+        "schema_version": "foundry-scorecard/1",
+        "hardware": {"target_vram_gb": 12, "recorded_gpus": ["NVIDIA GeForce RTX 5090"]},
+        "checkpoints": {"r0": {"method": "sft", "lora_mode": "fresh_sft", "base_model": "Qwen/Qwen2.5-Coder-3B-Instruct",
+                               "gpu_name": "NVIDIA GeForce RTX 5090", "global_step": 1, "max_steps": 1,
+                               "special_tokens_frozen": False, "peak_vram_allocated_mb": 100.0, "peak_vram_reserved_mb": 120.0}},
         "datasets": {},
         "budget_parity": {"matched": True, "reasons": [], "generation_relative_gap": 0.0, "loss_relative_gap": 0.0,
                           "replay_mix_loss_tokens": {}, "matched_budget_claim_eligible": True},
     }
-    md = summarize_gpu_results.render_markdown(fake_report)
-    assert "Recorded execution GPU(s): NVIDIA GeForce RTX 5090." in md
+    md = render_scorecard_markdown(fake_report)
+    assert "NVIDIA GeForce RTX 5090" in md

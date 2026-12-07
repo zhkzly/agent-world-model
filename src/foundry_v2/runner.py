@@ -48,16 +48,16 @@ def build_system_prompt(policy_doc: str, *, include_outcomes: bool = False) -> s
         f"When done, reply with ONLY a JSON object matching:\n{schema_txt}\n\n{policy_doc}"
     )
 
-def _strip_examples(value: types.JSONValue) -> types.JSONValue:
+def strip_schema_examples(value: types.JSONValue) -> types.JSONValue:
     if isinstance(value, dict):
-        return {key: _strip_examples(item) for key, item in value.items() if key != "examples"}
+        return {key: strip_schema_examples(item) for key, item in value.items() if key != "examples"}
     if isinstance(value, list):
-        return [_strip_examples(item) for item in value]
+        return [strip_schema_examples(item) for item in value]
     return value
 
 def chat_tools(tools: Sequence[types.ToolSpec]) -> list[dict[str, Any]]:
     return [{"type": "function", "function": {"name": t["name"], "description": t["description"],
-            "parameters": _strip_examples(t["input_schema"])}} for t in tools]
+            "parameters": strip_schema_examples(t["input_schema"])}} for t in tools]
 
 class ScriptedDriver:
     def __init__(

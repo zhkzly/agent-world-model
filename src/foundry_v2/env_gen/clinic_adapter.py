@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import hashlib
 import json
+import sys
+from importlib.util import find_spec
 from pathlib import Path
 from typing import Any, cast
 
 from foundry_v2.env_gen.loader import EntitySearchCapability, EnvCapabilities, LoadedEnvironment, file_sha256
 from foundry_v2.spec_pack import load_spec_pack
 from foundry_v2.types import Environment, JSONObject, JSONValue, ToolObservation, ToolSpec, canonical_json_bytes
+from foundry_v2.verifier import TaskSpec
 
 _FROZEN_FILES = ("service.py", "suite.py", "spec_pack.json")
 
@@ -39,13 +42,55 @@ class _ClinicAdapterEnv:
         self._inner.close()
 
 
+def default_clinic_bench_dir() -> Path:
+    """Locate the frozen benchmarks/clinic_ops checkout directory."""
+    here = Path(__file__).resolve()
+    cwd = Path.cwd().resolve()
+    candidates = [
+        here.parents[3] / "benchmarks" / "clinic_ops",
+        here.parents[2] / "benchmarks" / "clinic_ops",
+        *(parent / "benchmarks" / "clinic_ops" for parent in (cwd, *cwd.parents)),
+    ]
+    for cand in candidates:
+        if (cand / "FREEZE.json").is_file():
+            return cand
+    return here.parents[3] / "benchmarks" / "clinic_ops"
+
+
+def _benchmarks_importable() -> bool:
+    try:
+        return find_spec("benchmarks.clinic_ops.service") is not None
+    except ModuleNotFoundError:
+        return False
+
+
+def _ensure_benchmarks_importable(bench_dir: Path) -> None:
+    if _benchmarks_importable():
+        return
+    roots: list[Path] = []
+    resolved = bench_dir.resolve()
+    if resolved.parent.name == "benchmarks":
+        roots.append(resolved.parent.parent)
+    default_dir = default_clinic_bench_dir()
+    if default_dir.parent.name == "benchmarks":
+        roots.append(default_dir.parent.parent)
+    for root in roots:
+        if (root / "benchmarks" / "clinic_ops").is_dir():
+            text = str(root)
+            if text not in sys.path:
+                sys.path.insert(0, text)
+            if _benchmarks_importable():
+                return
+
+
 def verify_clinic_freeze(bench_dir: Path) -> dict[str, object]:
     """Verify frozen clinic_ops file digests, spec_pack digest, and task count without writing inside bench_dir."""
+    if bench_dir.is_symlink():
+        raise ValueError(f"frozen benchmark directory is a symlink: {bench_dir}")
+    _ensure_benchmarks_importable(bench_dir)
     from benchmarks.clinic_ops.service import build_clinic_spec_pack
     from benchmarks.clinic_ops.suite import build_clinic_suite
 
-    if bench_dir.is_symlink():
-        raise ValueError(f"frozen benchmark directory is a symlink: {bench_dir}")
     root = bench_dir.resolve()
     freeze_path = root / "FREEZE.json"
     if freeze_path.is_symlink() or not freeze_path.is_file():
@@ -76,8 +121,21 @@ def clinic_taskset_digest(bench_dir: Path) -> str:
     return file_sha256(bench_dir.resolve() / "FREEZE.json")
 
 
+def load_clinic_suite(bench_dir: Path | None = None) -> tuple[TaskSpec, ...]:
+    """Verify freeze integrity and load the frozen clinic_ops TaskSpec suite."""
+    target = default_clinic_bench_dir() if bench_dir is None else bench_dir
+    verify_clinic_freeze(target)
+    _ensure_benchmarks_importable(target)
+    from benchmarks.clinic_ops.suite import build_clinic_suite
+
+    return tuple(build_clinic_suite())
+
+
 def load_clinic_env_package(bench_dir: Path, *, seed_db: Path) -> LoadedEnvironment:
     """Mount frozen benchmarks/clinic_ops externally under LoadedEnvironment (policy_role='sealed_ood_eval')."""
+    if bench_dir.is_symlink():
+        raise ValueError(f"frozen benchmark directory is a symlink: {bench_dir}")
+    _ensure_benchmarks_importable(bench_dir)
     from benchmarks.clinic_ops.service import (
         CLOCK_UTC,
         PRIMARY_KEYS,
@@ -88,8 +146,6 @@ def load_clinic_env_package(bench_dir: Path, *, seed_db: Path) -> LoadedEnvironm
         seed_clinic_db,
     )
 
-    if bench_dir.is_symlink():
-        raise ValueError(f"frozen benchmark directory is a symlink: {bench_dir}")
     root = bench_dir.resolve()
     if seed_db.is_symlink():
         raise ValueError(f"seed_db cannot be a symlink: {seed_db}")

@@ -1,6 +1,7 @@
-"""Offline M3 contracts using the same grounded tasks and witnesses as the M2 funnel."""
+"""Offline RSI, SFT, DPO, rollout, and masked-logp contracts."""
 
 import json
+import math
 import os
 from collections import Counter
 from dataclasses import asdict, replace
@@ -8,21 +9,19 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from scripts import train_qlora_3060
-from scripts.run_rsi_e2e import choose_training_groups
-from scripts.train_qlora_3060 import training_examples
 
 from foundry_v2.openai_driver import OpenAIChatDriver
 from foundry_v2.rsi import (
     SEALED_OOD_DOMAINS,
     DeficitSpec,
+    build_contrastive_dpo_pairs,
     check_budget_match,
     compare_arms,
     compile_matched_requests,
     diagnose_episodes,
     episode_to_chat_messages,
-    export_contrastive_dpo,
     export_verified_sft,
+    load_checkpoint_meta,
     matching,
     mcnemar_exact_pvalue,
     paired_bootstrap_ci,
@@ -30,15 +29,19 @@ from foundry_v2.rsi import (
     wilson_lower_bound,
 )
 from foundry_v2.rsi.dataset import QWEN_MODEL, encode_chat
+from foundry_v2.rsi.matching import choose_training_groups
 from foundry_v2.runner import chat_tools
 from foundry_v2.spec_pack import save_spec_pack
 from foundry_v2.task_spec import BUCKETS, screen_task
+from foundry_v2.train import rollout, sft
+from foundry_v2.train.sft import load_sft_examples
 from test_task_blueprint_and_mutations import answer
 from test_task_synthesis_pipeline import LibraryTeacher, library_bundle, library_plans, library_tasks, renewal
 
 
 def read_jsonl(path: Path) -> list[dict]:
     return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+
 
 DOMAIN = "library_ops"
 ROOT = Path(__file__).resolve().parents[1]
@@ -237,9 +240,14 @@ def test_sft_filters_oversize_twins_and_matches_assistant_tokens(tmp_path):
 
 
 class CharTokenizer:
-    """Qwen-style role boundaries and an atomic EOS for CPU mask checks."""
+    """Qwen-style role boundaries, atomic EOS, and special tool-tag IDs for CPU mask checks."""
 
     eos_token_id = 0x110000
+    unk_token_id = 0
+    _SPECIAL = {"<tool_call>": 0x110001, "</tool_call>": 0x110002}
+
+    def convert_tokens_to_ids(self, token: str) -> int:
+        return self._SPECIAL.get(token, self.unk_token_id)
 
     def apply_chat_template(self, messages, *, tools, tokenize, add_generation_prompt, return_dict=False):
         assert not return_dict
@@ -276,7 +284,7 @@ def test_training_labels_only_assistant_text_calls_and_final(tmp_path):
     path = tmp_path / "train.jsonl"
     path.write_text(json.dumps({"domain_id": DOMAIN, "split": "train",
                                 "messages": messages, "tools": [{"description": "TOOLS"}]}) + "\n")
-    assert training_examples(path, CharTokenizer()) == [{"input_ids": ids, "labels": labels, "attention_mask": [1] * len(ids)}]
+    assert load_sft_examples(path, CharTokenizer()) == [{"input_ids": ids, "labels": labels, "attention_mask": [1] * len(ids)}]
 
 
 @pytest.fixture(scope="module")
@@ -318,8 +326,6 @@ def test_real_qwen_chat_supervises_leading_newlines_and_assistant_eos(tmp_path, 
 
 @pytest.mark.parametrize("tokenizer_kind", ["char", "cached-qwen"])
 def test_local_qwen_prompt_matches_sft_on_turns_one_and_two(tmp_path, monkeypatch, request, tokenizer_kind):
-    from scripts.eval_local_qwen import LocalQwenDriver
-
     tokenizer = CharTokenizer() if tokenizer_kind == "char" else request.getfixturevalue("real_qwen_tokenizer")
     bundle = library_bundle(tmp_path / "library")
     recipe = renewal(2, lookup=True)
@@ -343,7 +349,7 @@ def test_local_qwen_prompt_matches_sft_on_turns_one_and_two(tmp_path, monkeypatc
         prompts.append(ids)
         return next(replies), len(ids), 12
 
-    driver = LocalQwenDriver(tokenizer, None)
+    driver = rollout.LocalQwenDriver(tokenizer, None)
     monkeypatch.setattr(driver, "_generate", generate)
     _, (episode,) = witnessed(bundle, [recipe], factory=lambda: driver)
     assert episode.reward == 1.0
@@ -357,14 +363,12 @@ def test_local_qwen_prompt_matches_sft_on_turns_one_and_two(tmp_path, monkeypatc
 
 
 def test_local_qwen_parses_tool_blocks_with_whitespace_and_preamble():
-    from scripts.eval_local_qwen import parse_reply
-
     text = (
         "  Check both records.\n\n<tool_call>\n"
         '  {"name": "lookup", "arguments": {"note": "literal </tool_call>"}} \n</tool_call>\n'
         '<tool_call > { "name": "lookup", "arguments": {"ids": [1, 2]} } </tool_call > '
     )
-    decision = parse_reply(text, turn=2, prompt_tokens=40, completion_tokens=20)
+    decision = rollout.parse_qwen_reply(text, turn=2, prompt_tokens=40, completion_tokens=20)
     assert decision.assistant_text == "Check both records." and decision.final_text is None
     assert len({call.call_id for call in decision.calls}) == 2
     assert [call.tool_name for call in decision.calls] == ["lookup", "lookup"]
@@ -373,30 +377,38 @@ def test_local_qwen_parses_tool_blocks_with_whitespace_and_preamble():
     ]
     assert (decision.prompt_tokens, decision.completion_tokens) == (40, 20)
     final = '{"status": "completed"}'
-    assert parse_reply(f" {final}\n", turn=3).final_text == final
+    assert rollout.parse_qwen_reply(f" {final}\n", turn=3).final_text == final
     incomplete = text + "<tool_call>{"
-    assert not parse_reply(incomplete, turn=3).calls
+    assert not rollout.parse_qwen_reply(incomplete, turn=3).calls
 
 
 @pytest.mark.parametrize(("domain", "split", "message"), [
     ("clinic_ops", "dev_holdout", "sealed OOD"),
     ("clinic_ops", "train", "sealed OOD"),
-    (DOMAIN, "dev_holdout", "train split"),
+    (DOMAIN, "dev_holdout", "split='train'"),
 ])
 def test_trainer_loader_rejects_out_of_distribution_and_non_train_rows(tmp_path, domain, split, message):
     path = tmp_path / "train.jsonl"
     path.write_text(json.dumps({"domain_id": domain, "split": split,
                                 "messages": [{"role": "assistant", "content": "done"}]}) + "\n")
     with pytest.raises(ValueError, match=message):
-        train_qlora_3060.examples(path, CharTokenizer())
+        load_sft_examples(path, CharTokenizer())
 
 
 def mock_qlora_runtime(monkeypatch, *, legacy=False, pad=7):
-    calls, trainer_options, checkpointing = [], {}, []
+    calls, trainer_options, checkpointing, lora_configs = [], {}, [], []
     tokenizer = CharTokenizer()
     tokenizer.pad_token_id = pad
     tokenizer.save_pretrained = lambda _: None
-    model = SimpleNamespace(config=SimpleNamespace(use_cache=True))
+    params = [
+        ("base_model.layers.0.lora_A.weight", SimpleNamespace(requires_grad=True)),
+        ("base_model.embed_tokens.trainable_tokens_delta", SimpleNamespace(requires_grad=True)),
+    ]
+    model = SimpleNamespace(
+        config=SimpleNamespace(use_cache=True),
+        named_parameters=lambda: params,
+        parameters=lambda: [p for _, p in params],
+    )
     trainer = SimpleNamespace(train=lambda: None, save_model=lambda: None)
 
     def load_model(*_, **kwargs):
@@ -413,6 +425,11 @@ def mock_qlora_runtime(monkeypatch, *, legacy=False, pad=7):
         checkpointing.append(kwargs)
         return loaded
 
+    def make_lora(**kwargs):
+        cfg = SimpleNamespace(**kwargs)
+        lora_configs.append(cfg)
+        return cfg
+
     cuda = SimpleNamespace(is_available=lambda: True, is_bf16_supported=lambda: True,
                            set_device=lambda _: None, reset_peak_memory_stats=lambda: None, synchronize=lambda: None)
     modules = {
@@ -421,15 +438,15 @@ def mock_qlora_runtime(monkeypatch, *, legacy=False, pad=7):
             AutoTokenizer=SimpleNamespace(from_pretrained=lambda *_, **__: tokenizer), set_seed=lambda _: None,
             AutoModelForCausalLM=SimpleNamespace(from_pretrained=load_model), BitsAndBytesConfig=SimpleNamespace,
             TrainingArguments=SimpleNamespace, Trainer=make_trainer, default_data_collator=object()),
-        "peft": SimpleNamespace(prepare_model_for_kbit_training=prepare_model, LoraConfig=SimpleNamespace,
+        "peft": SimpleNamespace(prepare_model_for_kbit_training=prepare_model, LoraConfig=make_lora,
                                 get_peft_model=lambda loaded, _: loaded,
                                 PeftModel=SimpleNamespace(from_pretrained=lambda loaded, *_, **__: loaded)),
-        "bitsandbytes": object(),
+        "bitsandbytes": SimpleNamespace(optim=SimpleNamespace(PagedAdamW8bit=lambda *_, **__: object())),
     }
-    monkeypatch.setattr(train_qlora_3060, "import_module", modules.__getitem__)
+    monkeypatch.setattr(sft, "import_module", modules.__getitem__)
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0")
     return SimpleNamespace(tokenizer=tokenizer, model=model, trainer=trainer, options=trainer_options, cuda=cuda,
-                           calls=calls, checkpointing=checkpointing)
+                           calls=calls, checkpointing=checkpointing, lora_configs=lora_configs, modules=modules)
 
 
 @pytest.mark.parametrize(("legacy", "pad"), [(False, 7), (True, 7), (False, None), (False, CharTokenizer.eos_token_id)])
@@ -444,10 +461,10 @@ def test_qlora_config_validates_padding_loads_dtype_and_enables_checkpointing_on
                            learning_rate=2e-4, vram_smoke_test=False)
     if pad in (None, runtime.tokenizer.eos_token_id):
         with pytest.raises(ValueError, match="padding token"):
-            train_qlora_3060.train(args)
+            sft.train_sft(args, import_mod=runtime.modules.__getitem__)
         assert not runtime.calls
         return
-    train_qlora_3060.train(args)
+    sft.train_sft(args, import_mod=runtime.modules.__getitem__)
     assert runtime.calls[0]["dtype"] == "bf16"
     assert len(runtime.calls) == (2 if legacy else 1)
     if legacy:
@@ -456,13 +473,15 @@ def test_qlora_config_validates_padding_loads_dtype_and_enables_checkpointing_on
     assert runtime.checkpointing == [
         {"use_gradient_checkpointing": True, "gradient_checkpointing_kwargs": {"use_reentrant": False}},
     ]
+    assert runtime.lora_configs[0].trainable_token_indices == [0x110001, 0x110002]
     options = runtime.options["args"]
     assert not getattr(options, "gradient_checkpointing", False)
     assert options.max_steps == 2
     assert len(runtime.options["train_dataset"]) == 9
     assert (options.lr_scheduler_type, options.warmup_ratio) == ("cosine", 0.05)
-    metadata = json.loads((tmp_path / "train_metadata.json").read_text())
-    assert (metadata["max_steps"], metadata["global_step"], metadata["peak_vram_mb"]) == (2, 2, None)
+    ckpt = load_checkpoint_meta(tmp_path)
+    assert (ckpt.method, ckpt.lora_mode, ckpt.special_tokens_frozen) == ("sft", "fresh_sft", False)
+    assert (ckpt.max_steps, ckpt.global_step, ckpt.peak_vram_allocated_mb) == (2, 2, None)
 
 
 @pytest.mark.parametrize(("steps", "smoke", "expected"), [(None, False, 6), (5, False, 5), (5, True, 1)])
@@ -470,6 +489,7 @@ def test_qlora_cli_honors_epochs_and_max_steps(tmp_path, monkeypatch, steps, smo
     runtime = mock_qlora_runtime(monkeypatch)
     runtime.trainer.state = SimpleNamespace(global_step=expected - 1)
     runtime.cuda.max_memory_allocated = lambda: 1_250_000_000
+    runtime.cuda.max_memory_reserved = lambda: 1_500_000_000
     bundle = library_bundle(tmp_path / "library")
     _, (episode,) = witnessed(bundle, [renewal(2, lookup=True)])
     messages, tools = episode_to_chat_messages(episode.to_public_view()), chat_tools(episode.tool_specs)
@@ -480,25 +500,31 @@ def test_qlora_cli_honors_epochs_and_max_steps(tmp_path, monkeypatch, steps, smo
     flags = ["--max-steps", str(steps)] if steps is not None else []
     if smoke:
         flags.append("--vram-smoke-test")
-    assert train_qlora_3060.main([
+    monkeypatch.setattr(sft, "load_qlora_base_model",
+                        lambda bm, *, seed, import_mod=None: sft.load_qlora_base_model.__wrapped__(bm, seed=seed)
+                        if hasattr(sft.load_qlora_base_model, "__wrapped__")
+                        else (runtime.model, runtime.tokenizer, runtime.modules["torch"],
+                              runtime.modules["transformers"], runtime.modules["peft"],
+                              runtime.modules["bitsandbytes"], True))
+    assert sft.main([
         "--train", str(source), "--out", str(tmp_path), "--epochs", "3", "--lr-scheduler", "linear",
         "--warmup-ratio", "0.12", "--learning-rate", "0.0003", "--seed", "21", "--start-adapter", str(adapter), *flags,
     ]) == 0
     options = runtime.options["args"]
     assert options.max_steps == expected
     assert (options.lr_scheduler_type, options.warmup_ratio) == ("linear", 0.12)
-    metadata_path = tmp_path / "train_metadata.json"
+    ckpt_path = tmp_path / "checkpoint.toml"
     if smoke:
-        assert not metadata_path.exists()
+        assert not ckpt_path.exists()
         return
     _, labels = encode_chat(messages, tools, runtime.tokenizer)
-    metadata = json.loads(metadata_path.read_text())
-    assert metadata == {
-        "base_model": QWEN_MODEL, "start_adapter": str(adapter), "seed": 21, "epochs": 3, "learning_rate": 0.0003,
-        "token_lr": None, "max_seq_len": 4096, "gpu_name": None,
-        "max_steps": expected, "global_step": expected - 1, "sample_count": 9,
-        "assistant_loss_tokens": 9 * sum(label != -100 for label in labels), "peak_vram_mb": 1250.0,
-    }
+    ckpt = load_checkpoint_meta(tmp_path)
+    assert ckpt.method == "sft" and ckpt.lora_mode == "continue_sft"
+    assert ckpt.base_model == QWEN_MODEL and ckpt.start_adapter == str(adapter)
+    assert ckpt.seed == 21 and ckpt.max_steps == expected and ckpt.global_step == expected - 1
+    assert ckpt.sample_count == 9
+    assert ckpt.assistant_loss_tokens == 9 * sum(label != -100 for label in labels)
+    assert ckpt.peak_vram_allocated_mb == 1250.0 and ckpt.peak_vram_reserved_mb == 1500.0
 
 
 def test_contrastive_dpo_excludes_unreliable_negatives(tmp_path):
@@ -509,7 +535,10 @@ def test_contrastive_dpo_excludes_unreliable_negatives(tmp_path):
     invalid = [negative | {"tool_parse_errors": 1}, negative | {"reset_observation": {"clock_utc": "different"}},
                negative | {"fault_rules": [{"mode": "pre_commit_drop"}]}, with_status(negative, "abstain")]
     path = tmp_path / "pairs.jsonl"
-    assert export_contrastive_dpo([chosen], [*invalid, negative], tasks, out_path=path, allowed_domains=(DOMAIN,)) == {"count": 1}
+    pairs, stats = build_contrastive_dpo_pairs(
+        [chosen], [*invalid, negative], tasks, out_path=path, allowed_domains=(DOMAIN,), token_counter=CharTokenizer(),
+    )
+    assert len(pairs) == 1 and stats["pairs_count"] == 1
     pair, = read_jsonl(path)
     assert pair["task_id"] == tasks[0].task_id
     assert pair["prompt"] + pair["chosen"] == episode_to_chat_messages(chosen)
@@ -522,17 +551,24 @@ def test_dpo_checks_both_episodes_against_authoritative_reset(tmp_path):
     task, chosen = asdict(tasks[0]), episodes[0].to_public_view()
     task["reset_observation"] = chosen["reset_observation"]
     chosen.update(reset_start=task["reset_start"], fault_rules=json.loads(json.dumps(task["fault_rules"])))
-    negative = with_status(chosen, "verified_failure")
+    negative = {**with_status(chosen, "verified_failure"), "final_text": "Different failure outcome."}
     path = tmp_path / "pairs.jsonl"
-    assert export_contrastive_dpo([chosen], [negative], [task], out_path=path, allowed_domains=(DOMAIN,)) == {"count": 1}
+    pairs, stats = build_contrastive_dpo_pairs(
+        [chosen], [negative], [task], out_path=path, allowed_domains=(DOMAIN,), token_counter=None,
+    )
+    assert len(pairs) == 1 and stats["pairs_count"] == 1
     for field, bad in (("reset_start", {}), ("fault_rules", []), ("reset_observation", {"clock_utc": "other"})):
         for success, failure in ((chosen | {field: bad}, negative), (chosen, negative | {field: bad}),
                                  (chosen | {field: bad}, negative | {field: bad})):
-            assert export_contrastive_dpo([success], [failure], [task], out_path=path,
-                                          allowed_domains=(DOMAIN,)) == {"count": 0}
+            bad_pairs, _ = build_contrastive_dpo_pairs(
+                [success], [failure], [task], out_path=path, allowed_domains=(DOMAIN,), token_counter=None,
+            )
+            assert bad_pairs == []
     with pytest.raises(ValueError, match="train"):
-        export_contrastive_dpo([chosen], [negative | {"split": "dev_holdout"}], [task],
-                               out_path=path, allowed_domains=(DOMAIN,))
+        build_contrastive_dpo_pairs(
+            [chosen], [negative | {"split": "dev_holdout"}], [task],
+            out_path=path, allowed_domains=(DOMAIN,), token_counter=None,
+        )
 
 
 def test_pair_metrics_and_budget_parity():
@@ -571,10 +607,10 @@ def test_pair_metrics_and_budget_parity():
 ])
 def test_budget_requires_optimizer_steps_and_equal_example_counts(steps_a, steps_b, count_a, count_b):
     manifest = {"unmetered": False, "llm_tokens": {"total": 1000}}
-    def sft(steps, count):
+    def sft_row(steps, count):
         return {key: value for key, value in dict(
             assistant_loss_tokens=400, optimizer_steps=steps, count=count).items() if value is not None}
-    assert not check_budget_match(manifest, manifest, sft(steps_a, count_a), sft(steps_b, count_b))["matched"]
+    assert not check_budget_match(manifest, manifest, sft_row(steps_a, count_a), sft_row(steps_b, count_b))["matched"]
 
 
 def sft_group(tokens, name, tag="l1_direct"):
@@ -625,6 +661,25 @@ def test_replay_planner_skips_nominal_totals_with_the_same_reachable_targets(mon
 
 
 def test_masked_causal_lm_loss_selects_only_supervised_positions():
+    class FakeScalar:
+        def __init__(self, value: float) -> None:
+            self.value = float(value)
+
+        def __neg__(self) -> "FakeScalar":
+            return FakeScalar(-self.value)
+
+        def __mul__(self, other: float) -> "FakeScalar":
+            return FakeScalar(self.value * float(other))
+
+        def __truediv__(self, other: float) -> "FakeScalar":
+            return FakeScalar(self.value / float(other))
+
+        def sum(self) -> "FakeScalar":
+            return FakeScalar(self.value)
+
+        def mean(self) -> "FakeScalar":
+            return FakeScalar(self.value)
+
     class FakeArray:
         def __init__(self, data):
             self.data = data
@@ -651,20 +706,27 @@ def test_masked_causal_lm_loss_selects_only_supervised_positions():
             self.data = [(float(v) if not isinstance(v, list) else v) for v in self.data]
             return self
 
+        def unsqueeze(self, _dim):
+            return FakeArray([[v] for v in self.data])
+
+        def gather(self, _dim, index):
+            return FakeArray([[row[idx[0]]] for row, idx in zip(self.data, index.data, strict=True)])
+
+        def squeeze(self, _dim):
+            return FakeArray([row[0] for row in self.data])
+
+        def __neg__(self):
+            return FakeArray([-float(v) for v in self.data])
+
         def sum(self):
-            return FakeScalar(0.0)
+            if self.data and isinstance(self.data[0], list):
+                return FakeScalar(0.0)
+            return FakeScalar(sum(float(v) for v in self.data))
 
-    class FakeScalar:
-        def __init__(self, value):
-            self.value = float(value)
+        def mean(self):
+            return FakeScalar(sum(float(v) for v in self.data) / len(self.data))
 
-        def __mul__(self, other):
-            return FakeScalar(self.value * float(other))
-
-        def __truediv__(self, other):
-            return FakeScalar(self.value / float(other))
-
-    seen_hidden, calls = [], []
+    seen_hidden = []
 
     def lm_head(masked_hidden):
         seen_hidden.append(masked_hidden.data)
@@ -675,39 +737,43 @@ def test_masked_causal_lm_loss_selects_only_supervised_positions():
         return SimpleNamespace(last_hidden_state=FakeArray([[[10, 11], [20, 21], [30, 31], [40, 41]]]))
 
     class FakeFunctional:
-        def cross_entropy(self, logits, labels, *, reduction):
-            calls.append((logits.data, labels.data, reduction))
-            return FakeScalar(sum(labels.data))
+        def log_softmax(self, logits, *, dim):
+            assert dim == -1
+            rows = []
+            for row in logits.data:
+                m = max(row)
+                lse = m + math.log(sum(math.exp(x - m) for x in row))
+                rows.append([x - lse for x in row])
+            return FakeArray(rows)
 
     base = SimpleNamespace(model=backbone, get_output_embeddings=lambda: lm_head)
     peft_model = SimpleNamespace(get_base_model=lambda: base)
-    inputs = {"input_ids": [[1, 2, 3, 4]], "attention_mask": [[1, 1, 1, 1]], "labels": [[-100, -100, 5, 8]]}
+    inputs = {"input_ids": [[1, 2, 3, 4]], "attention_mask": [[1, 1, 1, 1]], "labels": [[-100, -100, 0, 1]]}
     wrapped_inputs = {**inputs, "labels": FakeArray(inputs["labels"])}
-    mean_loss = train_qlora_3060.masked_causal_lm_loss(peft_model, wrapped_inputs, f_module=FakeFunctional())
-    scaled_loss = train_qlora_3060.masked_causal_lm_loss(
-        peft_model, wrapped_inputs, num_items_in_batch=4, f_module=FakeFunctional(),
-    )
+    mean_loss = sft.masked_causal_lm_loss(peft_model, wrapped_inputs, f_module=FakeFunctional())
+    scaled_loss = sft.masked_causal_lm_loss(peft_model, wrapped_inputs, num_items_in_batch=4, f_module=FakeFunctional())
     assert seen_hidden == [[[20, 21], [30, 31]], [[20, 21], [30, 31]]]
-    assert calls == [
-        ([[20.0, 21.0], [30.0, 31.0]], [5, 8], "mean"),
-        ([[20.0, 21.0], [30.0, 31.0]], [5, 8], "sum"),
-    ]
-    assert mean_loss.value == pytest.approx(13.0)
-    assert scaled_loss.value == pytest.approx(13.0 / 4)
+    expected_nll_0 = -((20.0) - (21.0 + math.log(math.exp(-1.0) + 1.0)))
+    expected_nll_1 = -((31.0) - (31.0 + math.log(math.exp(-1.0) + 1.0)))
+    assert mean_loss.value == pytest.approx((expected_nll_0 + expected_nll_1) / 2)
+    assert scaled_loss.value == pytest.approx((expected_nll_0 + expected_nll_1) / 4)
+
+    # Empty mask returns 0.0 (zero NaN!) for both mean and num_items_in_batch scaling.
     empty = {**inputs, "labels": FakeArray([[-100, -100, -100, -100]])}
-    assert train_qlora_3060.masked_causal_lm_loss(peft_model, empty, f_module=FakeFunctional()).value == 0.0
+    assert sft.masked_causal_lm_loss(peft_model, empty, f_module=FakeFunctional()).value == 0.0
+    assert sft.masked_causal_lm_loss(peft_model, empty, num_items_in_batch=4, f_module=FakeFunctional()).value == 0.0
+
     qwen_cfg = SimpleNamespace(get_base_model=lambda: SimpleNamespace(
         model=backbone, get_output_embeddings=lambda: lm_head, config=SimpleNamespace(model_type="qwen2")))
-    assert train_qlora_3060.masked_causal_lm_loss(qwen_cfg, wrapped_inputs, f_module=FakeFunctional()).value == pytest.approx(13.0)
-    softcap = SimpleNamespace(get_base_model=lambda: SimpleNamespace(
-        model=backbone, get_output_embeddings=lambda: lm_head, config=SimpleNamespace(model_type="qwen2", final_logit_softcapping=30.0)))
-    assert train_qlora_3060.masked_causal_lm_loss(softcap, wrapped_inputs, f_module=FakeFunctional()) is None
-    scaled_cfg = SimpleNamespace(get_base_model=lambda: SimpleNamespace(
-        model=backbone, get_output_embeddings=lambda: lm_head, config=SimpleNamespace(model_type="qwen2", logit_scale=2.0)))
-    assert train_qlora_3060.masked_causal_lm_loss(scaled_cfg, wrapped_inputs, f_module=FakeFunctional()) is None
-    granite_cfg = SimpleNamespace(get_base_model=lambda: SimpleNamespace(
-        model=backbone, get_output_embeddings=lambda: lm_head, config=SimpleNamespace(model_type="granite", logits_scaling=2.0)))
-    assert train_qlora_3060.masked_causal_lm_loss(granite_cfg, wrapped_inputs, f_module=FakeFunctional()) is None
-    unknown_cfg = SimpleNamespace(get_base_model=lambda: SimpleNamespace(
-        model=backbone, get_output_embeddings=lambda: lm_head, config=SimpleNamespace(model_type="unknown_arch")))
-    assert train_qlora_3060.masked_causal_lm_loss(unknown_cfg, wrapped_inputs, f_module=FakeFunctional()) is None
+    assert sft.masked_causal_lm_loss(qwen_cfg, wrapped_inputs, f_module=FakeFunctional()).value == pytest.approx(
+        (expected_nll_0 + expected_nll_1) / 2
+    )
+    for bad_cfg in (
+        SimpleNamespace(model_type="qwen2", final_logit_softcapping=30.0),
+        SimpleNamespace(model_type="qwen2", logit_scale=2.0),
+        SimpleNamespace(model_type="granite", logits_scaling=2.0),
+        SimpleNamespace(model_type="unknown_arch"),
+    ):
+        bad_model = SimpleNamespace(get_base_model=lambda c=bad_cfg: SimpleNamespace(
+            model=backbone, get_output_embeddings=lambda: lm_head, config=c))
+        assert sft.masked_causal_lm_loss(bad_model, wrapped_inputs, f_module=FakeFunctional()) is None

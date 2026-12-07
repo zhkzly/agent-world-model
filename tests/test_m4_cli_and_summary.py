@@ -1,3 +1,5 @@
+"""CLI verify-freeze and generic multi-arm Scorecard contract tests."""
+
 import hashlib
 import json
 import math
@@ -6,6 +8,8 @@ from pathlib import Path
 import pytest
 
 from foundry_v2.episodes import EpisodeRecord, PolicySpec, VerificationAxes
+from foundry_v2.rsi.checkpoint import CheckpointMeta, write_checkpoint_toml
+from foundry_v2.rsi.scorecard import main as scorecard_main
 from foundry_v2.run_bundle import RunEnvironment, RunMeta, trial_from_episode, write_run_bundle
 from foundry_v2.task_spec import (
     OutputSpec,
@@ -44,6 +48,7 @@ R1 = {
 ENV_DIGEST = "a" * 64
 SEED_DIGEST = "b" * 64
 TASKSET_DIGEST = "c" * 64
+ADAPTER_SHA = "f" * 64
 
 
 def test_verify_freeze_is_read_only(capsys, monkeypatch, tmp_path):
@@ -60,12 +65,7 @@ def test_verify_freeze_is_read_only(capsys, monkeypatch, tmp_path):
     assert manifest.read_bytes() == original
 
 
-def write_json(path, document):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(document), encoding="utf-8")
-
-
-def write_eval(path, dataset, rewards, *, parse_errors=0, adapted=True, taskset_digest=TASKSET_DIGEST):
+def write_eval(path, dataset, rewards, *, parse_errors=0, adapted=True, taskset_digest=TASKSET_DIGEST, adapter_sha=ADAPTER_SHA):
     is_clinic = dataset == "clinic"
     domain, tasks = ("clinic_ops", CLINIC) if is_clinic else ("order_ops", DEV)
     split = "sealed_ood" if is_clinic else "dev_holdout"
@@ -74,7 +74,8 @@ def write_eval(path, dataset, rewards, *, parse_errors=0, adapted=True, taskset_
         ok = bool(reward)
         axes = None if reward is None else VerificationAxes(ok, ok, ok, ok, ok)
         rec = EpisodeRecord(
-            task_id=task_id, domain_id=domain, bucket=bucket, policy=PolicySpec("qwen", "local-qwen", hashlib.sha256(b"").hexdigest(), 12),
+            task_id=task_id, domain_id=domain, bucket=bucket,
+            policy=PolicySpec("qwen", "local-qwen", hashlib.sha256(b"").hexdigest(), 12),
             system_prompt="", instruction="", reset_observation={}, tool_specs=(), turns=(), final_text=None, axes=axes,
             disposition="abstain" if reward is None else "verified_success" if reward else "verified_failure",
             reward=None if reward is None else float(reward), defect_owner="infrastructure" if reward is None else None,
@@ -86,7 +87,7 @@ def write_eval(path, dataset, rewards, *, parse_errors=0, adapted=True, taskset_
         split=split, taskset_kind="clinic_ops_frozen" if is_clinic else "task_dataset",
         taskset_digest=taskset_digest,
         environments={domain: RunEnvironment(ENV_DIGEST, SEED_DIGEST, "sealed_ood_eval" if is_clinic else "train_eval")},
-        adapter=str(path) if adapted else None, adapter_sha256="f" * 64 if adapted else None,
+        adapter=str(path) if adapted else None, adapter_sha256=adapter_sha if adapted else None,
     )
     write_run_bundle(path, meta, trials)
 
@@ -112,32 +113,76 @@ def evidence(tmp_path):
     write_eval(results / "eval_base_clinic_ops", "clinic", (0, 0, 0, 0, 0, 0, None, 0), adapted=False)
     write_eval(results / "eval_r0_clinic_ops", "clinic", R0)
     write_eval(results / "eval_r0_dev", "dev", R0, taskset_digest=dev_ds.digest)
-    write_json(results / "r0_train_metadata.json", {"global_step": 30, "peak_vram_mb": 10262.5})
+    write_checkpoint_toml(
+        results / "ckpt_r0",
+        CheckpointMeta(
+            method="sft", lora_mode="fresh_sft", base_model="qwen", special_tokens_frozen=False,
+            adapter_sha256=ADAPTER_SHA, global_step=30, max_steps=30, peak_vram_allocated_mb=10262.5,
+        ),
+    )
     for label, rewards in R1.items():
-        write_json(r1 / f"ckpt_{label}/train_metadata.json", {"global_step": 2, "peak_vram_mb": 10000})
+        write_checkpoint_toml(
+            r1 / f"ckpt_{label}",
+            CheckpointMeta(
+                method="sft", lora_mode="continue_sft", base_model="qwen", start_adapter=str(results / "ckpt_r0"),
+                adapter_sha256=ADAPTER_SHA, special_tokens_frozen=False, global_step=2, max_steps=2,
+                peak_vram_allocated_mb=10000.0,
+            ),
+        )
         write_eval(r1 / f"eval_{label}_clinic", "clinic", rewards, parse_errors=2 if label == "targeted_s1" else 0)
         write_eval(r1 / f"eval_{label}_dev", "dev", rewards, parse_errors=2 if label == "targeted_s1" else 0, taskset_digest=dev_ds.digest)
-    write_json(r1 / "rsi_manifest.json", {
+    manifest_path = r1 / "rsi_manifest.json"
+    manifest_path.parent.mkdir(parents=True, exist_ok=True)
+    manifest_path.write_text(json.dumps({
         "train_seeds": [0, 1, 2],
         "budget_match": {"matched": True, "generation_relative_gap": 0.004, "loss_relative_gap": 0.007},
         "replay_mix_loss_tokens": {arm: {"fresh": 600, "normal_replay": 200, "boundary_replay": 200}
                                    for arm in ("targeted", "random")},
         "matched_budget_claim_eligible": False,
-    })
-    return results, r1, tasks_dir
+    }), encoding="utf-8")
+    return results, r1, tasks_dir, manifest_path
 
 
-def summary_args(evidence):
-    results, r1, tasks = evidence
-    return ["--results-dir", str(results), "--r1-dir", str(r1), "--dev-tasks", str(tasks)]
+def scorecard_args(evidence, *, allow_pending=True):
+    results, r1, tasks, manifest = evidence
+    args = [
+        "--arm", f"clinic_ops:base={results / 'eval_base_clinic_ops'}",
+        "--arm", f"clinic_ops:r0={results / 'eval_r0_clinic_ops'}",
+        "--arm", f"dev_holdout:r0={results / 'eval_r0_dev'}",
+        "--ckpt", f"r0={results / 'ckpt_r0'}",
+        "--compare", "clinic_ops:r0:base",
+        "--taskset", f"dev_holdout={tasks}",
+        "--rsi-manifest", str(manifest),
+        "--group", "clinic_ops:targeted=targeted_s0,targeted_s1,targeted_s2",
+        "--group", "clinic_ops:random=random_s0,random_s1,random_s2",
+        "--group", "dev_holdout:targeted=targeted_s0,targeted_s1,targeted_s2",
+        "--group", "dev_holdout:random=random_s0,random_s1,random_s2",
+    ]
+    for seed in (0, 1, 2):
+        for arm in ("targeted", "random"):
+            label = f"{arm}_s{seed}"
+            args.extend([
+                "--arm", f"clinic_ops:{label}={r1 / f'eval_{label}_clinic'}",
+                "--arm", f"dev_holdout:{label}={r1 / f'eval_{label}_dev'}",
+                "--compare", f"clinic_ops:{label}:r0",
+                "--compare", f"dev_holdout:{label}:r0",
+            ])
+            if (r1 / f"ckpt_{label}" / "checkpoint.toml").is_file():
+                args.extend(["--ckpt", f"{label}={r1 / f'ckpt_{label}'}"])
+        args.extend([
+            "--compare", f"clinic_ops:targeted_s{seed}:random_s{seed}",
+            "--compare", f"dev_holdout:targeted_s{seed}:random_s{seed}",
+        ])
+    if allow_pending:
+        args.append("--allow-pending")
+    return args
 
 
 def test_scorecard_pairs_families_and_preserves_budget_evidence(evidence, tmp_path):
-    from scripts.summarize_gpu_results import main
-
     json_out, md_out = tmp_path / "reports/card.json", tmp_path / "reports/card.md"
-    assert main([*summary_args(evidence), "--json-out", str(json_out), "--md-out", str(md_out)]) == 0
+    assert scorecard_main([*scorecard_args(evidence), "--json-out", str(json_out), "--md-out", str(md_out)]) == 0
     report = json.loads(json_out.read_text())
+    assert report["schema_version"] == "foundry-scorecard/1"
     clinic, dev = (report["datasets"][name] for name in ("clinic_ops", "dev_holdout"))
     assert set(clinic["runs"]) - set(dev["runs"]) == {"base"}
     for dataset in (clinic, dev):
@@ -158,8 +203,8 @@ def test_scorecard_pairs_families_and_preserves_budget_evidence(evidence, tmp_pa
         assert dataset["runs"]["targeted_s2"]["status"] == "pending"
         assert dataset["runs"]["targeted_s1"]["overall"]["abstain"] == 1
         assert dataset["runs"]["targeted_s1"]["by_bucket"]["normal"]["tool_parse_errors"] == 2
-        targeted = dataset["r1_mean_sd"]["targeted"]
-        assert targeted["completed_seeds"] == [0, 1]
+        targeted = dataset["groups"]["targeted"]
+        assert targeted["completed_arms"] == ["targeted_s0", "targeted_s1"]
         assert targeted["overall"]["pass_at_1"]["mean"] == pytest.approx((3 / 8 + 6 / 7) / 2)
         assert targeted["overall"]["pass_at_1"]["sd"] == pytest.approx((6 / 7 - 3 / 8) / math.sqrt(2))
         assert targeted["by_bucket"]["normal"]["abstain"]["mean"] == 0.5
@@ -176,19 +221,25 @@ def test_scorecard_pairs_families_and_preserves_budget_evidence(evidence, tmp_pa
         assert value in markdown
 
 
-def test_scorecard_rejects_present_adapter_metadata_without_sha256(evidence, capsys):
-    from scripts.summarize_gpu_results import main
-
-    results, _, _ = evidence
+def test_scorecard_rejects_bad_adapter_sha_and_missing_required_run(evidence, capsys):
+    results, _, _, _ = evidence
     run_dir = results / "eval_r0_dev"
-    write_eval(run_dir, "dev", R0, adapted=False)
-    with pytest.raises(SystemExit) as error:
-        main(summary_args(evidence))
-    assert error.value.code == 1
-    assert "eval_r0_dev/run.toml" in capsys.readouterr().err
+    run_toml = run_dir / "run.toml"
+    stripped = "\n".join(
+        ln for ln in run_toml.read_text(encoding="utf-8").splitlines() if not ln.startswith("adapter_sha256")
+    ) + "\n"
+    run_toml.write_text(stripped, encoding="utf-8")
+    # Re-seal MANIFEST.sha256 so run_bundle loads cleanly and scorecard catches missing adapter_sha256!
+    from foundry_v2.run_bundle import write_sha256_manifest
 
-    (run_dir / "run.toml").unlink()
+    write_sha256_manifest(run_dir, ("run.toml", "trials.jsonl"))
+    with pytest.raises(SystemExit) as error:
+        scorecard_main(["--arm", f"dev_holdout:r0={run_dir}"])
+    assert error.value.code == 1
+    assert "adapter_sha256" in capsys.readouterr().err
+
+    run_toml.unlink()
     with pytest.raises(SystemExit) as missing_error:
-        main(summary_args(evidence))
+        scorecard_main(["--arm", f"dev_holdout:r0={run_dir}"])
     assert missing_error.value.code == 1
     assert "run.toml" in capsys.readouterr().err

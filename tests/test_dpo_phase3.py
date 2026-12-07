@@ -12,16 +12,14 @@ import pytest
 
 from foundry_v2.rsi.dataset import episode_to_chat_messages
 from foundry_v2.rsi.dpo import (
-    _load_anchor_sft,
     build_contrastive_dpo_pairs,
-    configure_token_grads,
-    dpo_pair_loss,
     encode_post_prefix_chat,
     first_divergence_index,
     manifest_identity,
-    masked_sequence_logp,
     trim_rejected_after_divergence,
 )
+from foundry_v2.train.dpo import dpo_pair_loss, masked_sequence_logp
+from foundry_v2.train.qlora import configure_lora_for_mode, load_anchor_sft
 
 
 class _StubTokenizer:
@@ -297,11 +295,11 @@ def test_over_refusal_cap_token_freeze_and_anchor_sft(tmp_path: Path) -> None:
         def parameters(self) -> list[_FakeParam]:
             return [p for _, p in self._named]
 
-    pos_groups = configure_token_grads(_FakeModel(), 3e-5, 5e-4)
+    pos_groups = configure_lora_for_mode(_FakeModel(), "fresh_sft", learning_rate=3e-5, token_lr=5e-4)
     assert len(pos_groups) == 2 and pos_groups[1]["lr"] == 5e-4
 
     frozen_model = _FakeModel()
-    frozen_groups = configure_token_grads(frozen_model, 3e-5, 0.0)
+    frozen_groups = configure_lora_for_mode(frozen_model, "dpo", learning_rate=3e-5)
     assert len(frozen_groups) == 1
     assert frozen_model._named[1][1].requires_grad is False
     assert frozen_groups[0]["params"] == [frozen_model._named[0][1]]
@@ -312,11 +310,11 @@ def test_over_refusal_cap_token_freeze_and_anchor_sft(tmp_path: Path) -> None:
         "messages": episode_to_chat_messages(norm_good), "tools": [],
     }
     anchor_path.write_text(json.dumps(anchor_row) + "\n", encoding="utf-8")
-    loaded = _load_anchor_sft(anchor_path, tok, 4608)
+    loaded = load_anchor_sft(anchor_path, tok, 4608)
     assert len(loaded) == 1 and any(x != -100 for x in loaded[0]["lbl"])
 
     for bad_row in (anchor_row | {"domain_id": "clinic_ops"}, anchor_row | {"split": "dev_holdout"}):
         bad_path = tmp_path / "bad_anchor.jsonl"
         bad_path.write_text(json.dumps(bad_row) + "\n", encoding="utf-8")
-        with pytest.raises(ValueError, match="sealed domain or non-train split"):
-            _load_anchor_sft(bad_path, tok, 4608)
+        with pytest.raises(ValueError, match="sealed OOD domain|split='train'"):
+            load_anchor_sft(bad_path, tok, 4608)

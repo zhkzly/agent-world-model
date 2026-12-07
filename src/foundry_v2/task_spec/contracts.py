@@ -6,7 +6,7 @@ import hashlib
 import random
 import re
 import typing
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import asdict, dataclass, field, is_dataclass
 from functools import cache
 from pathlib import Path
@@ -131,8 +131,7 @@ class CandidateTrusted:
     def fault_rules(self) -> tuple[FaultRule, ...]:
         return self.fault_schedule
 
-class PublicEnvironmentFactory(Protocol):
-    def __call__(self, work_label: str) -> types.Environment: ...
+type PublicEnvironmentFactory = Callable[[str], types.Environment]
 
 class CandidateSource(Protocol):
     def generate(self, request: SynthesisRequest, public_env_factory: PublicEnvironmentFactory,

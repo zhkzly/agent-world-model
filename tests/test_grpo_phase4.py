@@ -10,17 +10,15 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
-from experiments.grpo_rlvr import (
-    BatchedPromptCoordinator,
+
+from foundry_v2.train.grpo import (
     build_round_schedule,
     dr_grpo_advantages,
-    enforce_grpo_adapter_grads,
-    ensure_nofile_limit,
     grpo_token_loss,
     is_mixed_group,
-    make_hf_batch_generator,
-    masked_token_logps,
 )
+from foundry_v2.train.qlora import configure_lora_for_mode, ensure_nofile_limit, masked_token_logps
+from foundry_v2.train.rollout import BatchedPromptCoordinator, make_hf_batch_generator
 
 
 def _task(tid: str, bucket: str, *, fam: str | None = None, domain: str = "order_ops_v3", split: str = "train") -> dict[str, Any]:
@@ -194,7 +192,7 @@ def test_grpo_loss_masked_logps_and_adapter_grad_freeze() -> None:
     loss_clip.backward()
     assert pi_clip.grad is not None and torch.allclose(pi_clip.grad, torch.zeros_like(pi_clip), atol=1e-7)
 
-    # 3. Verify enforce_grpo_adapter_grads freezes trainable_tokens_delta and .ref.
+    # 3. Verify configure_lora_for_mode(..., 'grpo') freezes trainable_tokens_delta and .ref.
     class _FakeNamedModel:
         def __init__(self) -> None:
             self._named = [
@@ -211,7 +209,7 @@ def test_grpo_loss_masked_logps_and_adapter_grad_freeze() -> None:
             return [p for _, p in self._named]
 
     fake = _FakeNamedModel()
-    kept = enforce_grpo_adapter_grads(fake)
+    kept = configure_lora_for_mode(fake, "grpo", learning_rate=2e-5)[0]["params"]
     assert len(kept) == 1 and kept[0] is fake._named[0][1]
     assert fake._named[1][1].requires_grad is False
     assert fake._named[2][1].requires_grad is False

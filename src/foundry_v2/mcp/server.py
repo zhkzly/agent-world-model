@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from typing import Any, TextIO
 
-from foundry_v2.runner import _strip_examples
+from foundry_v2.runner import strip_schema_examples
 from foundry_v2.types import EnvironmentRuntimeError, ValidatedEnvironment, canonical_json_bytes, parse_json
 
 _CONTROL_TOOLS = frozenset({"reset", "snapshot", "diff", "faults", "reward"})
@@ -26,7 +26,7 @@ def _dispatch(env: ValidatedEnvironment, request: dict[str, Any]) -> dict[str, A
     if method == "tools/list":
         return {"result": {"tools": [
             {"name": tool["name"], "description": tool["description"],
-             "inputSchema": _strip_examples(tool["input_schema"])}
+             "inputSchema": strip_schema_examples(tool["input_schema"])}
             for tool in env.tools() if tool["name"] not in _CONTROL_TOOLS
         ]}}
     if method != "tools/call":

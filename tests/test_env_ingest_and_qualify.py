@@ -10,9 +10,9 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
-from scripts.eval_clinic import verify_freeze_manifest
 
 from foundry_v2.env_gen import CodeGenResponse, FakeBackend, GroundingError, ingest_documents, verify_grounding
+from foundry_v2.env_gen.clinic_adapter import verify_clinic_freeze as verify_freeze_manifest
 from foundry_v2.env_gen.loader import load_env_package, write_env_manifest, write_env_toml
 from foundry_v2.env_gen.qualify import QualificationError, qualify_stage1, qualify_stage2
 from foundry_v2.spec_pack import EntitySpec, PolicyClause, SpecPack, ToolContract, load_spec_pack, save_spec_pack

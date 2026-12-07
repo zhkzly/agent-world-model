@@ -1,4 +1,6 @@
-"""Verified transcripts, Qwen chat rendering, and family-preserving SFT and DPO exports."""
+"""Verified transcripts, Qwen chat rendering, and family-preserving SFT export."""
+
+from __future__ import annotations
 
 import json
 import random
@@ -21,13 +23,17 @@ from foundry_v2.rsi.diagnose import (
     task_index,
 )
 from foundry_v2.runner import chat_tools
-from foundry_v2.types import canonical_json_bytes
 
 QWEN_MODEL = "Qwen/Qwen2.5-Coder-3B-Instruct"
+MAX_SEQUENCE = 4096
+MICRO_BATCH = 1
+GRAD_ACCUM = 8
 type SFTGroup = list[Row]
+
 
 def episode_to_chat_messages(episode: Row) -> list[Row]:
     return episode_to_messages(episode)
+
 
 def prepare_chat_messages(messages: list[Row]) -> list[Row]:
     """Convert wire-format arguments to objects for the Qwen chat template."""
@@ -35,45 +41,72 @@ def prepare_chat_messages(messages: list[Row]) -> list[Row]:
         call | {"function": call["function"] | {"arguments": json.loads(call["function"]["arguments"])}}
         for call in msg["tool_calls"]]} if "tool_calls" in msg else msg for msg in messages]
 
-def encode_chat(messages: list[Row], tools: list[Row], tokenizer: Any) -> tuple[list[int], list[int]]:
-    """Tokenize one full chat and supervise only assistant content, calls, and turn ends."""
-    messages = prepare_chat_messages(messages)
+
+def encode_chat(
+    messages: list[Row],
+    tools: list[Row],
+    tokenizer: Any,
+    *,
+    start_idx: int = 0,
+) -> tuple[list[int], list[int]]:
+    """Tokenize one full chat and supervise only assistant turns at index >= start_idx."""
+    prepared = prepare_chat_messages(messages)
+
     def encode(end: int, generation: bool = False) -> list[int]:
-        return cast(list[int], tokenizer.apply_chat_template(messages[:end], tools=tools or None,
-                                  tokenize=True, add_generation_prompt=generation, return_dict=False))
-    ids = encode(len(messages))
+        return cast(list[int], tokenizer.apply_chat_template(
+            prepared[:end], tools=tools or None, tokenize=True,
+            add_generation_prompt=generation, return_dict=False,
+        ))
+
+    ids = encode(len(prepared))
     labels = [-100] * len(ids)
-    for i, message in enumerate(messages):
-        if message["role"] == "assistant":
+    eos = tokenizer.eos_token_id
+    for i, message in enumerate(prepared):
+        if i >= start_idx and message["role"] == "assistant":
             prefix_ids, after_ids = encode(i, True), encode(i + 1)
             # The header newline can merge with a leading newline in assistant content.
             start = next((j for j, (a, b) in enumerate(zip(prefix_ids, after_ids, strict=False)) if a != b),
                          len(prefix_ids))
-            eos = tokenizer.eos_token_id
             end = len(after_ids) - (after_ids[-1:] != [eos])
             if start < len(prefix_ids) - 1 or end <= start or after_ids[end - 1] != eos or ids[:end] != after_ids[:end]:
                 raise ValueError("chat template does not preserve assistant boundaries")
             labels[start:end] = ids[start:end]
     return ids, labels
 
+
 def _estimate(text: str) -> int:
     return max(len(text.split()), (len(text.encode()) + 3) // 4)
 
-def _lengths(messages: list[Row], tools: list[Row], counter: Any) -> tuple[int, int]:
+
+def estimate_chat_lengths(
+    messages: list[Row],
+    tools: list[Row],
+    counter: Any = None,
+    *,
+    start_idx: int = 0,
+) -> tuple[int, int]:
+    """Return (total_tokens, supervised_assistant_tokens) starting at message index start_idx."""
     if hasattr(counter, "apply_chat_template"):
-        ids, labels = encode_chat(messages, tools, counter)
+        ids, labels = encode_chat(messages, tools, counter, start_idx=start_idx)
         return len(ids), sum(label != -100 for label in labels)
     count: Callable[[str], int] = counter or _estimate
     blocks = []
     for msg in messages:
-        body = msg["content"] + (json.dumps(msg["tool_calls"], ensure_ascii=False) if "tool_calls" in msg else "")
+        body = (msg.get("content") or "") + (
+            json.dumps(msg["tool_calls"], ensure_ascii=False) if "tool_calls" in msg else ""
+        )
         blocks.append((f"<|im_start|>{msg['role']}\n", body + "<|im_end|>\n"))
     rendered = "".join(header + body for header, body in blocks) + json.dumps(tools, ensure_ascii=False)
-    return count(rendered), sum(count(body) for msg, (_, body) in zip(messages, blocks, strict=True)
-                                if msg["role"] == "assistant")
+    loss = sum(
+        count(body)
+        for idx, (msg, (_, body)) in enumerate(zip(messages, blocks, strict=True))
+        if idx >= start_idx and msg["role"] == "assistant"
+    )
+    return count(rendered), loss
+
 
 def prepare_sft(episodes: EpisodeStream, tasks_by_id: TaskManifest, *, allowed_domains: Iterable[str],
-                allowed_split: str = "train", max_seq_tokens: int = 4096,
+                allowed_split: str = "train", max_seq_tokens: int = MAX_SEQUENCE,
                 token_counter: Any = None) -> tuple[list[SFTGroup], int]:
     allowed, tasks = tuple(allowed_domains), task_index(tasks_by_id)
     check_domains((), allowed)
@@ -89,7 +122,7 @@ def prepare_sft(episodes: EpisodeStream, tasks_by_id: TaskManifest, *, allowed_d
             raise ValueError(f"{key} requires a unique, verified success with no tool parse errors for SFT")
         seen.add(key)
         messages, tools = episode_to_chat_messages(episode), chat_tools(episode.get("tool_specs", ()))
-        total, loss = _lengths(messages, tools, token_counter)
+        total, loss = estimate_chat_lengths(messages, tools, token_counter)
         family = task.get("scenario_family", key[1])
         families[key[0], family].append(dict(domain_id=key[0], task_id=key[1], scenario_family=family, split=allowed_split,
             bucket=task["bucket"], mechanism_tag=task.get("mechanism_tag", task["bucket"]),
@@ -108,8 +141,10 @@ def prepare_sft(episodes: EpisodeStream, tasks_by_id: TaskManifest, *, allowed_d
             eligible.append(group)
     return eligible, dropped
 
+
 def loss_tokens(rows: Iterable[Row]) -> int:
     return sum(row["assistant_loss_tokens"] for row in rows)
+
 
 def _nearest(groups: list[SFTGroup], target: int) -> list[SFTGroup]:
     """Use a bitset of reachable token sums to keep each family atomic."""
@@ -132,6 +167,7 @@ def _nearest(groups: list[SFTGroup], target: int) -> list[SFTGroup]:
             left -= weights[i]
     return selected[::-1]
 
+
 def select_sft_groups(groups: list[SFTGroup], target: int, rng_seed: int, *, tolerance: float = 0.02) -> list[SFTGroup]:
     strata: dict[tuple[str, str], list[SFTGroup]] = defaultdict(list)
     ordered = sorted(groups, key=lambda g: (g[0]["domain_id"], g[0]["scenario_family"]))
@@ -147,11 +183,13 @@ def select_sft_groups(groups: list[SFTGroup], target: int, rng_seed: int, *, tol
         return _nearest(ordered, target)
     return chosen
 
+
 def _write_jsonl(out_path: Path, rows: Iterable[Row]) -> None:
     out_path.parent.mkdir(parents=True, exist_ok=True)
     with out_path.open("w", encoding="utf-8") as stream:
         for row in rows:
             stream.write(json.dumps(row, ensure_ascii=False) + "\n")
+
 
 def write_sft(groups: list[SFTGroup], out_path: Path, replay: set[str], dropped: int) -> Row:
     rows = [row for group in groups for row in group]
@@ -160,9 +198,10 @@ def write_sft(groups: list[SFTGroup], out_path: Path, replay: set[str], dropped:
     return dict(count=len(rows), total_tokens=sum(r["total_tokens"] for r in rows), assistant_loss_tokens=loss_tokens(rows),
                 dropped_overlength=dropped, dropped_abstain=0, replay_count=replay_count, fresh_count=len(rows) - replay_count)
 
+
 def export_verified_sft(
     episodes: EpisodeStream, tasks_by_id: TaskManifest, *, out_path: Path, allowed_domains: Iterable[str],
-    allowed_split: str = "train", max_seq_tokens: int = 4096, token_counter: Any = None,
+    allowed_split: str = "train", max_seq_tokens: int = MAX_SEQUENCE, token_counter: Any = None,
     replay_task_ids: Iterable[str] = (), target_loss_tokens: int | None = None, rng_seed: int = 0,
 ) -> Row:
     """Export wire chats using a Hugging Face tokenizer or a callable that counts text tokens."""
@@ -178,35 +217,3 @@ def export_verified_sft(
         budget = target_loss_tokens - loss_tokens(row for group in fixed for row in group)
         groups = fixed + select_sft_groups(fresh, budget, rng_seed)
     return write_sft(groups, out_path, replay, dropped)
-
-def export_contrastive_dpo(success_episodes: EpisodeStream, failure_episodes: EpisodeStream, tasks_by_id: TaskManifest,
-                           *, out_path: Path, allowed_domains: Iterable[str]) -> Row:
-    tasks, allowed = task_index(tasks_by_id), tuple(allowed_domains)
-    check_domains((), allowed)
-    def eligible(episodes: EpisodeStream, disposition: str, reward: float) -> Iterable[tuple[tuple[Any, ...], Row]]:
-        for record in iter_episodes(episodes):
-            ep = episode_view(record)
-            key, task = require_task(ep, tasks, allowed, "train")
-            if ep["disposition"] != disposition or ep["reward"] != reward or ep["tool_parse_errors"] != 0:
-                continue
-            reset, observation = task["reset_start"], ep["reset_observation"]
-            expected = dict(reset_start=reset, fault_rules=task["fault_rules"])
-            if "reset_observation" in task:
-                expected["reset_observation"] = task["reset_observation"]
-            if any(name in ep and json.dumps(ep[name], sort_keys=True) != json.dumps(value, sort_keys=True)
-                   for name, value in expected.items()):
-                continue
-            if reset and "clock_utc" in reset and (not isinstance(observation, dict)
-                    or observation.get("clock_utc") != reset["clock_utc"]):
-                continue
-            yield (*key, canonical_json_bytes(observation), ep["system_prompt"], ep["instruction"]), ep
-    chosen = dict(eligible(success_episodes, "verified_success", 1.0))
-    pairs = []
-    for identity, ep in eligible(failure_episodes, "verified_failure", 0.0):
-        if (success := chosen.get(identity)) is None or ep.get("tool_specs") != success.get("tool_specs"):
-            continue
-        good, bad = episode_to_chat_messages(success), episode_to_chat_messages(ep)
-        pairs.append(dict(domain_id=identity[0], task_id=identity[1], prompt=good[:2],
-                          chosen=good[2:], rejected=bad[2:], tools=chat_tools(ep.get("tool_specs", ()))))
-    _write_jsonl(out_path, pairs)
-    return {"count": len(pairs)}

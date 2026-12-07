@@ -16,8 +16,8 @@ from benchmarks.clinic_ops.service import (
     seed_clinic_db,
 )
 from benchmarks.clinic_ops.suite import build_clinic_suite
-from scripts.eval_clinic import verify_freeze_manifest
 
+from foundry_v2.env_gen.clinic_adapter import verify_clinic_freeze as verify_freeze_manifest
 from foundry_v2.episodes import TurnCall
 from foundry_v2.runner import DriverCall, DriverDecision, ScriptedDriver, run_episode, summarize_episodes
 from foundry_v2.verifier import TaskSpec

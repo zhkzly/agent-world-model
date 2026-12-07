@@ -11,7 +11,6 @@ from pathlib import Path
 
 import pytest
 from scripts.check_architecture import STMT_LIMITS, _violations, audit
-from scripts.eval_local_qwen import _generated_episodes
 
 from foundry_v2.env_gen.loader import episode_workspace, load_env_package
 from foundry_v2.env_gen.mechanism_graph import (
@@ -48,6 +47,7 @@ from foundry_v2.task_gen.topology import (
 from foundry_v2.task_spec import SynthesisRequest, compile_blueprint, load_task_dataset, screen_task
 from foundry_v2.task_spec.contracts import CallStep, CandidateFamily, CandidateTrusted, read_artifacts
 from foundry_v2.task_spec.replay import leaked_internal_ids, missing_provenance, run_witness, seed_id_values
+from foundry_v2.train.rollout import generated_episodes
 from foundry_v2.types import canonical_json_bytes, success_observation
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -113,7 +113,7 @@ def test_verified_public_families_and_exact_boundaries(discoveries, name, tmp_pa
             bp = tasks[member.member_id]
             assert not leaked_internal_ids(bp.instruction, loaded.seed_db, loaded.primary_keys)
             assert not any(len(v) >= 4 and v.casefold() in bp.instruction.casefold() for v in seed_ids)
-            episode, = _generated_episodes([bp], {name: loaded}, witness_driver(member, bp), tmp_path)
+            episode, = generated_episodes([bp], {name: loaded}, witness_driver(member, bp), tmp_path)
             assert episode.system_prompt == build_system_prompt(loaded.spec_pack.policy_text(member.reset_clock_utc))
             assert event_time(member.reset_clock_utc) >= event_time(member.metadata["chronology_floor_utc"])
             assert episode.disposition == "verified_success" and episode.reward == 1
@@ -451,8 +451,8 @@ def test_prepared_warehouse_reservation_reads_are_interchangeable(discoveries, t
         ledger = []
         out.mkdir()
         with monkeypatch.context() as patch:
-            patch.setattr("scripts.eval_local_qwen.run_witness", partial(run_witness, ledger=ledger))
-            episode, = _generated_episodes([task], {WAREHOUSE: loaded}, ScriptedDriver(steps, max_turns=len(steps)), out)
+            patch.setattr("foundry_v2.train.rollout.run_witness", partial(run_witness, ledger=ledger))
+            episode, = generated_episodes([task], {WAREHOUSE: loaded}, ScriptedDriver(steps, max_turns=len(steps)), out)
         assert episode.axes.passed and episode.reward == 1
         assert not missing_provenance(episode, loaded.write_tools, seed_ids=seed_ids)
         final = out / "0.db"
@@ -502,7 +502,7 @@ def test_all_interchangeable_published_adjacent_reads_preserve_topology(discover
         if any(len(group.calls) != 1 for group in groups):
             continue
         faults = trusted[task.task_id].fault_schedule
-        episode, = _generated_episodes([task], {name: loaded}, witness_driver(member, task), tmp_path)
+        episode, = generated_episodes([task], {name: loaded}, witness_driver(member, task), tmp_path)
         original = capture(loaded, groups, member.reset_clock_utc, faults)
         guards = ("time_edge" if member.changed_variable == CLOCK else "scalar_edge",) if member.changed_variable else ()
         trace = Execution(original.ledger, original.sql, original.files, guards)
@@ -523,7 +523,7 @@ def test_all_interchangeable_published_adjacent_reads_preserve_topology(discover
             ):
                 continue
             changed = replace(member, turn_groups=swapped)
-            replayed, = _generated_episodes([task], {name: loaded}, witness_driver(changed, task), tmp_path)
+            replayed, = generated_episodes([task], {name: loaded}, witness_driver(changed, task), tmp_path)
             if not replayed.axes.passed or not closed(replayed):
                 continue
             checked += 1

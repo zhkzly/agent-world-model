@@ -9,16 +9,17 @@ from pathlib import Path
 
 RUNTIME = frozenset({"types", "spec_pack", "snapshot", "proxy", "episodes", "run_bundle", "verifier", "runner", "mcp"})
 DRIVERS = frozenset({"openai_driver"})
-LAYERS = ("runtime", "env_gen", "drivers", "task_spec", "task_gen", "rsi", "entrypoints")
+LAYERS = ("runtime", "env_gen", "drivers", "task_spec", "task_gen", "rsi", "train", "entrypoints")
 STMT_LIMITS = {
     "trust_core": 4000,
     "env_gen": 2800,
     "drivers": 200,
     "task_gen_discovery": 2200,
     "task_gen_live": 650,
-    "rsi": 1300,
-    "entrypoints": 250,
-    "scripts": 2000,
+    "rsi": 2800,
+    "train": 2200,
+    "entrypoints": 450,
+    "scripts": 600,
 }
 MAX_FN_STMTS = 120
 FN_STMT_ALLOWLIST: dict[tuple[str, str], int] = {}
@@ -32,12 +33,13 @@ PROVIDER_FREE_ENV_GEN = frozenset({
     Path("env_gen/discovery.py"),
 })
 UPWARD = {
-    "runtime": {"env_gen", "openai_driver", "task_spec", "task_gen", "rsi", "cli"},
-    "env_gen": {"openai_driver", "task_spec", "task_gen", "rsi", "cli"},
-    "drivers": {"task_spec", "task_gen", "rsi", "cli"},
-    "task_spec": {"openai_driver", "task_gen", "rsi", "cli"},
-    "task_gen": {"rsi", "cli"},
-    "rsi": {"cli"},
+    "runtime": {"env_gen", "openai_driver", "task_spec", "task_gen", "rsi", "train", "cli"},
+    "env_gen": {"openai_driver", "task_spec", "task_gen", "rsi", "train", "cli"},
+    "drivers": {"task_spec", "task_gen", "rsi", "train", "cli"},
+    "task_spec": {"openai_driver", "task_gen", "rsi", "train", "cli"},
+    "task_gen": {"rsi", "train", "cli"},
+    "rsi": {"train", "cli"},
+    "train": {"cli"},
 }
 LLM_CLIENTS = {
     "anthropic", "cohere", "google.genai", "google.generativeai", "langchain", "langchain_openai",
@@ -184,8 +186,6 @@ def _pipeline_imports(tree: ast.Module) -> dict[ast.AST, set[str]]:
 def _violations(path: Path, source: bytes, layer: str, *, tree: ast.Module | None = None) -> Iterator[str]:
     parsed = tree if tree is not None else ast.parse(source, filename=path.as_posix())
     package = ".".join(("foundry_v2", *path.parts[:-1]))
-    cli_scripts = {node for block in parsed.body if path == Path("cli.py") and isinstance(block, ast.FunctionDef)
-                   and block.name == "main" for node in ast.walk(block)}
     provider_free = (layer in {"runtime", "task_spec"} or path in PROVIDER_FREE_ENV_GEN
                      or (layer == "task_gen" and path != LIVE_PATH))
     pipeline_imports = _pipeline_imports(parsed) if path == Path("task_gen/pipeline.py") else {}
@@ -196,7 +196,7 @@ def _violations(path: Path, source: bytes, layer: str, *, tree: ast.Module | Non
             continue
         root, _, submodule = target.partition(".")
         subsystem = submodule.split(".", 1)[0] if root == "foundry_v2" else ""
-        if ((root == "scripts" or subsystem == "scripts") and node not in cli_scripts
+        if (root == "scripts" or subsystem == "scripts"
                 or subsystem in UPWARD.get(layer, ())
                 or layer == "task_spec" and subsystem == "env_gen" and not _is_loader_import(node, target, package)
                 or provider_free and _provider(target) and target not in pipeline_imports.get(node, ())):

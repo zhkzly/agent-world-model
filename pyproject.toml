@@ -24,7 +24,7 @@ dev = [
 ]
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/foundry_v2", "scripts", "benchmarks"]
+packages = ["src/foundry_v2"]
 
 [tool.ruff]
 line-length = 120
