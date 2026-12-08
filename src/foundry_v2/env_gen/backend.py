@@ -72,7 +72,7 @@ def unwrap_fence(content: str, language: str) -> str:
 
 class OpenAIJSONBackend:
     def __init__(
-        self, model: str = DEFAULT_MODEL, *, base_url: str | None = None, api_key: str | None = None, timeout: float = 60.0,
+        self, model: str = DEFAULT_MODEL, *, base_url: str | None = None, api_key: str | None = None, timeout: float = 240.0,
     ) -> None:
         from openai import OpenAI
 

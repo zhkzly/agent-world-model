@@ -8,12 +8,13 @@ import re
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import closing
 from pathlib import Path
+from shutil import rmtree
 from tempfile import TemporaryDirectory
 from typing import Any, Literal, cast
 
 from foundry_v2.env_gen import qualify
 from foundry_v2.env_gen.backend import CodeGenBackend, CodeGenResponse, CodexBuilderBackend, Usage, unwrap_fence
-from foundry_v2.env_gen.ingest import PROMPTS, ingest_documents
+from foundry_v2.env_gen.ingest import PROMPTS, complete_spec_shell, ingest_documents, shell_gaps
 from foundry_v2.env_gen.loader import write_env_manifest, write_env_toml
 from foundry_v2.env_gen.qualify import TEST_FILE, FrozenTestError, QualificationError
 from foundry_v2.snapshot import diff_sqlite, diff_workspace, ident, open_readonly_sqlite
@@ -98,16 +99,19 @@ class BuildSession:
         response = self.complete_code(system, user)
         content = unwrap_fence(response.content, "python|py")
         if not content.strip():
-            raise ValueError("backend returned empty Python source")
+            raise QualificationError("backend returned empty Python source")
         return content
 
     def files(self, system: str, user: str, *, initial: bool, allowed: tuple[str, ...] = _SEED_FILES) -> None:
         response = self.complete_json(system, user)
-        files = json.loads(unwrap_fence(response.content, "json"))
+        try:
+            files = json.loads(unwrap_fence(response.content, "json"))
+        except json.JSONDecodeError as exc:
+            raise QualificationError(f"backend returned invalid JSON: {exc}") from exc
         if (not isinstance(files, dict) or not files or set(files) - set(allowed)
                 or (initial and set(files) != set(allowed))
                 or any(not isinstance(code, str) or not code.strip() for code in files.values())):
-            raise ValueError(f"expected nonempty source strings keyed by {allowed}")
+            raise QualificationError(f"expected nonempty source strings keyed by {allowed}")
         for name, content in files.items():
             self.write(name, content)
 
@@ -159,7 +163,12 @@ class BuildSession:
                     raise
                 result["repair_rounds"] += 1
                 self.report["repair_rounds"] += 1
-                repair(str(exc))
+                try:
+                    repair(str(exc))
+                except FrozenTestError:
+                    raise
+                except (QualificationError, ValueError, json.JSONDecodeError) as repair_exc:
+                    result["errors"].append(f"repair format error: {repair_exc}")
             else:
                 return
 
@@ -232,7 +241,7 @@ def discovery_checks(session: BuildSession, spec: SpecPack) -> tuple[tuple[str, 
     )
 
 
-def build_with_api(session: BuildSession, spec: SpecPack) -> None:
+def _build_api_pre_stage3(session: BuildSession, spec: SpecPack) -> None:
     workspace = qualify.is_two_plane_spec(spec)
     session.stage = "stage1"
     seed_prompt = (
@@ -273,9 +282,13 @@ def build_with_api(session: BuildSession, spec: SpecPack) -> None:
     for session.stage, check in discovery:
         session.gate(check, session.repair_service)
 
+
+def _build_api_stage3(session: BuildSession, spec: SpecPack) -> None:
+    workspace = qualify.is_two_plane_spec(spec)
+    discovery = discovery_checks(session, spec) if workspace else ()
     session.stage = "stage3"
     summary = _seed_summary(session.bundle / "seed" / "seed.db", spec)
-    session.write(TEST_FILE, session.code(_TESTS + "\nReturn only Python source.", contract + "\nRead-only seed.db summary\n" + summary))
+    session.write(TEST_FILE, session.code(_TESTS + "\nReturn only Python source.", session.contract() + "\nRead-only seed.db summary\n" + summary))
     session.stage_result()["test_sha256"] = session.lock_tests()
     session.gate(
         lambda: qualify.qualify_stage3(session.bundle, spec, session.test_hash),
@@ -286,6 +299,11 @@ def build_with_api(session: BuildSession, spec: SpecPack) -> None:
     for stage_name, check in discovery:
         session.stage = stage_name
         session.record_metrics(check(), update_stage=True)
+
+
+def build_with_api(session: BuildSession, spec: SpecPack) -> None:
+    _build_api_pre_stage3(session, spec)
+    _build_api_stage3(session, spec)
 
 
 def build_with_codex(session: BuildSession, spec: SpecPack) -> None:
@@ -350,6 +368,30 @@ def _repair_summary(stage: str, error: str) -> str:
     })
 
 
+def _heal_shell_pre_stage3(
+    session: BuildSession, base_spec: SpecPack, spec: SpecPack, docs: Mapping[str, str],
+    builder_name: str, failure: str,
+) -> SpecPack:
+    out = session.bundle
+    session.stage = "shell_heal"
+    session.report["repair_rounds"] += 1
+    healed, heal_metrics = complete_spec_shell(
+        base_spec, docs, session, shell_gaps(spec) or ["pre_stage3_failure"], failure=failure,
+    )
+    session.stage_result().update(passed=True, **heal_metrics)
+    for subdir in ("seed", "runtime"):
+        rmtree(out / subdir, ignore_errors=True)
+    (out / "qualification" / "discovery_graph.json").unlink(missing_ok=True)
+    for stale_stage in ("stage1", "stage2", "public_discovery", "hidden_sensitivity"):
+        session.report["stage_results"].pop(stale_stage, None)
+    for stale_key in ("seed_workspace_doc_count", "discovery_graph_path", "discovery_summary"):
+        session.report.pop(stale_key, None)
+    save_spec_pack(healed, out / "spec_pack.json")
+    write_env_toml(out, healed, builder=builder_name, seed_workspace=False)
+    session.report.update(tool_count=len(healed.tools), table_count=len(healed.entities))
+    return healed
+
+
 def compile_environment(
     doc_paths: Sequence[Path], out_dir: Path, backend: CodeGenBackend, *,
     max_repair_rounds: int = 3, min_seed_rows: int = 60, parent_bundle_digest: str | None = None,
@@ -376,18 +418,35 @@ def compile_environment(
         sources = [source_dir / path.name for path in doc_paths]
         for src, dst in zip(doc_paths, sources, strict=True):
             dst.write_bytes(src.read_bytes())
-        spec, ingest_metrics = ingest_documents(sources, session)
+        base_spec, ingest_metrics = ingest_documents(sources, session)
+        session.stage_result().update(passed=True, **ingest_metrics)
+        docs = {p.name: p.read_text(encoding="utf-8") for p in sources}
+        spec, shell_synthesized, shell_attempts = base_spec, False, 1
+        if gaps := shell_gaps(base_spec):
+            session.stage = "shell_synthesize"
+            spec, shell_metrics = complete_spec_shell(base_spec, docs, session, gaps)
+            session.stage_result().update(passed=True, **shell_metrics)
+            shell_synthesized, shell_attempts = True, shell_metrics["attempts"]
         save_spec_pack(spec, out / "spec_pack.json")
         write_env_toml(out, spec, builder=builder_name, seed_workspace=False)
-        session.stage_result().update(passed=True, **ingest_metrics)
         session.report.update(tool_count=len(spec.tools), table_count=len(spec.entities), builder=builder_name)
-        builder_fn(session, spec)
+        if shell_synthesized and builder_fn is build_with_api and max_repair_rounds > 0:
+            try:
+                _build_api_pre_stage3(session, spec)
+            except QualificationError as exc:
+                if session.test_hash:
+                    raise
+                spec = _heal_shell_pre_stage3(session, base_spec, spec, docs, builder_name, str(exc))
+                _build_api_pre_stage3(session, spec)
+            _build_api_stage3(session, spec)
+        else:
+            builder_fn(session, spec)
         if session.test_hash:
             qualify.verify_frozen_bytes(out / TEST_FILE, session.test_hash)
         digest = write_env_manifest(out)
         session.report.update(
             qualified=True,
-            one_shot_passed=not session.report["repair_rounds"] and ingest_metrics["attempts"] == 1,
+            one_shot_passed=not session.report["repair_rounds"] and ingest_metrics["attempts"] == 1 and shell_attempts == 1,
             bundle_digest=digest,
         )
         if builder_fn is build_with_codex or qualify.is_two_plane_spec(spec):

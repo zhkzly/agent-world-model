@@ -70,13 +70,14 @@ def _build_env(argv: Sequence[str]) -> int:
     parser.add_argument("--ingest-model", help="Override the ingestion model for the Codex builder")
     parser.add_argument("--min-seed-rows", type=int, help="Defaults to 180 for Codex and 60 for API")
     parser.add_argument("--max-repair-rounds", type=int, default=3)
+    parser.add_argument("--timeout", type=float, default=240.0)
     args = parser.parse_args(argv)
     model = (args.ingest_model if args.builder == "codex" else None) or args.model or (
         "gpt-6.2-astra" if args.builder == "codex" else DEFAULT_MODEL
     )
     minimum = args.min_seed_rows if args.min_seed_rows is not None else (180 if args.builder == "codex" else 60)
     report = compile_environment(
-        args.doc, args.out, OpenAIJSONBackend(model=model), max_repair_rounds=args.max_repair_rounds,
+        args.doc, args.out, OpenAIJSONBackend(model=model, timeout=args.timeout), max_repair_rounds=args.max_repair_rounds,
         builder=args.builder, min_seed_rows=minimum,
     )
     print(json.dumps(report, indent=2, sort_keys=True))
@@ -106,6 +107,7 @@ def _v4_discover(argv: Sequence[str]) -> int:
     parser.add_argument("--base-url", default=os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1"))
     parser.add_argument("--max-llm-tokens", type=int)
     parser.add_argument("--cache-dir", type=Path)
+    parser.add_argument("--timeout", type=float, default=240.0)
     args = parser.parse_args(argv)
     loaded = load_env_package(args.bundle)
     domain = loaded.spec_pack.domain_id
@@ -127,9 +129,9 @@ def _v4_discover(argv: Sequence[str]) -> int:
         if not (key := os.getenv("OPENAI_API_KEY")):
             parser.error("OPENAI_API_KEY is required with --live")
         route = {"base_url": args.base_url, "api_key": key}
-        verbalizer = OpenAIJSONBackend(args.model, **route)
-        teacher = partial(BudgetTeacher, model_id=args.teacher_model or args.model, **route)
-        auditor = OpenAIJSONBackend(args.auditor_model or args.model, **route)
+        verbalizer = OpenAIJSONBackend(args.model, timeout=args.timeout, **route)
+        teacher = partial(BudgetTeacher, model_id=args.teacher_model or args.model, timeout=args.timeout, **route)
+        auditor = OpenAIJSONBackend(args.auditor_model or args.model, timeout=args.timeout, **route)
     print(json.dumps(run_pipeline(
         loaded, args.out, request, budget=InvocationBudget(args.max_invocations), limit=args.max_families,
         resume=args.resume, weights=deficit.bd_feature_weights if deficit else None, cache_dir=args.cache_dir,

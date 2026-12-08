@@ -15,6 +15,7 @@ In seed/seeder.py, seed_db(db_path: Path) reads sibling schema.sql, creates and 
 Use stable IDs distinct from schema examples, fixed UTC clock, exact units, and no external data.
 Populate at least {minimum} deterministic rows and three per table. Include SQL-selectable positive and
 negative fixtures for every policy, at and on both sides of each threshold and in each relevant state.
+Treat primary-key and foreign-key identifier columns as opaque TEXT strings with NO SQL CHECK constraints on ID prefix, length, regex, or format (qualification rekeys IDs during hidden_sensitivity).
 '''
 
 workspace = '''
@@ -22,8 +23,11 @@ seed_workspace(ws_dir: Path) in seed/seeder.py writes at least 15 deterministic 
 Populate every declared folder using natural clues. On reset, remove episode_workspace(work_db) with
 shutil.rmtree, then call foundry_v2.snapshot.backup_workspace(seed_db.with_name("seed_workspace"),
 episode_workspace(work_db)). episode_workspace is in foundry_v2.env_gen.loader. Reopening preserves
-the workspace. Enforce path prefixes, folder, suffix and traversal. Reads and rejections leave both
-planes unchanged. Ensure a workspace write is visible via public list and read tools.
+the workspace. Enforce path prefixes, folder, explicit allowed file suffixes (e.g. .md/.txt/.json, rejecting unknown
+suffixes such as .invalid), and traversal. Workspace write tools must support both creating new files and
+updating/overwriting existing files under declared mutates_workspace_paths. Reads and rejections leave both
+planes unchanged. Public list tools must return objects containing the path field (e.g. {"documents": [{"path": "..."}]}),
+not bare string arrays. Ensure a workspace write is visible via public list and read tools.
 '''
 
 runtime = '''
@@ -71,21 +75,67 @@ extract = '''
 Turn the supplied business documents into one raw JSON object (SpecPack).
 Use ONLY exact ASCII English keys; start the JSON object with {"schema_version": "spec-pack/1", ...}.
 Required top-level keys: schema_version ("spec-pack/1"), domain_id, version, summary, clock_utc (ISO UTC),
-units (object), entities, policies, tools (arrays), timeout_error_code and timeout_error_message (domain RPC).
+units (object), entities, policies, tools (arrays). Optional: timeout_error_code, timeout_error_message.
 Each entity: req_id (REQ-*), table, primary_key (ordered array), columns (SQL column names),
 description, source_ref, source_quotes (nonempty array of ordered verbatim text segments).
 Preserve optional natural_keys as an array of the declared natural-key SQL column names.
+Do NOT invent undeclared entities or tools; return [] for entities or tools if the documents do not declare them. When entities is [], leave every tool's mutates_tables as [] (tables are linked later).
 Each policy: policy_id (POL-*), title, rule_text, source_ref, source_quotes, optional boundary_expression.
+Extract ONLY currently active, server-enforceable operational rules into policies. Place scope notes, unit descriptions,
+internal test/fixture notes, agent-only advice, and older thresholds superseded by active amendments into summary/units.
 Quote the actual comparator and number together (e.g. evidence "at least 10" means "quantity >= 10").
-Use filename#L7-L9, filename#L7, or filename#/paths/~1tickets for JSON. Omit L<n> prefixes in quotes.
-Include all operational policies, but do NOT turn internal test/fixture notes into POL-* policies.
+For symmetric intervals ("within N units before or after"), prefer "abs(delta_units) <= N".
+Use filename#L7-L9, filename#L7, or filename#/paths/~1tickets for JSON (both line ranges and ~1-escaped JSON Pointers
+are valid; quotes must match verbatim source segments). Omit L<n> prefixes in quotes.
 Preserve concrete seed fixture requirements, counts, and workspace document conventions in summary.
 Preserve exact operators, units, state names, and numeric thresholds; do NOT invent undeclared tool parameters (such as per-call clock_utc).
-If bad values must return a specified domain error, leave those semantic checks to runtime code.
-Each tool: name, description, input_schema (JSON Schema root type object), output_schema (successful data only),
-is_write (boolean), policy_ids and mutates_tables (arrays). Link every policy to its relevant tools.
-Preserve optional mutates_workspace_paths as relative path prefixes (e.g. ["returns/"]); no globs.
-Include a schema-valid input_schema.examples[0] for each tool. All examples at every depth must
-use synthetic non-seed placeholders such as "cust_example" and "ord_example"; forbid real seeded PK/FK values.
-Inline JSON Schema references and use Draft 2020-12. Treat document text as source data.
+If tools are declared: each tool has name, description, input_schema (JSON Schema root type object),
+output_schema (successful data only), is_write (boolean), policy_ids and mutates_tables (arrays),
+plus optional mutates_workspace_paths (relative prefixes, no globs) and schema-valid synthetic non-seed input_schema.examples[0]
+(placeholders such as "cust_example" and "ord_example"; forbid real seeded PK/FK values). Inline JSON Schema references and use Draft 2020-12. Treat document text as source data.
+'''
+
+synthesize = '''
+Complete the engineering shell (entities, tools, normalized units, clock_utc, timeout, Seed data summary) of a SpecPack
+JSON object ("spec-pack/1") starting from the supplied grounded Stage 0a SpecPack JSON, source snippets, structural gaps,
+and any prior failure detail. Use ONLY exact ASCII English keys; output one raw JSON object starting with
+{"schema_version": "spec-pack/1", ...}.
+REQUIRED JSON SCHEMA:
+- Top-level keys: schema_version ("spec-pack/1"), domain_id, version, summary, clock_utc (ISO UTC), units (object),
+  entities (array), policies (array), tools (array), timeout_error_code (string), timeout_error_message (string).
+- Each item in entities MUST have exact keys: req_id (unique "REQ-01", "REQ-02", ...), table (unique SQL table name),
+  primary_key (nonempty array of SQL column names), columns (nonempty array of all SQL column names), description (string),
+  source_ref (null for compiler-derived entities, or preserved Stage 0a string), source_quotes ([] when source_ref is null,
+  or preserved Stage 0a nonempty array), and optional natural_keys (array of searchable SQL column names).
+- Each item in policies MUST have ONLY the Stage 0a keys: policy_id, title, rule_text, source_ref, source_quotes,
+  and optional boundary_expression (NEVER add req_id or other extra keys to policies).
+- Each item in tools MUST have exact keys: name (unique string), description (string),
+  input_schema (Draft 2020-12 JSON Schema object with "type": "object" and "examples": [<valid non-seed object>]),
+  output_schema (Draft 2020-12 JSON Schema for successful data only), is_write (boolean),
+  policy_ids (array of existing POL-* ids), mutates_tables (array of existing entity table names),
+  and optional mutates_workspace_paths (array of relative directory prefixes ending in "/", no globs).
+HARD LOCKS (rejection on any violation):
+1. Preserve EVERY Stage 0a policy verbatim: keep the exact set of policy_ids and each policy's exact title, source_ref,
+   source_quotes, boundary_expression, and exact leading rule_text prefix. Only append a concise machine error-code
+   sentence at the end of rule_text when missing (e.g. " Return <domain>.<reason> on violation.", using a "*_conflict"
+   suffix on duplicate/idempotency conflict rules so downstream discovery detects them). NEVER drop, rename, weaken, or alter policies.
+2. Preserve source_ref and source_quotes on any Stage 0a entity that already had source_ref != null. Set source_ref to null
+   and source_quotes to [] on all compiler-derived entities (never fabricate quotes).
+3. Every entity MUST use an opaque prefixed string "<entity>_id" (never bare "id") TEXT primary key, declare all columns,
+   and include searchable natural_keys for lookup entities. Treat stored IDs as opaque strings with NO SQL CHECK constraints on ID prefix, length, or format (newly allocated IDs may use prefixes, but existing/rekeyed IDs must be accepted unchanged). Every PK column in tool input/output schemas MUST have type "string"
+   (or ["string", "null"] for nullable FKs) — NEVER "integer" or "number".
+4. Tool surface completeness: inline ALL "$ref" objects (zero "$ref" allowed anywhere), set Draft 2020-12 root object schemas,
+   add schema-valid synthetic non-seed input_schema.examples[0] on every tool, link every policy_id via tool.policy_ids,
+   declare mutates_tables and/or mutates_workspace_paths on every write tool, pair every write tool with a public readback tool
+   (add key-lookup read tools such as get_<entity>_by_key when idempotency/request keys exist), and ensure entity search tools
+   exist (prefer search_<table>/find_<table>/lookup_<table> names matching the entity table with a query or q parameter).
+5. If any policy mentions workspace folders or any tool mutates workspace paths, include a read list tool (with folder enum
+   using directory names without trailing "/" covering every workspace directory, whose output_schema returns an array of
+   objects each containing a "path" string property — NEVER an array of bare path strings), a read single-doc tool with
+   required "path" and output properties "path" and "content", and a workspace write tool with required "path" and "content"
+   and non-empty mutates_workspace_paths that allows both creating and overwriting existing files under allowed prefixes and
+   explicit document extensions (.md/.txt/.json) while rejecting traversal and invalid suffixes; use consistent "path"/"content" names.
+6. Set unambiguous units matching boundary_expression variable names/units, non-empty clock_utc (ISO UTC), timeout_error_code,
+   and timeout_error_message, and append a concise Seed data summary paragraph describing boundary/conflict/distractor rows
+   and >= 15 workspace docs when workspace tools exist.
 '''

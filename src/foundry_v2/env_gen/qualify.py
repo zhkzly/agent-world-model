@@ -55,11 +55,12 @@ def _run(args: Sequence[str], cwd: Path, *, payload: str = "", env: Mapping[str,
     child_env.update(PYTHONPATH=src, PYTHONDONTWRITEBYTECODE="1", PYTEST_DISABLE_PLUGIN_AUTOLOAD="1")
     try:
         result = subprocess.run(
-            [sys.executable, *args], cwd=cwd, input=payload, text=True, capture_output=True, timeout=30,
+            [sys.executable, *args], cwd=cwd, input=payload, text=True, capture_output=True,
+            timeout=int(os.getenv("FOUNDRY_QUALIFY_TIMEOUT", "60")),
             env={**child_env, **(env or {})}, check=False,
         )
     except subprocess.TimeoutExpired as exc:
-        raise QualificationError(f"{args[-1]} subprocess exceeded 30 seconds") from exc
+        raise QualificationError(f"{args[-1]} subprocess exceeded {exc.timeout} seconds") from exc
     if result.returncode:
         raise QualificationError(f"subprocess exit {result.returncode}\n{result.stdout}\n{result.stderr}")
     return result.stdout
@@ -131,6 +132,30 @@ def qualify_stage1(bundle_dir: Path, spec_pack: SpecPack, *, min_seed_rows: int 
     return stats
 
 
+def id_columns(db: sqlite3.Connection, keys: Mapping[str, tuple[str, ...]]) -> dict[str, set[str]]:
+    columns = {table: set(pks) for table, pks in keys.items()}
+    for table in columns:
+        for parent, source, target, seq in db.execute('SELECT "table", "from", "to", seq FROM pragma_foreign_key_list(?)', (table,)):
+            columns[table].add(source)
+            columns[parent].add(target or keys[parent][seq])
+    return columns
+
+
+def _check_seed_rekeyable(db_path: Path, keys: Mapping[str, tuple[str, ...]]) -> None:
+    with closing(sqlite3.connect(db_path)) as db, db:
+        for table, cols in id_columns(db, keys).items():
+            cur = db.execute(f"SELECT * FROM {snapshot.ident(table)}")
+            names = [col[0] for col in cur.description]
+            rekeyed = [
+                [("_foundry_rekeyed_" + hashlib.sha256(val.encode()).hexdigest()[:20] if isinstance(val, str) else -val - 1)
+                 if name in cols and val is not None else val for name, val in zip(names, row, strict=True)]
+                for row in cur
+            ]
+            db.execute(f"DELETE FROM {snapshot.ident(table)}")
+            db.executemany(f"INSERT INTO {snapshot.ident(table)} VALUES ({','.join('?' for _ in names)})", rekeyed)
+        require_gate(not db.execute("PRAGMA foreign_key_check").fetchone(), "rekeyed seed violates foreign keys")
+
+
 def qualify_seed_into(bundle: Path, spec_pack: SpecPack, target: Path, min_seed_rows: int) -> dict[str, int]:
     keys = primary_keys_map(spec_pack)
     with TemporaryDirectory(prefix="foundry-seed-") as scratch:
@@ -143,10 +168,11 @@ def qualify_seed_into(bundle: Path, spec_pack: SpecPack, target: Path, min_seed_
             stats = _seed_stats(first, spec_pack, min_seed_rows)
             _seed_stats(second, spec_pack, min_seed_rows)
             changes = snapshot.diff_sqlite(first, second, keys)
+            _check_seed_rekeyable(second, keys)
             docs = snapshot.diff_workspace(cwd / "empty", first_ws)
             require_gate(not snapshot.diff_workspace(first_ws, second_ws), "seed workspace is not deterministic")
         except (sqlite3.Error, snapshot.SnapshotError) as exc:
-            raise QualificationError(f"seed inspection failed: {exc}") from exc
+            raise QualificationError(f"seed inspection failed (do not add PK/FK prefix/format CHECK constraints): {exc}") from exc
         require_gate(not changes, f"seed is not deterministic: {[(c.table, c.op, c.pk) for c in changes[:5]]!r}")
         require_gate(len(docs) >= 15 or not any(t.mutates_workspace_paths for t in spec_pack.tools),
                      f"seed workspace has only {len(docs)} docs; need 15")

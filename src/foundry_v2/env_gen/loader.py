@@ -335,26 +335,44 @@ def _schema_required(schema: Mapping[str, Any]) -> tuple[str, ...]:
     return tuple(str(x) for x in raw) if isinstance(raw, (list, tuple)) else ()
 
 
+def has_output_field(schema: Any, field: str) -> bool:
+    if isinstance(schema, Mapping):
+        props = schema.get("properties")
+        return (isinstance(props, Mapping) and field in props) or any(has_output_field(v, field) for v in schema.values())
+    return isinstance(schema, list) and any(has_output_field(v, field) for v in schema)
+
+
+def _enum_arg_for_prefixes(props: Mapping[str, Any], prefixes: set[str]) -> str:
+    return next(
+        (k for k, v in props.items() if isinstance(v, Mapping) and isinstance(ev := v.get("enum"), list) and (set(map(str, ev)) & prefixes)),
+        "",
+    )
+
+
 def infer_capabilities(spec: SpecPack) -> EnvCapabilities:
     """Infer structural search and workspace capabilities at build/packaging time."""
     all_pks = {col for entity in spec.entities for col in entity.primary_key}
     read_tools = [t for t in spec.tools if not t.is_write]
+    search_prefixes = ("search_", "find_", "lookup_")
+    ordered_reads = sorted(read_tools, key=lambda t: 0 if t.name.startswith(search_prefixes) else 1)
     searches: list[EntitySearchCapability] = []
     for entity in spec.entities:
         if len(entity.primary_key) != 1 or not entity.natural_keys:
             continue
-        for tool in read_tools:
+        for tool in ordered_reads:
             if not tool.name.endswith(f"_{entity.table}") or tool.mutates_workspace_paths:
                 continue
-            props = _schema_props(tool.input_schema)
-            req = _schema_required(tool.input_schema)
+            props, req = _schema_props(tool.input_schema), _schema_required(tool.input_schema)
             if set(req) & all_pks:
                 continue
+            opt_strs = [k for k, v in props.items() if k not in req and isinstance(v, Mapping) and v.get("type") == "string" and "enum" not in v]
             query_arg = (
                 "query" if "query" in props else
+                "q" if "q" in props else
                 next((k for k in entity.natural_keys if k in props), "")
                 or (req[0] if len(req) == 1 and isinstance(props.get(req[0]), Mapping)
                     and props[req[0]].get("type") == "string" and "enum" not in props[req[0]] else "")
+                or (opt_strs[0] if not req and tool.name.startswith(search_prefixes) and len(opt_strs) == 1 else "")
             )
             if query_arg:
                 disambig = tuple(k for k in entity.natural_keys[1:] if k not in entity.primary_key)
@@ -364,29 +382,29 @@ def infer_capabilities(spec: SpecPack) -> EnvCapabilities:
     ws_cap: WorkspaceCapability | None = None
     ws_writes = [t for t in spec.tools if t.is_write and t.mutates_workspace_paths]
     if ws_writes:
-        wt = ws_writes[0]
-        w_req = list(_schema_required(wt.input_schema))
+        w_req = list(_schema_required(ws_writes[0].input_schema))
+        ws_prefixes = {p.split("/", 1)[0] for wt in ws_writes for p in wt.mutates_workspace_paths if p}
         search_names = {s.search_tool for s in searches}
-        read_t = next(
-            (t for t in read_tools if len(r := _schema_required(t.input_schema)) == 1
-             and r[0] in w_req and r[0] not in all_pks),
-            None,
-        )
+        read_cands = [t for t in read_tools if len(r := _schema_required(t.input_schema)) == 1 and r[0] in w_req and r[0] not in all_pks]
+        read_t = next((t for t in read_cands if "path" in _schema_required(t.input_schema)[0].lower()), read_cands[0] if read_cands else None)
         path_arg = _schema_required(read_t.input_schema)[0] if read_t else "path"
-        content_arg = next((k for k in w_req if k != path_arg), "content")
-        list_t = next(
-            (t for t in read_tools if t is not read_t and t.name not in search_names
-             and not (set(_schema_required(t.input_schema)) & all_pks)
-             and (any(isinstance(v, Mapping) and "enum" in v for v in _schema_props(t.input_schema).values())
-                  or "list" in t.name)),
-            None,
+        content_arg = next(
+            (k for k in ("content", "body", "text") if k in w_req and k != path_arg),
+            next((k for k in w_req if k != path_arg and k not in all_pks), "content"),
         )
-        list_props = _schema_props(list_t.input_schema) if list_t else {}
-        folder_arg = next((k for k, v in list_props.items() if isinstance(v, Mapping) and "enum" in v), "")
         out_props = _schema_props(read_t.output_schema) if read_t else {}
         path_field = path_arg if path_arg in out_props or not out_props else next(iter(out_props), path_arg)
         content_field = content_arg if content_arg in out_props or not out_props else next(
             (k for k in out_props if k != path_field), content_arg,
+        )
+        list_cands = [t for t in read_tools if t is not read_t and t.name not in search_names and not (set(_schema_required(t.input_schema)) & all_pks)]
+        list_t = next(
+            (t for t in list_cands if _enum_arg_for_prefixes(_schema_props(t.input_schema), ws_prefixes) or has_output_field(t.output_schema, path_field)),
+            next((t for t in list_cands if any(isinstance(v, Mapping) and "enum" in v for v in _schema_props(t.input_schema).values()) or "list" in t.name), None),
+        )
+        list_props = _schema_props(list_t.input_schema) if list_t else {}
+        folder_arg = _enum_arg_for_prefixes(list_props, ws_prefixes) or next(
+            (k for k, v in list_props.items() if isinstance(v, Mapping) and "enum" in v), "",
         )
         if read_t and list_t:
             ws_cap = WorkspaceCapability(list_t.name, read_t.name, path_arg, path_field, content_arg, content_field, folder_arg)

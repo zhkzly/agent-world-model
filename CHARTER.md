@@ -58,3 +58,6 @@ Stages communicate strictly through immutable, self-describing on-disk artifacts
 ## 5. Anti-Drift Interruption & Amendment Protocol
 - Mid-milestone discussions do not mutate active scope; new feature/change requests are logged to `MILESTONES.md` `Inbox` first with explicit schedule choice (`interrupt & snapshot` vs `queue next milestone`).
 - Waiving any `C-*` or `NO-*` rule requires recording the reason and date in an Amendment block below after explicit user approval.
+
+## 6. Amendments
+- **2026-12-08 (M6 — Compiler-Derived Entities on Schema-Free Docs, approved by user)**: Clarifies §3.1 verbatim spec grounding. Every `PolicyClause` remains 100% strictly verbatim-grounded (`source_ref` + `source_quotes` + numeric/symbolic/unit bounds). Only when raw source documents omit SQL table declarations may Stage 0b synthesize `EntitySpec` with `source_ref=None` and `source_quotes=()` explicitly marking compiler-derived schema (never fabricating fake source quotes); `PolicyClause` grounding and `C-02` frozen `clinic_ops` `spec_pack_digest` remain strictly unchanged.

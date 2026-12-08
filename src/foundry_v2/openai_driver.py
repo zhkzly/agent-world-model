@@ -13,7 +13,7 @@ from foundry_v2.types import JSONValue, ToolSpec, canonical_json_bytes
 class OpenAIChatDriver:
     def __init__(
         self, *, model_id: str, base_url: str, api_key: str,
-        max_turns: int = 12, temperature: float = 0.0, max_tokens: int = 512, timeout: float = 60.0,
+        max_turns: int = 12, temperature: float = 0.0, max_tokens: int = 512, timeout: float = 240.0,
     ) -> None:
         self._client = OpenAI(base_url=base_url, api_key=api_key, timeout=timeout, max_retries=0)
         self._spec = PolicySpec(model_id, "openai-chat", "", max_turns)

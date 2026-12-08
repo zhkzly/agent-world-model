@@ -347,7 +347,7 @@ def ground_candidate(family: contracts.CandidateFamily, member: contracts.Candid
     ws = cast(Literal["none", "insert", "update", "mixed"], next(iter(operations)) if operations in ({"insert"}, {"update"}) else "mixed" if operations else "none")
     edges = tuple(sorted({f"{measured.ledger[i].tool_name}-{kind}->{measured.ledger[j].tool_name}" for i, j, kind, _ in causal_links(measured.ledger)}))
     bd = contracts.BehaviorDescriptor(tuple(sorted(committed.items())), tuple(sorted({f"{c.op}:{c.table}.{k}" for c in effect.sql for k in c.changed_columns})),
-                                      ws, isolated.error_code if isolated else None, min(len(groups), 6), mode)
+                                      ws, isolated.error_code if isolated else None, min(len(groups) + int(isolated is not None), 6), mode)
     axes = episode.axes
     assert axes is not None
     info: types.JSONObject = {"key_mode": key_mode, "action": targets[0].tool_name,

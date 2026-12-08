@@ -21,7 +21,7 @@ class PolicyClause:
     policy_id: str
     title: str
     rule_text: str
-    source_ref: str
+    source_ref: str | None = None
     boundary_expression: str | None = None
     source_quotes: tuple[str, ...] = ()
 
@@ -32,7 +32,7 @@ class EntitySpec:
     table: str
     primary_key: tuple[str, ...]
     description: str
-    source_ref: str
+    source_ref: str | None = None
     columns: tuple[str, ...] = ()
     source_quotes: tuple[str, ...] = ()
     natural_keys: tuple[str, ...] = ()
@@ -72,11 +72,15 @@ class SpecPack:
         eids, tables = [e.req_id for e in self.entities], [e.table for e in self.entities]
         if len(set(eids)) != len(eids) or len(set(tables)) != len(tables):
             raise SpecPackError("duplicate entity req_id or table")
-        if any(not e.primary_key for e in self.entities):
-            raise SpecPackError("every entity must declare primary_key")
+        if any(
+            not e.primary_key or (e.source_ref is None and e.source_quotes)
+            or (e.source_ref is not None and (not isinstance(e.source_ref, str) or not e.source_ref.strip()))
+            for e in self.entities
+        ):
+            raise SpecPackError("entity primary_key/source_ref invariant violated")
         pids = [p.policy_id for p in self.policies]
-        if len(set(pids)) != len(pids):
-            raise SpecPackError("duplicate policy_id")
+        if len(set(pids)) != len(pids) or any(not isinstance(p.source_ref, str) or not p.source_ref.strip() for p in self.policies):
+            raise SpecPackError("duplicate or ungrounded policy_id")
         pset, tset, seen = set(pids), set(tables), set()
         for t in self.tools:
             if not t.name or t.name in seen:
@@ -95,7 +99,7 @@ class SpecPack:
             for name, value in fields:
                 if value == () and name in {"source_quotes", "columns", "natural_keys", "mutates_workspace_paths"}:
                     continue
-                if value is None and name in {"timeout_error_code", "timeout_error_message"}:
+                if value is None and name in {"timeout_error_code", "timeout_error_message", "source_ref"}:
                     continue
                 result[name] = list(value) if isinstance(value, tuple) else value
             return result
@@ -131,7 +135,7 @@ def parse_spec_pack(raw: dict[str, Any]) -> SpecPack:
         units=cast(JSONObject, raw["units"]),
         entities=tuple(
             EntitySpec(
-                e["req_id"], e["table"], tuple(e["primary_key"]), e["description"], e["source_ref"],
+                e["req_id"], e["table"], tuple(e["primary_key"]), e["description"], e.get("source_ref"),
                 strings(e, "columns"), strings(e, "source_quotes"), strings(e, "natural_keys"),
             )
             for e in raw["entities"]

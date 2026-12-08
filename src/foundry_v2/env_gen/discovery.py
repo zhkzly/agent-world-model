@@ -16,6 +16,7 @@ from foundry_v2.env_gen.loader import LoadedEnvironment, WorkspaceCapability, mo
 from foundry_v2.env_gen.qualify import (
     check_state_delta,
     copy_runtime,
+    id_columns,
     require_gate,
     sample_tool_arguments,
     snapshot_episode,
@@ -25,15 +26,6 @@ from foundry_v2.spec_pack import ToolContract
 from foundry_v2.types import JSONObject, ValidatedEnvironment
 
 _HIDDEN_NAME = "Quinn Mercer"
-
-
-def _ids(db: sqlite3.Connection, loaded: LoadedEnvironment) -> dict[str, set[str]]:
-    columns = {table: set(keys) for table, keys in loaded.primary_keys.items()}
-    for table in columns:
-        for parent, source, target, seq in db.execute('SELECT "table", "from", "to", seq FROM pragma_foreign_key_list(?)', (table,)):
-            columns[table].add(source)
-            columns[parent].add(target or loaded.primary_keys[parent][seq])
-    return columns
 
 
 def _facts(value: Any, context: JSONObject) -> Iterator[JSONObject]:
@@ -53,7 +45,7 @@ def _seed_catalog(loaded: LoadedEnvironment) -> tuple[Any, ...]:
     coarse: dict[str, set[str]] = {}
     relations = []
     with closing(open_readonly_sqlite(loaded.seed_db)) as db:
-        columns = _ids(db, loaded)
+        columns = id_columns(db, loaded.primary_keys)
         for entity in loaded.spec_pack.entities:
             names = columns[entity.table]
             table, keys = ident(entity.table), ", ".join(map(ident, entity.primary_key))
@@ -253,28 +245,28 @@ def _rekey(
 ) -> tuple[str, str, str, str, str, tuple[Any, Any, Any]] | None:
     twin = None
     with closing(sqlite3.connect(loaded.seed_db)) as db, db:
-        for table, id_columns in _ids(db, loaded).items():
+        for table, id_cols in id_columns(db, loaded.primary_keys).items():
             in_unique, single_unique = _unique_columns(db, table)
             order = ", ".join(map(ident, loaded.primary_keys[table]))
             cursor = db.execute(f"SELECT * FROM {ident(table)} ORDER BY {order}")
             names = [column[0] for column in cursor.description]
             rows = [
                 [("_foundry_rekeyed_" + hashlib.sha256(value.encode()).hexdigest()[:20] if isinstance(value, str)
-                  else -value - 1) if key in id_columns and value is not None else value
+                  else -value - 1) if key in id_cols and value is not None else value
                  for key, value in zip(names, row, strict=True)]
                 for row in cursor
             ]
             cap = loaded.capabilities.search_for_table(table)
             keys = loaded.primary_keys[table]
             fields = (
-                [c for c in cap.disambiguator_columns if c in names and c not in id_columns]
+                [c for c in cap.disambiguator_columns if c in names and c not in id_cols]
                 if cap and cap.label_column in names and cap.label_column not in in_unique else []
             )
             if twin is None and cap is not None and len(keys) == 1 and fields and rows:
                 key = keys[0]
                 primary_field = fields[0]
                 syn_map = {col: _synthetic_attr_values(col, rows[0][names.index(col)]) for col in fields}
-                other_unique = single_unique - id_columns - {cap.label_column} - set(fields)
+                other_unique = single_unique - id_cols - {cap.label_column} - set(fields)
                 for ucol in sorted(other_unique & set(names)):
                     syn_map[ucol] = _synthetic_attr_values(ucol, rows[0][names.index(ucol)])
                 twin = (table, key, primary_field, cap.search_tool, cap.query_arg, syn_map[primary_field])
