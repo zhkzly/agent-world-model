@@ -62,19 +62,12 @@ LIVE_SAMPLER_FILES = ("live_checkpoint.jsonl", "live_report.json", "live_checkpo
 def verify_snapshot(out: Path, key: str | None = None) -> JSONObject:
     sampler_dir = out / "sampler"
     manifest = json.loads((sampler_dir / "resume_manifest.json").read_text(encoding="utf-8"))
-    live = bool(manifest.get("live"))
-    files = SAMPLER_FILES + (LIVE_SAMPLER_FILES if live else ())
-    if (manifest.get("schema_version") != SAMPLER_RESUME_SCHEMA
-            or key is not None and manifest.get("request_sha256") != key
-            or manifest.get("sha256") != {name: file_sha256(sampler_dir / name) for name in files}):
+    files = SAMPLER_FILES + (LIVE_SAMPLER_FILES if manifest.get("live") else ())
+    if (manifest.get("schema_version") != SAMPLER_RESUME_SCHEMA or (key is not None and manifest.get("request_sha256") != key)
+            or manifest.get("sha256") != {n: file_sha256(sampler_dir / n) for n in files}
+            or manifest.get("taskset_digest") != load_task_dataset(out).digest
+            or (manifest.get("live") and manifest.get("teacher_run_digest") != load_run_bundle(out / "teacher_run").digest)):
         raise ValueError("resume snapshot metadata or SHA-256 mismatch")
-    ds = load_task_dataset(out)
-    if manifest.get("taskset_digest") != ds.digest:
-        raise ValueError("resume snapshot taskset_digest mismatch")
-    if live:
-        tr = load_run_bundle(out / "teacher_run")
-        if manifest.get("teacher_run_digest") != tr.digest:
-            raise ValueError("resume snapshot teacher_run_digest mismatch")
     return cast(JSONObject, json.loads((sampler_dir / "summary.json").read_text(encoding="utf-8")))
 
 
@@ -106,31 +99,14 @@ def _whole(family: contracts.CandidateFamily, members: list[Accepted]) -> bool:
             and abs(cast(float, x) - cast(float, y)) == 1 and left | {field: y} == right)
 
 
-def _teacher_trials(
-    episodes: Sequence[JSONObject],
-    tasks: Sequence[TaskBlueprint],
-    base_env_digest: str,
-) -> list[JSONObject]:
+def _teacher_trials(episodes: Sequence[JSONObject], tasks: Sequence[TaskBlueprint], base_env_digest: str) -> list[JSONObject]:
     by_key = {(bp.domain_id, bp.task_id): bp for bp in tasks}
-    trials: list[JSONObject] = []
-    for idx, ep in enumerate(episodes):
-        bp = by_key[(str(ep["domain_id"]), str(ep["task_id"]))]
-        ep_id = str(ep["episode_id"])
-        pol = cast(dict[str, Any], ep["policy"])
-        trials.append(cast(JSONObject, {
-            **ep,
-            "trial_index": idx,
-            "trial_id": f"t{idx:06d}-{ep_id[:16]}",
-            "split": bp.split,
-            "messages": episode_to_messages(ep),
-            "provenance": {
-                "env_digest": base_env_digest,
-                "seed_digest": bp.seed_digest,
-                "workspace_digest": bp.effective_workspace_digest,
-                "system_prompt_digest": str(pol["system_prompt_digest"]),
-            },
-        }))
-    return trials
+    return [cast(JSONObject, {
+        **ep, "trial_index": idx, "trial_id": f"t{idx:06d}-{str(ep['episode_id'])[:16]}",
+        "split": (bp := by_key[(str(ep["domain_id"]), str(ep["task_id"]))]).split, "messages": episode_to_messages(ep),
+        "provenance": {"env_digest": base_env_digest, "seed_digest": bp.seed_digest,
+                       "workspace_digest": bp.effective_workspace_digest, "system_prompt_digest": str(cast(dict[str, Any], ep["policy"])["system_prompt_digest"])},
+    }) for idx, ep in enumerate(episodes)]
 
 
 def _publish_snapshot(
@@ -186,18 +162,12 @@ def _publish_snapshot(
                 copyfile(work / name, sampler / name)
             _json(sampler / LIVE_SAMPLER_FILES[1], live_report)
         files = SAMPLER_FILES + (LIVE_SAMPLER_FILES if live else ())
-        resume_meta: dict[str, Any] = {
-            "schema_version": SAMPLER_RESUME_SCHEMA,
-            "live": live,
-            "request_sha256": key,
-            "taskset_digest": ds.digest,
-            "sha256": {name: file_sha256(sampler / name) for name in files},
-        }
-        if teacher_run_digest is not None:
-            resume_meta["teacher_run_digest"] = teacher_run_digest
-        if not built_in:
-            resume_meta["source_stream_sha256"] = stream_sha
-        _json(sampler / "resume_manifest.json", resume_meta)
+        _json(sampler / "resume_manifest.json", {
+            "schema_version": SAMPLER_RESUME_SCHEMA, "live": live, "request_sha256": key,
+            "taskset_digest": ds.digest, "sha256": {name: file_sha256(sampler / name) for name in files},
+            **({"teacher_run_digest": teacher_run_digest} if teacher_run_digest is not None else {}),
+            **({"source_stream_sha256": stream_sha} if not built_in else {}),
+        })
         os.rename(stage, out)
 
 
@@ -215,21 +185,19 @@ def _gap_fill(
     remaining: int,
     feed: Callable[..., None],
 ) -> tuple[list[contracts.CandidateFamily], diversity.Selection]:
-    initial_gaps = feasible - selection.covered
     missing: dict[str, set[str]] = defaultdict(set)
-    for axis, value in chain.from_iterable(initial_gaps):
+    for axis, value in chain.from_iterable(feasible - selection.covered):
         missing[axis].add(value)
     targeted = replace(request, mode="targeted", max_candidates=min(24, remaining),
                        target_write_tools=tuple(t.name for t in loaded.spec_pack.tools
                            if t.is_write and (t.name in missing["write_tool"] or missing["policy_id"].intersection(t.policy_ids)
                                               or (missing["workspace_op"] - {"none"} and t.mutates_workspace_paths))),
                        target_policies=tuple(sorted(missing["policy_id"] - {"none"})))
-    meter, refill_explore = InvocationBudget(min(3000, budget.limit - budget.total)), ExploreCandidateSource(pool, identity, refill=True)
-    explore_quota = (targeted.max_candidates + 1) // 2
+    meter, explore_quota = InvocationBudget(min(3000, budget.limit - budget.total)), (targeted.max_candidates + 1) // 2
+    refill_explore = ExploreCandidateSource(pool, identity, refill=True)
     try:
         feed(refill_explore, replace(targeted, max_candidates=explore_quota), meter, refill=True)
-        feed(BoundaryCandidateSource(pool, identity, refill=True),
-             replace(targeted, max_candidates=targeted.max_candidates - explore_quota), meter, refill=True)
+        feed(BoundaryCandidateSource(pool, identity, refill=True), replace(targeted, max_candidates=targeted.max_candidates - explore_quota), meter, refill=True)
     except RuntimeError:
         if not meter.exhausted:
             raise
@@ -237,8 +205,8 @@ def _gap_fill(
     explore.key_probes.update(refill_explore.key_probes)
     candidates = sorted({f.family_id: f for f in (*archive.values(), *selection.selected)}.values(), key=lambda f: f.family_id)
     revised = diversity.select_families(candidates, feasible, targeted, limit, {})
-    improves = (len(revised.covered), len(revised.selected)) > (len(selection.covered), len(selection.selected))
-    return candidates, revised if improves else replace(selection, reserve=tuple(f for f in candidates if f not in selection.selected))
+    return candidates, revised if (len(revised.covered), len(revised.selected)) > (len(selection.covered), len(selection.selected)) else replace(
+        selection, reserve=tuple(f for f in candidates if f not in selection.selected))
 
 
 def run_pipeline(loaded: LoadedEnvironment, out: Path, request: SynthesisRequest | None = None, *,
@@ -330,9 +298,8 @@ def run_pipeline(loaded: LoadedEnvironment, out: Path, request: SynthesisRequest
         stream, sorted((fid, [(asdict(a[0]), contracts.artifact_payload(a[1]), contracts.artifact_payload(a[2])) for a in b])
                        for fid, b in admitted.items()), budget.total, dict(budget.by_phase), dict(rejected)])))
     if snapshot is not None:
-        materialized = "".join(contracts.encode_artifact(family) + "\n" for family in candidates).encode()
-        stored = json.loads((out / "sampler" / "resume_manifest.json").read_text(encoding="utf-8")).get("source_stream_sha256")
-        if contracts.sha256(materialized) != file_sha256(out / "sampler" / SAMPLER_FILES[0]) or stored != stream_sha:
+        if (contracts.sha256("".join(contracts.encode_artifact(f) + "\n" for f in candidates).encode()) != file_sha256(out / "sampler" / SAMPLER_FILES[0])
+                or json.loads((out / "sampler" / "resume_manifest.json").read_text(encoding="utf-8")).get("source_stream_sha256") != stream_sha):
             raise ValueError("resume snapshot candidate mismatch")
         return snapshot
     selection = selector(candidates, feasible, request, limit, weights)
@@ -341,10 +308,12 @@ def run_pipeline(loaded: LoadedEnvironment, out: Path, request: SynthesisRequest
         candidates, selection = _gap_fill(loaded, pool, identity, request, budget, explore, archive, selection, feasible, limit, remaining, feed)
     rewrites, live_report, episodes = dict[str, str](), dict[str, Any](), list[JSONObject]()
     if live:
-        discovery = {"llm_calls": 0, "llm_tokens": 0, "pass_at_k": "unmeasured", "selected_families": len(selection.selected),
-                     "tasks": sum(len(f.members) for f in selection.selected), "covered": sorted(selection.covered),
-                     "coverage": len(selection.covered) / len(feasible) if feasible else 1.0,
-                     "write_tools": sorted({t for f in selection.selected for m in f.members for t, _ in m.bd.write_multiset})}
+        discovery = {
+            "llm_calls": 0, "llm_tokens": 0, "pass_at_k": "unmeasured", "selected_families": len(selection.selected),
+            "tasks": sum(len(f.members) for f in selection.selected), "covered": sorted(selection.covered),
+            "coverage": len(selection.covered) / len(feasible) if feasible else 1.0,
+            "write_tools": sorted({t for f in selection.selected for m in f.members for t, _ in m.bd.write_multiset}),
+        }
         selection, rewrites, episodes, live_report = refine_families(
             loaded, selection, admitted, feasible, request, limit, weights, work, request_sha256=key,
             verbalizer_backend=verbalizer_backend, teacher_factory=teacher_factory, auditor_backend=auditor_backend,
@@ -352,10 +321,10 @@ def run_pipeline(loaded: LoadedEnvironment, out: Path, request: SynthesisRequest
             check_gateway=check_gateway, resume=resume)
         live_report["discovery"] = discovery
     chosen = [a for f in selection.selected for a in admitted[f.family_id]]
-    blueprints = [replace(bp, instruction=rewrites.get(bp.task_id, bp.instruction), seed_override_path=override)
-                  if live or override else bp for _, _, bp, *_ in chosen]
-    tasks = diversity.split_tasks(blueprints, rng_seed=request.rng_seed, dev_ratio=request.dev_ratio,
-                                  workspace_reads={a[2].task_id: a[0].workspace_paths for a in chosen})
+    tasks = diversity.split_tasks(
+        [replace(bp, instruction=rewrites.get(bp.task_id, bp.instruction), seed_override_path=override) if live or override else bp for _, _, bp, *_ in chosen],
+        rng_seed=request.rng_seed, dev_ratio=request.dev_ratio, workspace_reads={a[2].task_id: a[0].workspace_paths for a in chosen},
+    )
     split_resources: dict[tuple[str, str], set[str]] = defaultdict(set)
     for (member, *_), task in zip(chosen, tasks, strict=True):
         for kind, names in (("entity", task.primary_entities), ("path", member.workspace_paths), ("family", (task.scenario_family,))):
@@ -369,9 +338,8 @@ def run_pipeline(loaded: LoadedEnvironment, out: Path, request: SynthesisRequest
         "static_rename": verify_static_rename_invariance(loaded), "static_mechanisms": sorted(map(repr, static.mechanisms))}
     explore_cells = len({m.bd for f in candidates if f.source_kind == "explore" for m in f.members})
     summary: JSONObject = {"domain": loaded.spec_pack.domain_id, "llm_calls": 0, "llm_tokens": 0,
-        "invocations": budget.total, "by_phase": {k: v for k, v in budget.by_phase.items()},
-        "cells_occupied": explore_cells, "explore_cells_occupied": explore_cells,
-        "all_source_cells_occupied": len({m.bd for f in candidates for m in f.members}),
+        "invocations": budget.total, "by_phase": {k: v for k, v in budget.by_phase.items()}, "cells_occupied": explore_cells,
+        "explore_cells_occupied": explore_cells, "all_source_cells_occupied": len({m.bd for f in candidates for m in f.members}),
         "selected_families": len(selection.selected), "tasks": len(tasks),
         "boundary_twins": sum(f.source_kind == "boundary_twin" for f in selection.selected),
         "write_tools": cast(list[JSONValue], sorted({t for a in chosen for t, _ in a[0].bd.write_multiset})),

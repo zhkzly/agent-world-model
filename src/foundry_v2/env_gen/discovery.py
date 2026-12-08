@@ -260,7 +260,7 @@ def _rekey(
             keys = loaded.primary_keys[table]
             fields = (
                 [c for c in cap.disambiguator_columns if c in names and c not in id_cols]
-                if cap and cap.label_column in names and cap.label_column not in in_unique else []
+                if cap and cap.label_column in names and cap.label_column not in in_unique and cap.label_column not in id_cols else []
             )
             if twin is None and cap is not None and len(keys) == 1 and fields and rows:
                 key = keys[0]

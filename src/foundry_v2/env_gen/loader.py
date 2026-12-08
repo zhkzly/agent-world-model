@@ -375,9 +375,10 @@ def infer_capabilities(spec: SpecPack) -> EnvCapabilities:
                 or (opt_strs[0] if not req and tool.name.startswith(search_prefixes) and len(opt_strs) == 1 else "")
             )
             if query_arg:
-                disambig = tuple(k for k in entity.natural_keys[1:] if k not in entity.primary_key)
-                searches.append(EntitySearchCapability(entity.table, tool.name, query_arg, entity.natural_keys[0], disambig))
-                break
+                non_id = [k for k in entity.natural_keys if k not in all_pks and not any(k.endswith(f"_{pk}") for pk in all_pks)]
+                if keys_ord := non_id or [k for k in entity.natural_keys if k not in entity.primary_key]:
+                    searches.append(EntitySearchCapability(entity.table, tool.name, query_arg, keys_ord[0], tuple(keys_ord[1:])))
+                    break
 
     ws_cap: WorkspaceCapability | None = None
     ws_writes = [t for t in spec.tools if t.is_write and t.mutates_workspace_paths]

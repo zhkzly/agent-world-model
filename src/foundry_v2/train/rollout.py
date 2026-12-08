@@ -30,6 +30,7 @@ from foundry_v2.run_bundle import RunBundleWriter, RunEnvironment, RunMeta, Tria
 from foundry_v2.runner import DriverCall, DriverDecision, PolicyDriver, chat_tools, run_episode, summarize_episodes
 from foundry_v2.task_spec import LoadedTaskDataset, check_static, load_task_dataset
 from foundry_v2.task_spec.blueprint import TaskBlueprint, compile_blueprint, effective_seed_path
+from foundry_v2.task_spec.dataset import env_ref_from_loaded
 from foundry_v2.task_spec.replay import effective_workspace_path, run_witness
 from foundry_v2.train.qlora import ensure_nofile_limit
 from foundry_v2.types import JSONValue, ToolSpec, canonical_json_bytes, is_json_object
@@ -453,11 +454,15 @@ def _clinic_episodes(loaded: LoadedEnvironment, bench_dir: Path, driver_factory:
 def _load_eval_tasks(taskset_dir: Path, bundle_paths: Sequence[Path],
                      split: str) -> tuple[LoadedTaskDataset, list[TaskBlueprint], dict[str, LoadedEnvironment]]:
     dataset = load_task_dataset(taskset_dir)
+    if ("sealed_ood" in dataset.meta.splits) != (split == "sealed_ood"):
+        raise ValueError(f"{taskset_dir}: sealed_ood TaskDataset mismatch with split={split!r}")
     bundles: dict[str, LoadedEnvironment] = {}
     for path in bundle_paths:
         bundle = load_env_package(path)
         domain = bundle.spec_pack.domain_id
         check_domains((domain,), (domain,))
+        if (bundle.policy_role == "sealed_ood_eval") != (split == "sealed_ood"):
+            raise ValueError(f"{domain}: policy_role={bundle.policy_role!r} disallowed for split={split!r}")
         if domain in bundles:
             raise ValueError(f"duplicate bundle for domain {domain}")
         bundles[domain] = bundle
@@ -465,6 +470,9 @@ def _load_eval_tasks(taskset_dir: Path, bundle_paths: Sequence[Path],
     if not tasks:
         raise ValueError(f"{taskset_dir} has no tasks in split {split}")
     check_domains((task.domain_id for task in tasks), bundles)
+    for dom in {task.domain_id for task in tasks}:
+        if env_ref_from_loaded(bundles[dom]) != dataset.meta.environments[dom]:
+            raise ValueError(f"{dom}: mounted EnvPackage digests disagree with TaskDataset")
     return dataset, tasks, bundles
 
 
@@ -596,7 +604,7 @@ def main_eval_local(argv: Sequence[str] | None = None) -> int:
     mode.add_argument("--clinic", action="store_true")
     mode.add_argument("--tasks", type=Path)
     parser.add_argument("--bundle", type=Path, action="append", default=[])
-    parser.add_argument("--split", choices=("train", "dev_holdout"), default="dev_holdout")
+    parser.add_argument("--split", choices=("train", "dev_holdout", "sealed_ood"), default="dev_holdout")
     parser.add_argument("--base-model", "--model", default=QWEN_MODEL)
     parser.add_argument("--adapter", type=Path)
     parser.add_argument("--max-turns", type=int, default=12)

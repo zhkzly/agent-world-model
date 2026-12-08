@@ -13,7 +13,13 @@ from foundry_v2.env_gen.loader import file_sha256
 from foundry_v2.rsi.dataset import QWEN_MODEL, export_verified_sft
 from foundry_v2.rsi.diagnose import SEALED_OOD_DOMAINS, Row, check_domains, episode_view
 from foundry_v2.rsi.dpo import build_contrastive_dpo_pairs
-from foundry_v2.run_bundle import LoadedRunBundle, load_run_bundle
+from foundry_v2.run_bundle import (
+    LoadedRunBundle,
+    load_run_bundle,
+    reject_symlink,
+    verify_sha256_manifest,
+    write_sha256_manifest,
+)
 from foundry_v2.task_spec import (
     LoadedTaskDataset,
     PublicTask,
@@ -26,11 +32,6 @@ DERIVED_DATASET_SCHEMA = "foundry-derived-dataset/1"
 type PublishPurpose = Literal["train_sft", "train_dpo", "eval_benchmark", "full_archive"]
 type TrainFormat = Literal["sft", "dpo"]
 _PURPOSES = frozenset({"train_sft", "train_dpo", "eval_benchmark", "full_archive"})
-
-
-def _reject_symlink(path: Path, label: str = "path") -> None:
-    if path.is_symlink():
-        raise ValueError(f"{label} cannot be a symlink: {path}")
 
 
 def _load_bundle(source: Path | LoadedRunBundle) -> LoadedRunBundle:
@@ -164,25 +165,34 @@ def _emit_eval_splits(
     if dev_run is not None and dev_run.meta.split != "dev_holdout":
         raise ValueError(f"dev_run must have split='dev_holdout', got {dev_run.meta.split!r}")
     if sealed_run is not None:
-        is_sealed = sealed_run.meta.split == "sealed_ood" or any(
-            e.policy_role == "sealed_ood_eval" for e in sealed_run.meta.environments.values()
-        )
-        if not is_sealed:
-            raise ValueError(f"sealed_run must be sealed_ood, got split={sealed_run.meta.split!r}")
-        rows = _sealed_run_rows(sealed_run)
-        if not rows:
+        if sealed_run.meta.split != "sealed_ood" or any(e.policy_role != "sealed_ood_eval" for e in sealed_run.meta.environments.values()):
+            raise ValueError(f"sealed_run must be sealed_ood with sealed_ood_eval role, got split={sealed_run.meta.split!r}")
+        if not sealed_run.trials:
             raise ValueError("sealed_run contains 0 trials")
+    pub_tasks = load_public_tasks(taskset_dir) if taskset_dir is not None else ()
+    taskset_digest = verify_task_dataset(taskset_dir) if taskset_dir is not None else None
+    dev_tasks = [t for t in pub_tasks if t.split == "dev_holdout"]
+    sealed_tasks = [t for t in pub_tasks if t.split == "sealed_ood"]
+    if sealed_tasks:
+        if dev_run is not None:
+            raise ValueError("cannot mix dev_run with sealed_ood TaskDataset")
+        if sealed_run is not None:
+            if sealed_run.meta.taskset_kind != "task_dataset" or sealed_run.meta.taskset_digest != taskset_digest:
+                raise ValueError(f"sealed_run taskset mismatch against sealed_ood TaskDataset {taskset_digest}")
+            run_digests["sealed_ood"] = sealed_run.digest
+        counts["sealed_ood"] = _write_jsonl(out_dir / "splits" / "sealed_ood.jsonl", _public_eval_rows(sealed_tasks, sealed_run, "sealed_ood"))
+        domains.update(t.domain_id for t in sealed_tasks)
+        return counts, domains, taskset_digest, run_digests
+    if sealed_run is not None:
+        rows = _sealed_run_rows(sealed_run)
         counts["sealed_ood"] = _write_jsonl(out_dir / "splits" / "sealed_ood.jsonl", rows)
         domains.update(str(r["domain_id"]) for r in rows)
         run_digests["sealed_ood"] = sealed_run.digest
     if taskset_dir is not None:
-        taskset_digest = verify_task_dataset(taskset_dir)
         if dev_run is not None and dev_run.meta.taskset_digest != taskset_digest:
             raise ValueError(f"dev_run taskset_digest {dev_run.meta.taskset_digest} != TaskDataset {taskset_digest}")
-        dev_tasks = [t for t in load_public_tasks(taskset_dir) if t.split == "dev_holdout"]
         if dev_tasks:
-            rows = _public_eval_rows(dev_tasks, dev_run, "dev_holdout")
-            counts["dev_holdout"] = _write_jsonl(out_dir / "splits" / "dev_holdout.jsonl", rows)
+            counts["dev_holdout"] = _write_jsonl(out_dir / "splits" / "dev_holdout.jsonl", _public_eval_rows(dev_tasks, dev_run, "dev_holdout"))
             domains.update(t.domain_id for t in dev_tasks)
             if dev_run is not None:
                 run_digests["dev_holdout"] = dev_run.digest
@@ -196,22 +206,17 @@ def _emit_eval_splits(
 
 
 def _write_manifest(out_dir: Path, card: Row) -> None:
-    card_path = out_dir / "dataset_card.json"
-    card_path.write_text(json.dumps(card, indent=2, sort_keys=True, ensure_ascii=False) + "\n", encoding="utf-8")
-    entries = [("dataset_card.json", file_sha256(card_path)), *sorted(card["files"].items())]
-    manifest_lines = [f"{digest}  {rel}" for rel, digest in entries]
-    (out_dir / "MANIFEST.sha256").write_text("\n".join(manifest_lines) + "\n", encoding="utf-8")
+    (out_dir / "dataset_card.json").write_text(json.dumps(card, indent=2, sort_keys=True, ensure_ascii=False) + "\n", encoding="utf-8")
+    write_sha256_manifest(out_dir, ("dataset_card.json", *sorted(card["files"])))
 
 
 def _clear_stale_splits(out_dir: Path) -> None:
-    splits_dir = out_dir / "splits"
-    if splits_dir.is_symlink():
+    if (splits_dir := out_dir / "splits").is_symlink():
         raise ValueError(f"splits/ cannot be a symlink: {splits_dir}")
-    if splits_dir.is_dir():
-        for child in splits_dir.iterdir():
-            _reject_symlink(child, child.name)
-            if child.is_file():
-                child.unlink()
+    for child in splits_dir.iterdir() if splits_dir.is_dir() else ():
+        reject_symlink(child, child.name)
+        if child.is_file():
+            child.unlink()
 
 
 def publish_dataset(
@@ -230,79 +235,44 @@ def publish_dataset(
     """Publish a self-describing DerivedDataset bundle with strict split isolation."""
     if purpose not in _PURPOSES:
         raise ValueError(f"unsupported publish purpose: {purpose!r}")
-    _reject_symlink(out_dir, "out_dir")
-    t_run = _load_bundle(train_run) if train_run is not None else None
-    c_run = _load_bundle(chosen_run) if chosen_run is not None else None
-    r_run = _load_bundle(rejected_run) if rejected_run is not None else None
-    d_run = _load_bundle(dev_run) if dev_run is not None else None
-    s_run = _load_bundle(sealed_run) if sealed_run is not None else None
+    reject_symlink(out_dir, "out_dir")
+    t_run, c_run, r_run, d_run, s_run = (_load_bundle(x) if x is not None else None
+                                         for x in (train_run, chosen_run, rejected_run, dev_run, sealed_run))
     _clear_stale_splits(out_dir)
+    if purpose == "train_sft" and (taskset_dir is None or t_run is None or any((c_run, r_run, d_run, s_run))):
+        raise ValueError("train_sft requires taskset_dir and train_run only (no dev/sealed/dpo inputs)")
+    if purpose == "train_dpo" and (taskset_dir is None or c_run is None or r_run is None or any((t_run, d_run, s_run))):
+        raise ValueError("train_dpo requires taskset_dir, chosen_run, and rejected_run only")
+    if purpose == "eval_benchmark" and any((t_run, c_run, r_run)):
+        raise ValueError("eval_benchmark forbids train_run / chosen_run / rejected_run inputs")
+    if (t_run is not None and (c_run is not None or r_run is not None)) or ((c_run is None) != (r_run is None)):
+        raise ValueError("cannot mix train_run (sft) with chosen_run/rejected_run (dpo), and DPO requires both pairs")
 
-    row_counts: dict[str, int] = {}
-    domains: set[str] = set()
-    run_digests: dict[str, str] = {}
+    row_counts, domains, run_digests = dict[str, int](), set[str](), dict[str, str]()
     taskset_digest: str | None = None
     train_format: TrainFormat | None = None
-
-    if purpose == "train_sft":
-        if taskset_dir is None or t_run is None or any(x is not None for x in (c_run, r_run, d_run, s_run)):
-            raise ValueError("train_sft requires taskset_dir and train_run only (no dev/sealed/dpo inputs)")
-        ts = load_task_dataset(taskset_dir)
+    if t_run is not None or c_run is not None:
+        if taskset_dir is None:
+            raise ValueError(f"{purpose} train export requires taskset_dir")
+        if "sealed_ood" in (ts := load_task_dataset(taskset_dir)).meta.splits:
+            raise ValueError("sealed_ood TaskDataset forbidden in train export")
         taskset_digest = ts.digest
         train_format, row_counts["train"], doms, rdig = _emit_train_split(
-            out_dir, taskset=ts, train_run=t_run, chosen_run=None, rejected_run=None,
+            out_dir, taskset=ts, train_run=t_run, chosen_run=c_run, rejected_run=r_run,
             token_counter=token_counter, max_seq_tokens=max_seq_tokens,
         )
         domains.update(doms)
         run_digests.update(rdig)
-    elif purpose == "train_dpo":
-        if taskset_dir is None or c_run is None or r_run is None or any(x is not None for x in (t_run, d_run, s_run)):
-            raise ValueError("train_dpo requires taskset_dir, chosen_run, and rejected_run only")
-        ts = load_task_dataset(taskset_dir)
-        taskset_digest = ts.digest
-        train_format, row_counts["train"], doms, rdig = _emit_train_split(
-            out_dir, taskset=ts, train_run=None, chosen_run=c_run, rejected_run=r_run,
-            token_counter=token_counter, max_seq_tokens=max_seq_tokens,
-        )
-        domains.update(doms)
-        run_digests.update(rdig)
-    elif purpose == "eval_benchmark":
-        if any(x is not None for x in (t_run, c_run, r_run)):
-            raise ValueError("eval_benchmark forbids train_run / chosen_run / rejected_run inputs")
+    if purpose in ("eval_benchmark", "full_archive"):
         ecounts, doms, tdig, rdig = _emit_eval_splits(
-            out_dir, taskset_dir=taskset_dir, dev_run=d_run, sealed_run=s_run, require_nonempty=True,
-        )
-        row_counts.update(ecounts)
-        domains.update(doms)
-        taskset_digest = tdig
-        run_digests.update(rdig)
-    else:
-        has_sft = t_run is not None
-        has_dpo = c_run is not None or r_run is not None
-        if has_sft and has_dpo:
-            raise ValueError("full_archive cannot mix train_run (sft) with chosen_run/rejected_run (dpo)")
-        if has_dpo and (c_run is None or r_run is None):
-            raise ValueError("full_archive DPO requires both chosen_run and rejected_run")
-        if has_sft or has_dpo:
-            if taskset_dir is None:
-                raise ValueError("full_archive train export requires taskset_dir")
-            ts = load_task_dataset(taskset_dir)
-            taskset_digest = ts.digest
-            train_format, row_counts["train"], doms, rdig = _emit_train_split(
-                out_dir, taskset=ts, train_run=t_run, chosen_run=c_run, rejected_run=r_run,
-                token_counter=token_counter, max_seq_tokens=max_seq_tokens,
-            )
-            domains.update(doms)
-            run_digests.update(rdig)
-        ecounts, doms, tdig, rdig = _emit_eval_splits(
-            out_dir, taskset_dir=taskset_dir, dev_run=d_run, sealed_run=s_run, require_nonempty=False,
+            out_dir, taskset_dir=taskset_dir, dev_run=d_run, sealed_run=s_run, require_nonempty=(purpose == "eval_benchmark"),
         )
         row_counts.update(ecounts)
         domains.update(doms)
         taskset_digest = taskset_digest or tdig
         run_digests.update(rdig)
-        if not row_counts:
-            raise ValueError("full_archive requires at least one non-empty split input")
+    if not row_counts:
+        raise ValueError(f"{purpose} requires at least one non-empty split input")
 
     splits = [s for s in ("train", "dev_holdout", "sealed_ood") if s in row_counts]
     files = {f"splits/{s}.jsonl": file_sha256(out_dir / "splits" / f"{s}.jsonl") for s in splits}
@@ -387,90 +357,54 @@ def _verify_card_contract(card: Row, card_path: Path) -> tuple[list[str], str | 
 
 def verify_derived_dataset(out_dir: Path) -> Row:
     """Verify DerivedDataset card, MANIFEST.sha256, top-level & splits hygiene, and split purity."""
-    _reject_symlink(out_dir, "DerivedDataset directory")
+    reject_symlink(out_dir, "DerivedDataset directory")
     if not out_dir.is_dir():
         raise FileNotFoundError(out_dir)
     top_entries = set()
-    for child in out_dir.iterdir():
-        _reject_symlink(child, child.name)
-        top_entries.add(child.name)
+    for c in out_dir.iterdir():
+        reject_symlink(c, c.name)
+        top_entries.add(c.name)
     expected_top = {"dataset_card.json", "MANIFEST.sha256", "splits"}
     if top_entries != expected_top:
         raise ValueError(f"{out_dir}: unexpected or missing top-level entries {sorted(top_entries)} vs {sorted(expected_top)}")
-    card_path, manifest_path, splits_dir = out_dir / "dataset_card.json", out_dir / "MANIFEST.sha256", out_dir / "splits"
-    if not card_path.is_file() or not manifest_path.is_file() or not splits_dir.is_dir():
+    card_path, splits_dir = out_dir / "dataset_card.json", out_dir / "splits"
+    if not card_path.is_file() or not (out_dir / "MANIFEST.sha256").is_file() or not splits_dir.is_dir():
         raise ValueError(f"{out_dir}: malformed DerivedDataset entry types")
-    card = json.loads(card_path.read_text(encoding="utf-8"))
-    splits, train_fmt, files = _verify_card_contract(card, card_path)
-    manifest: dict[str, str] = {}
-    for line in manifest_path.read_text(encoding="utf-8").splitlines():
-        if not line.strip():
-            continue
-        digest, _, rel = line.partition("  ")
-        if len(digest) != 64 or not rel:
-            raise ValueError(f"{manifest_path}: malformed line {line!r}")
-        manifest[rel] = digest
-    expected_files = {"dataset_card.json", *files.keys()}
-    if set(manifest) != expected_files:
-        raise ValueError(f"{manifest_path}: file list mismatch {sorted(manifest)} vs {sorted(expected_files)}")
+    _, train_fmt, files = _verify_card_contract(card := json.loads(card_path.read_text(encoding="utf-8")), card_path)
     actual_splits = set()
-    for child in splits_dir.iterdir():
-        _reject_symlink(child, child.name)
-        if not child.is_file():
-            raise ValueError(f"unexpected entry under splits/: {child}")
-        actual_splits.add(f"splits/{child.name}")
+    for c in splits_dir.iterdir():
+        reject_symlink(c, c.name)
+        if not c.is_file():
+            raise ValueError(f"unexpected entry under splits/: {c}")
+        actual_splits.add(f"splits/{c.name}")
     if actual_splits != set(files):
         raise ValueError(f"unexpected or missing split files: disk={sorted(actual_splits)} card={sorted(files)}")
-    for rel, expected_sha in manifest.items():
-        target = out_dir / rel
-        _reject_symlink(target, rel)
-        actual_sha = hashlib.sha256(target.read_bytes()).hexdigest()
-        if actual_sha != expected_sha:
-            raise ValueError(f"{rel}: SHA-256 mismatch (expected {expected_sha}, got {actual_sha})")
-        if rel in files and files[rel] != expected_sha:
+    verify_sha256_manifest(out_dir, ["dataset_card.json", *files])
+    for rel, expected_sha in files.items():
+        if hashlib.sha256((out_dir / rel).read_bytes()).hexdigest() != expected_sha:
             raise ValueError(f"{rel}: card/manifest digest mismatch")
-    for split in splits:
-        rel = f"splits/{split}.jsonl"
-        count = _verify_split_rows(out_dir / rel, split, train_fmt)
-        if count != card["row_counts"][split]:
-            raise ValueError(f"{rel}: row count {count} != declared {card['row_counts'][split]}")
+        if _verify_split_rows(out_dir / rel, Path(rel).stem, train_fmt) != card["row_counts"][Path(rel).stem]:
+            raise ValueError(f"{rel}: row count != declared {card['row_counts'][Path(rel).stem]}")
     return cast(Row, card)
 
 
-def main(
-    argv: Sequence[str] | None = None,
-    *,
-    token_counter_loader: Callable[[str, bool], Any] | None = None,
-) -> int:
+def main(argv: Sequence[str] | None = None, *, token_counter_loader: Callable[[str, bool], Any] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="foundry dataset publish", description=__doc__)
     parser.add_argument("--purpose", choices=sorted(_PURPOSES), required=True)
     parser.add_argument("--out", type=Path, required=True)
-    parser.add_argument("--taskset", type=Path)
-    parser.add_argument("--train-run", type=Path)
-    parser.add_argument("--chosen-run", type=Path)
-    parser.add_argument("--rejected-run", type=Path)
-    parser.add_argument("--dev-run", type=Path)
-    parser.add_argument("--sealed-run", type=Path)
+    for flag in ("taskset", "train-run", "chosen-run", "rejected-run", "dev-run", "sealed-run"):
+        parser.add_argument(f"--{flag}", type=Path)
     parser.add_argument("--tokenizer", help=f"Optional HF tokenizer path/ID (e.g. {QWEN_MODEL}).")
     parser.add_argument("--local-files-only", action="store_true")
     parser.add_argument("--max-seq-tokens", type=int, default=4096)
     args = parser.parse_args(argv)
-    token_counter = None
-    if args.tokenizer:
-        if token_counter_loader is None:
-            raise ValueError("HF tokenizer requested without token_counter_loader (invoke via `foundry` CLI)")
-        token_counter = token_counter_loader(args.tokenizer, args.local_files_only)
+    if args.tokenizer and token_counter_loader is None:
+        raise ValueError("HF tokenizer requested without token_counter_loader (invoke via `foundry` CLI)")
+    token_counter = token_counter_loader(args.tokenizer, args.local_files_only) if args.tokenizer and token_counter_loader else None
     card = publish_dataset(
-        args.out,
-        purpose=cast(PublishPurpose, args.purpose),
-        taskset_dir=args.taskset,
-        train_run=args.train_run,
-        chosen_run=args.chosen_run,
-        rejected_run=args.rejected_run,
-        dev_run=args.dev_run,
-        sealed_run=args.sealed_run,
-        token_counter=token_counter,
-        max_seq_tokens=args.max_seq_tokens,
+        args.out, purpose=cast(PublishPurpose, args.purpose), taskset_dir=args.taskset, train_run=args.train_run,
+        chosen_run=args.chosen_run, rejected_run=args.rejected_run, dev_run=args.dev_run, sealed_run=args.sealed_run,
+        token_counter=token_counter, max_seq_tokens=args.max_seq_tokens,
     )
     print(json.dumps(card, indent=2, sort_keys=True))
     return 0

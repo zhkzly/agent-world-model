@@ -65,15 +65,12 @@ def split_tasks(tasks: list[TaskBlueprint], *, rng_seed: int = 0, dev_ratio: flo
     for task in tasks:
         family = root(f"family:{task.scenario_family}")
         paths = (*(workspace_reads or {}).get(task.task_id, ()), *(r.path_prefix for r in task.allowed_workspace_writes))
-        resources = [*(f"entity:{e}" for e in task.primary_entities), *(f"path:{task.domain_id}/{p}" for p in paths)]
-        for resource in resources:
+        for resource in (*(f"entity:{e}" for e in task.primary_entities), *(f"path:{task.domain_id}/{p}" for p in paths)):
             if (other := root(resource)) != family:
                 parents[other] = family
-    strata: dict[str, dict[str, list[str]]] = defaultdict(lambda: defaultdict(list))
-    owners: dict[str, str] = {}
+    strata, owners = defaultdict[str, dict[str, list[str]]](lambda: defaultdict(list)), dict[str, str]()
     for task in tasks:
-        component = root(f"family:{task.scenario_family}")
-        strata[owners.setdefault(component, task.domain_id)][component].append(task.task_id)
+        strata[owners.setdefault(comp := root(f"family:{task.scenario_family}"), task.domain_id)][comp].append(task.task_id)
     dev, rng = set[str](), random.Random(rng_seed)
     for groups in strata.values():
         target = round(sum(map(len, groups.values())) * dev_ratio)

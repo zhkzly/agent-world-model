@@ -24,16 +24,12 @@ def project_details(data: JSONObject, schema: JSONObject, related: list[JSONObje
         return {}
     projection: JSONObject = {}
     for name, definition in properties.items():
-        if not root and name not in data:
-            continue
-        items = definition.get("items") if isinstance(definition, dict) else None
-        fields = items.get("properties") if isinstance(items, dict) else None
-        if not isinstance(fields, dict) or not (shared := fields.keys() & related[0].keys()):
-            continue
-        expected: list[JSONValue] = [{k: row[k] for k in shared} for row in related]
-        if not state.projects(data.get(name), expected):
-            return None
-        projection[name] = expected
+        fields = (items.get("properties") if isinstance(items := definition.get("items"), dict) else None) if isinstance(definition, dict) else None
+        if (root or name in data) and isinstance(fields, dict) and (shared := fields.keys() & related[0].keys()):
+            expected: list[JSONValue] = [{k: row[k] for k in shared} for row in related]
+            if not state.projects(data.get(name), expected):
+                return None
+            projection[name] = expected
     return projection
 
 type ParentInsert = tuple[RowChange, state.ColumnPairs]
@@ -142,26 +138,21 @@ def obligations(
     creation_args: Mapping[tuple[str, tuple[JSONValue, ...]], JSONObject] | None = None,
     writers: Sequence[str] = (),
 ) -> tuple[tuple[WriteRule, ...], tuple[RowMatch | AggregateCheck, ...]]:
-    rules: list[WriteRule] = []
-    assertions: list[RowMatch | AggregateCheck] = []
-    counts: Counter[str] = Counter()
+    rules, assertions, counts, requirements = list[WriteRule](), list[RowMatch | AggregateCheck](), Counter[str](), dict[bytes, RowMatch]()
     inserts = [c for c in changes if c.op == "insert" and (open_pk_tables is None or c.table in open_pk_tables)]
     generated_keys, refs = insert_identities(loaded, seed or loaded.seed_db, inserts, creation_args or {}, writers)
-    generated = [c for c in inserts if generated_keys[id(c)]]
     stable: dict[int, JSONObject] = {
         id(c): {col: value for col, value in (c.after or {}).items() if col not in
                 generated_keys[id(c)].union(src for p, cols in refs[id(c)] for src, dst in cols if dst in generated_keys[id(p)])}
-        for c in generated
+        for c in inserts if generated_keys[id(c)]
     }
-    requirements: dict[bytes, RowMatch] = {}
-    for c in generated:
+    for c in inserts:
+        if id(c) not in stable:
+            continue
         links = tuple(RowReference(tuple(src for src, _ in cols), p.table, tuple(dst for _, dst in cols), stable[id(p)])
                       for p, cols in refs[id(c)])
-        selector = stable[id(c)]
-        identity = canonical_json_bytes([c.table, selector, [
-            [list(r.columns), r.parent_table, list(r.parent_columns), r.parent_where] for r in links]])
-        existing = requirements.get(identity)
-        requirements[identity] = RowMatch(c.table, selector, {}, 1 if existing is None else existing.count + 1, True, links)
+        identity = canonical_json_bytes([c.table, stable[id(c)], [[list(r.columns), r.parent_table, list(r.parent_columns), r.parent_where] for r in links]])
+        requirements[identity] = RowMatch(c.table, stable[id(c)], {}, 1 if (existing := requirements.get(identity)) is None else existing.count + 1, True, links)
     assertions.extend(requirements.values())
     for change in changes:
         table, key, after = change.table, state.row_key(loaded, change), change.after

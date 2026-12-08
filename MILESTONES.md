@@ -2,16 +2,13 @@
 
 **Plan Epoch**: `v2`  
 **Constraint Anchor**: [`CHARTER.md`](CHARTER.md)  
-**Active Milestone**: `M7` *(Queued — awaiting M7 Pre-Code Plan Audit)*  
+**Active Milestone**: `M8a` *(Queued)*  
 **Active Detour**: *(none — if set, include `Return to: <milestone>`)*  
 **Hardware Note**: Remote RTX 5090 (`wsl5090`) is offline; `M5` executes on `desktop` (`RTX 3060 12GB`, satisfying `C-05` `<= 12,000 MB` VRAM budget).
 
 ---
 
 ## Active Roadmap
-
-### M7 — `foundry spec-audit` (`rsi/`), De-Collapsed Upstream Entry A/C & Generic Second `sealed_ood` Contract *(Queued)*
-- Offline deterministic 4-gate `spec-audit` (`EnvPackage + TaskDataset`), flat `archive.jsonl`, Entry A (dirty-doc entropy + 1–2-hop citation slice) & Entry C (`niche_target` exclusion + friction ops), and generic `sealed_ood` split/`policy_role` isolation (`C-08`/`NO-07`); also carry M6 Delivery Audit follow-ups: guard FK `label_column` in `discovery.py:263`/`loader.py:378` and lift `task_gen/explore.py` rough-env write-tool/chronology coverage (respecting 75% AST caps).
 
 ### M8a — Pre-Scale RL/DPO Bugfix Gate (7 M5 Root-Cause Fixes) & 3060 Small-Scale Ablation *(Queued)*
 - Fix `grpo.py` (bucket starvation, `over_ref` denominator, warmup step-0 `lr=0`, Round-0 dev baseline), `dpo.py`/`rsi/dpo.py`/`publish.py` (`--length-norm`, bucket/polarity caps, dev selection), and `scorecard.py` cross-stage `max_steps` false warning; verify on 2–3 domains on 3060.
@@ -55,6 +52,9 @@
 
 ### M6 — Low-Barrier `EnvGen` (Stage 0a/0b), Capability Fixes & End-to-End Timeouts *(done)*
 - `[x]` Unbound Stage 0a verbatim `PolicyClause` grounding from Stage 0b compiler-derived shell lowering (`EntitySpec.source_ref=None`, `CHARTER.md` §6 Amendment), added pre-Stage-3 1-round `shell_heal`, Stage 1 PK/FK rekeyability & workspace list-object validation, `loader.py` capability disambiguation, `admission.py` isolated-refusal `hop_depth`, and end-to-end `--timeout` (`240s`); both unmodified rough probes (`p1`, `p2`) passed `foundry build-env` one-shot (`qualified=true`, `report.json` `127`/`125` lines) + 0-LLM `foundry v4-discover` (`6`/`5` tasks, `split_leakage=0`), with all 448 offline tests + 75% AST caps + `C-02` `clinic_ops` freeze green (`Plan Audit Verdict: PASS` 2026-12-08; `Delivery Audit Verdict: PASS` 2026-12-08).
+
+### M7 — `foundry spec-audit` (`rsi/`), Entry A/C, Generic `sealed_ood` & M6 Follow-Ups *(done)*
+- `[x]` Added offline 0-LLM/0-GPU 4-gate `spec-audit` (`spec_audit.py`), flat `archive.jsonl`, Entry A (`slice`) & Entry C (`niche`), `foundry seal-ood` + generic fail-closed `sealed_ood`/`sealed_ood_eval` `C-08` isolation across `run_bundle`/`task_spec`/`rsi`/`train`, and M6 follow-ups (`discovery.py`, `loader.py`, `compiler.py`, `explore.py`, `boundaries.py`, `audit.py`); real rough probes `p1`/`p2` lifted to `3/3` write tools (`13`/`17` tasks, `1`/`3` boundary twins, `coverage 0.9145`/`0.8482`), `spec-audit` 4/4 PASS (`p2` novelty `0.789`), `seal-ood` + `regrade diff=0`, `452 passed, 4 skipped`, all 9 AST layers `<= 75%` caps, `C-02` `clinic_ops` untouched (`Plan Audit Verdict: PASS` 2026-12-08 Round-3; `Delivery Audit Verdict: PASS` 2026-12-08 Round-2).
 
 ---
 

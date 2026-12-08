@@ -76,9 +76,9 @@ def observable_driver(witness: EpisodeRecord, identity_fields: frozenset[str]) -
         return replace(decision, calls=tuple(
             replace(c, raw_arguments=cast(types.JSONObject, bind(c.raw_arguments)))
             if isinstance(c.raw_arguments, dict) else c for c in decision.calls))
-    previous_turns = ((), *(turn.calls for turn in witness.turns[:-1]))
     steps = [partial(step, previous=prior, decision=replay.replay_decision(raw))
-             for prior, raw in zip(previous_turns, cast(list[types.JSONObject], witness.to_public_view()["turns"]), strict=False)]
+             for prior, raw in zip(((), *(t.calls for t in witness.turns[:-1])),
+                                   cast(list[types.JSONObject], witness.to_public_view()["turns"]), strict=False)]
     return ScriptedDriver(steps, max_turns=witness.policy.max_turns)
 
 def _instruction(loaded: LoadedEnvironment, ops: Sequence[contracts.CallStep], reads: Sequence[contracts.TurnGroup],
@@ -103,8 +103,8 @@ def _instruction(loaded: LoadedEnvironment, ops: Sequence[contracts.CallStep], r
 
 def _pooled_lookup(ledger: Sequence[LedgerEntry], target: contracts.CallStep, loaded: LoadedEnvironment, *,
                    receipt: types.JSONObject | None = None) -> tuple[LedgerEntry, str]:
-    token = next((k for k in target.arguments if token_field(k)), "")
-    tables = next(t.mutates_tables for t in loaded.spec_pack.tools if t.name == target.tool_name)
+    token, tables = next((k for k in target.arguments if token_field(k)), ""), next(
+        t.mutates_tables for t in loaded.spec_pack.tools if t.name == target.tool_name)
     bound = {k: v for k, v in target.arguments.items() if k != token}
     for entry in reversed(ledger):
         if (entry.is_write or not entry.returned_ok or not token or entry.arguments.get(token) != target.arguments[token]
@@ -115,9 +115,8 @@ def _pooled_lookup(ledger: Sequence[LedgerEntry], target: contracts.CallStep, lo
                 keys = loaded.primary_keys[table]
                 if len(keys) != 1 or not isinstance(value := row.get(keys[0]), str):
                     continue
-                if receipt is not None and receipt.get(keys[0]) == value and types.json_fields_match(row, bound):
-                    return entry, value
-                if receipt is None and bound.keys() <= row.keys() and not types.json_fields_match(row, bound):
+                if ((receipt is not None and receipt.get(keys[0]) == value and types.json_fields_match(row, bound))
+                        or (receipt is None and bound.keys() <= row.keys() and not types.json_fields_match(row, bound))):
                     return entry, value
     raise ValueError("missing decisive pooled receipt lookup")
 
@@ -215,22 +214,22 @@ def rewritten_targets_are_unique(loaded: LoadedEnvironment, admitted: Accepted, 
     scopes: list[tuple[str, tuple[str, str]]] = []
     for call in calls:
         for a, b, column in distinct_roles(pool.tables, tools[call.tool_name]):
-            if not {a, b} <= call.arguments.keys():
-                continue
-            roles = (a.removesuffix(f"_{column}").replace("_", " "), b.removesuffix(f"_{column}").replace("_", " "))
-            if (clauses := directional_clauses(instruction, roles)) is None:
-                return False
-            left, right = (pool.argument_targets(call, role=arg) for arg in (a, b))
-            shared = "\n" + "\n".join(str(v) for key in sorted(left & right) for v in pool.rows[key].fields.values()
-                                     if type(v) in (int, str) and replay.token_visible(str(v), instruction))
-            for scoped, own, opposite in ((left - right, clauses[0], clauses[1]), (right - left, clauses[1], clauses[0])):
-                if not (scoped := scoped & targets.keys()):
+            if {a, b} <= call.arguments.keys():
+                if (clauses := directional_clauses(instruction, (a.removesuffix(f"_{column}").replace("_", " "),
+                                                                 b.removesuffix(f"_{column}").replace("_", " ")))) is None:
                     return False
-                scopes.extend((key, (own + shared, opposite + shared)) for key in sorted(scoped))
-    unscoped = sorted(targets.keys() - {key for key, _ in scopes})
-    bindings = [(key, instruction) for key in unscoped] + scopes
-    return natural_attribute_uniqueness_ok(instruction, [targets[key] for key, _ in bindings], loaded.seed_db, loaded.primary_keys,
-                                           loaded.spec_pack, loaded.seed_workspace, locators=[context for _, context in bindings])
+                left, right = (pool.argument_targets(call, role=arg) for arg in (a, b))
+                shared = "\n" + "\n".join(str(v) for key in sorted(left & right) for v in pool.rows[key].fields.values()
+                                         if type(v) in (int, str) and replay.token_visible(str(v), instruction))
+                for scoped, own, opposite in ((left - right, clauses[0], clauses[1]), (right - left, clauses[1], clauses[0])):
+                    if not (scoped := scoped & targets.keys()):
+                        return False
+                    scopes.extend((key, (own + shared, opposite + shared)) for key in sorted(scoped))
+    bindings = [(k, instruction) for k in sorted(targets.keys() - {k for k, _ in scopes})] + scopes
+    return natural_attribute_uniqueness_ok(
+        instruction, [targets[key] for key, _ in bindings], loaded.seed_db, loaded.primary_keys,
+        loaded.spec_pack, loaded.seed_workspace, locators=[ctx for _, ctx in bindings],
+    )
 
 def ground_candidate(family: contracts.CandidateFamily, member: contracts.CandidateMember, loaded: LoadedEnvironment,
                      verification: LoadedEnvironment, compiler: Compiler, screener: Screener) -> Accepted:

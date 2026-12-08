@@ -381,11 +381,16 @@ def _heal_shell_pre_stage3(
     session.stage_result().update(passed=True, **heal_metrics)
     for subdir in ("seed", "runtime"):
         rmtree(out / subdir, ignore_errors=True)
-    (out / "qualification" / "discovery_graph.json").unlink(missing_ok=True)
+    for stale_file in ("discovery_graph.json", "policy_index.json"):
+        (out / "qualification" / stale_file).unlink(missing_ok=True)
     for stale_stage in ("stage1", "stage2", "public_discovery", "hidden_sensitivity"):
         session.report["stage_results"].pop(stale_stage, None)
-    for stale_key in ("seed_workspace_doc_count", "discovery_graph_path", "discovery_summary"):
+    for stale_key in (
+        "seed_workspace_doc_count", "discovery_graph_path", "discovery_summary",
+        "public_write_tool_count", "rekeyed_deterministic", "attribute_sensitive", "workspace_sensitive",
+    ):
         session.report.pop(stale_key, None)
+    session.report.update(seed_row_count=None, fk_depth=None, policy_count=0, policy_index_path=None)
     save_spec_pack(healed, out / "spec_pack.json")
     write_env_toml(out, healed, builder=builder_name, seed_workspace=False)
     session.report.update(tool_count=len(healed.tools), table_count=len(healed.entities))

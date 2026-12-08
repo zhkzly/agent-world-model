@@ -69,16 +69,25 @@ class BoundaryCandidateSource:
                         def sample(point: int, fixed: int, op: Operation = op, timed: bool = timed, variable: str = variable) -> ToolObservation:
                             call = op.call if timed else replace(op.call, arguments=op.call.arguments | {variable: point})
                             return probe(env, call, clock_text(point if timed else fixed))
-                        for fixed in dict.fromkeys((op.floor + lower,) if timed else (max(default, op.floor), op.floor)):
+                        probe_clocks = (op.floor + lower, max(default, op.floor)) if op.floor else (default,)
+                        first: tuple[int, ToolObservation] | None = None
+                        for fixed in dict.fromkeys(probe_clocks if timed else (max(default, op.floor), op.floor or default)):
                             start = fixed if timed else cast(int, scalar)
                             interior = sample(start, fixed)
+                            first = first or (fixed, interior)
                             if interior["ok"]:
                                 break
+                        else:
+                            if timed and first is not None:
+                                fixed, interior = first
                         entry["interior_clock_utc"] = clock_text(fixed)
                         if not interior["ok"]:
                             entry["error_code"] = interior["error"]["code"] if interior["error"] else None
                             continue
-                        directions = (-1, 1) if not timed else (*((-1,) if lower else ()), *((1,) if upper is not None else ()))
+                        directions = (-1, 1) if not timed else (
+                            *((-1,) if (lower > 0 or upper is not None) and fixed > op.floor else ()),
+                            *((1,) if lower > 0 or upper is not None else ()),
+                        )
                         edges: list[JSONValue] = []
                         for direction in directions:
                             edge = adjacent_edge(partial(sample, fixed=fixed), start, direction, hints.get(direction))

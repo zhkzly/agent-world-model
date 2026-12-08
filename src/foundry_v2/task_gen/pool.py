@@ -278,17 +278,13 @@ def next_page(schema: JSONObject, args: JSONObject, data: JSONValue) -> JSONObje
         return None
     fields = properties(schema)
     for param, field in fields.items():
-        if (param.endswith(("cursor", "page_token")) and (token := data.get(f"next_{param}", data.get(param)))
-                and token != args.get(param)):
+        if (param.endswith(("cursor", "page_token")) and (token := data.get(f"next_{param}", data.get(param))) and token != args.get(param)):
             return {param: token}
-        if not param.endswith("_before") or field.get("format") != "date-time":
-            continue
         limit = args.get("limit", fields.get("limit", {}).get("default", fields.get("limit", {}).get("maximum")))
-        if not isinstance(limit, int) or not any(isinstance(v, list) and len(v) >= limit for v in data.values()):
-            continue
-        stem = param.removesuffix("_before")
-        events = [ts for _, row, _ in records(data) for key, v in row.items()
-                  if (key == stem or key.startswith(stem + "_")) and (ts := event_time(v)) is not None]
-        if events:
-            return {param: clock_text(min(events))}
+        if (param.endswith("_before") and field.get("format") == "date-time" and isinstance(limit, int)
+                and any(isinstance(v, list) and len(v) >= limit for v in data.values())):
+            stem = param.removesuffix("_before")
+            if events := [ts for _, row, _ in records(data) for key, v in row.items()
+                          if (key == stem or key.startswith(stem + "_")) and (ts := event_time(v)) is not None]:
+                return {param: clock_text(min(events))}
     return None

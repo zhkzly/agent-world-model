@@ -259,16 +259,14 @@ class FoundryVerlAdapter:
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="foundry export verl-prompts", description="Export verl-compatible RL prompts.")
-    parser.add_argument("--taskset", type=Path, required=True)
-    parser.add_argument("--bundle", type=Path, action="append", required=True)
-    parser.add_argument("--out", type=Path, required=True)
-    parser.add_argument("--split", choices=("train", "dev_holdout"), default="train")
-    parser.add_argument("--max-turns", type=int, default=12)
+    for flag, kw in (("--taskset", {"type": Path, "required": True}), ("--bundle", {"type": Path, "action": "append", "required": True}),
+                     ("--out", {"type": Path, "required": True}), ("--split", {"choices": ("train", "dev_holdout"), "default": "train"}),
+                     ("--max-turns", {"type": int, "default": 12})):
+        parser.add_argument(flag, **kw)
     args = parser.parse_args(argv)
     if args.max_turns < 1:
         parser.error("--max-turns must be >= 1")
-    summary = export_verl_prompts(args.taskset, args.bundle, args.out, split=args.split, max_turns=args.max_turns)
-    print(json.dumps(summary, sort_keys=True))
+    print(json.dumps(export_verl_prompts(args.taskset, args.bundle, args.out, split=args.split, max_turns=args.max_turns), sort_keys=True))
     return 0
 
 

@@ -76,8 +76,8 @@ def task_index(manifest: TaskManifest) -> dict[TaskKey, Row]:
         domain, task = row.get("domain_id", domain), row.get("task_id", task)
         if not isinstance(domain, str) or not isinstance(task, str) or (domain, task) in indexed:
             raise ValueError(f"missing or duplicate task identity: {(domain, task)}")
-        if domain in SEALED_OOD_DOMAINS:
-            raise ValueError(f"sealed OOD domain: {domain}")
+        if domain in SEALED_OOD_DOMAINS or row.get("split") == "sealed_ood":
+            raise ValueError(f"sealed OOD domain or split: {domain}")
         indexed[domain, task] = row
     return indexed
 

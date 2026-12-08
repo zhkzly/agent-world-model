@@ -12,11 +12,13 @@ from contextlib import ExitStack, closing, redirect_stdout
 from dataclasses import replace
 from functools import partial
 from pathlib import Path
+from shutil import copyfile
 from tempfile import TemporaryDirectory
+from typing import Any
 
 _COMMANDS = (
     "verify-freeze", "serve-mcp", "build-env", "v4-discover", "synthesize",
-    "audit", "run", "dataset", "export", "train", "eval", "scorecard", "rsi",
+    "audit", "run", "dataset", "export", "train", "eval", "scorecard", "rsi", "spec-audit", "seal-ood",
 )
 
 
@@ -52,6 +54,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         from foundry_v2.rsi.scorecard import main as scorecard_main
 
         return scorecard_main(args.args)
+    if cmd == "spec-audit":
+        return _spec_audit(args.args)
+    if cmd == "seal-ood":
+        return _seal_ood(args.args)
     from foundry_v2.rsi.orchestrator import main as rsi_main
     from foundry_v2.train.qlora import load_tokenizer
 
@@ -251,6 +257,145 @@ def _eval(argv: Sequence[str]) -> int:
     from foundry_v2.train.rollout import main_eval_clinic, main_eval_local
 
     return main_eval_clinic(args.args) if args.target == "clinic" else main_eval_local(args.args)
+
+
+def _spec_audit(argv: Sequence[str]) -> int:
+    from foundry_v2.rsi.spec_audit import audit_spec_bundle, sample_niche_brief, slice_dirty_corpus
+
+    parser = argparse.ArgumentParser(prog="foundry spec-audit", description="Deterministic spec/taskset audit & slicing.")
+    sub = parser.add_subparsers(dest="subcommand", required=True)
+    chk = sub.add_parser("check", help="Run 4-gate deterministic audit over an EnvPackage (+ optional TaskDataset).")
+    chk.add_argument("--bundle", type=Path, required=True)
+    chk.add_argument("--taskset", type=Path)
+    chk.add_argument("--archive", type=Path)
+    chk.add_argument("--record", action="store_true")
+    chk.add_argument("--min-novelty", type=float, default=0.25)
+    chk.add_argument("--require-taskset", action="store_true")
+    slc = sub.add_parser("slice", help="Entry A: operational policy entropy + 1-2 hop cross-doc citation slice.")
+    slc.add_argument("--input", type=Path, action="append", required=True)
+    slc.add_argument("--max-docs", type=int, default=4)
+    slc.add_argument("--max-hops", type=int, default=2)
+    slc.add_argument("--min-score", type=float, default=1.0)
+    nch = sub.add_parser("niche", help="Entry C: orthogonal domain-agnostic niche brief from flat archive.jsonl.")
+    nch.add_argument("--archive", type=Path)
+    nch.add_argument("--seed", type=int, default=0)
+    nch.add_argument("--exclude-domain", action="append", default=[])
+    nch.add_argument("--friction-count", type=int, default=3)
+    args = parser.parse_args(argv)
+    try:
+        if args.subcommand == "check":
+            res = audit_spec_bundle(
+                args.bundle, taskset_dir=args.taskset, archive_path=args.archive,
+                record=args.record, min_novelty=args.min_novelty, require_taskset=args.require_taskset,
+            )
+        elif args.subcommand == "slice":
+            res = slice_dirty_corpus(args.input, max_docs=args.max_docs, max_hops=args.max_hops, min_score=args.min_score)
+        else:
+            res = sample_niche_brief(
+                archive_path=args.archive, rng_seed=args.seed, exclude_domains=args.exclude_domain, friction_count=args.friction_count,
+            )
+    except (OSError, ValueError) as exc:
+        parser.exit(1, f"foundry spec-audit {args.subcommand}: {exc}\n")
+    print(json.dumps(res, indent=2, sort_keys=True))
+    return 0 if (args.subcommand != "check" or res["passed"]) else 1
+
+
+def _copy_tree_no_symlinks(src: Path, dst: Path) -> None:
+    from foundry_v2.run_bundle import reject_symlink
+
+    reject_symlink(src, str(src))
+    dst.mkdir(parents=True, exist_ok=True)
+    for item in sorted(src.iterdir()):
+        reject_symlink(item, str(item))
+        if item.name == "__pycache__":
+            continue
+        if item.is_dir():
+            _copy_tree_no_symlinks(item, dst / item.name)
+        elif item.is_file():
+            copyfile(item, dst / item.name)
+        else:
+            raise ValueError(f"unsupported filesystem entry in bundle: {item}")
+
+
+def seal_ood_benchmark(
+    bundle_dir: Path, taskset_dir: Path, out_bundle_dir: Path, out_taskset_dir: Path,
+) -> dict[str, Any]:
+    """Atomically clone and re-seal an EnvPackage + TaskDataset into an isolated sealed_ood benchmark."""
+    from foundry_v2.env_gen.loader import load_env_package, parse_env_toml, render_env_toml, write_env_manifest
+    from foundry_v2.rsi.diagnose import SEALED_OOD_DOMAINS
+    from foundry_v2.run_bundle import reject_symlink
+    from foundry_v2.task_spec.dataset import env_ref_from_loaded, load_task_dataset, write_task_dataset
+
+    for p, lbl in ((bundle_dir, "bundle_dir"), (taskset_dir, "taskset_dir"),
+                   (out_bundle_dir, "out_bundle_dir"), (out_taskset_dir, "out_taskset_dir")):
+        reject_symlink(p, lbl)
+    if out_bundle_dir.exists() or out_taskset_dir.exists():
+        raise FileExistsError("seal-ood outputs must not already exist")
+    resolved = [p.resolve() for p in (bundle_dir, taskset_dir, out_bundle_dir, out_taskset_dir)]
+    for i, p1 in enumerate(resolved):
+        for p2 in resolved[i + 1:]:
+            if p1 == p2 or p1.is_relative_to(p2) or p2.is_relative_to(p1):
+                raise ValueError(f"seal-ood paths cannot overlap or nest: {p1} vs {p2}")
+    loaded, dataset = load_env_package(bundle_dir), load_task_dataset(taskset_dir)
+    domain = loaded.spec_pack.domain_id
+    if domain in SEALED_OOD_DOMAINS:
+        raise ValueError(f"cannot re-seal frozen OOD domain: {domain}")
+    if set(dataset.meta.environments) != {domain} or dataset.meta.task_count < 1:
+        raise ValueError("seal-ood requires a non-empty single-domain TaskDataset")
+    if env_ref_from_loaded(loaded) != dataset.meta.environments[domain]:
+        raise ValueError("mounted EnvPackage digests disagree with TaskDataset")
+    if any(bp.seed_override_path is not None for bp in dataset.blueprints):
+        raise ValueError("seal-ood does not allow tasks with seed_override_path")
+    old_digest = loaded.verify_bundle()
+    out_bundle_dir.parent.mkdir(parents=True, exist_ok=True)
+    out_taskset_dir.parent.mkdir(parents=True, exist_ok=True)
+    with (TemporaryDirectory(dir=out_bundle_dir.parent, prefix=".seal-env-") as tb,
+          TemporaryDirectory(dir=out_taskset_dir.parent, prefix=".seal-ts-") as tt):
+        sb, st = Path(tb) / "bundle", Path(tt) / "taskset"
+        sb.mkdir()
+        reject_symlink(sp := bundle_dir / "spec_pack.json", "spec_pack.json")
+        copyfile(sp, sb / "spec_pack.json")
+        for sub in ("runtime", "seed", "sources", "resources"):
+            if (src_sub := bundle_dir / sub).exists() or src_sub.is_symlink():
+                _copy_tree_no_symlinks(src_sub, sb / sub)
+        (sb / "env.toml").write_text(
+            render_env_toml(replace(parse_env_toml(bundle_dir / "env.toml"), policy_role="sealed_ood_eval")),
+            encoding="utf-8",
+        )
+        write_env_manifest(sb)
+        sealed_env = load_env_package(sb)
+        new_digest = sealed_env.verify_bundle()
+        old_p, new_p = f"{old_digest}/", f"{new_digest}/"
+        bps = [
+            replace(bp, split="sealed_ood", bundle_digest=new_digest, primary_entities=tuple(
+                f"{new_p}{e[len(old_p):]}" if e.startswith(old_p) else e for e in bp.primary_entities))
+            for bp in dataset.blueprints
+        ]
+        sealed_ds = write_task_dataset(
+            st, bps, environments={domain: env_ref_from_loaded(sealed_env)},
+            sampler_name=f"{dataset.meta.sampler_name}+sealed_ood", solutions=(),
+        )
+        load_task_dataset(st)
+        os.rename(sb, out_bundle_dir)
+        os.rename(st, out_taskset_dir)
+    return {
+        "domain_id": domain, "policy_role": "sealed_ood_eval", "split": "sealed_ood",
+        "env_digest": new_digest, "taskset_digest": sealed_ds.digest, "task_count": sealed_ds.meta.task_count,
+        "out_bundle": str(out_bundle_dir), "out_taskset": str(out_taskset_dir),
+    }
+
+
+def _seal_ood(argv: Sequence[str]) -> int:
+    parser = argparse.ArgumentParser(prog="foundry seal-ood", description="Seal an EnvPackage + TaskDataset as sealed_ood.")
+    for flag in ("bundle", "taskset", "out-bundle", "out-taskset"):
+        parser.add_argument(f"--{flag}", type=Path, required=True)
+    args = parser.parse_args(argv)
+    try:
+        res = seal_ood_benchmark(args.bundle, args.taskset, args.out_bundle, args.out_taskset)
+    except (OSError, ValueError) as exc:
+        parser.exit(1, f"foundry seal-ood: {exc}\n")
+    print(json.dumps(res, indent=2, sort_keys=True))
+    return 0
 
 
 def _verify_freeze(argv: Sequence[str]) -> int:

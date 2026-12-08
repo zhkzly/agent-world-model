@@ -400,12 +400,16 @@ def _load_grpo_inputs(args: argparse.Namespace) -> tuple[
 ]:
     bundles = load_training_bundles(args.bundle)
     train_ds = load_task_dataset(args.tasks)
+    if "sealed_ood" in train_ds.meta.splits:
+        raise ValueError(f"{args.tasks}: sealed_ood TaskDataset forbidden in GRPO training")
     rows = train_task_rows(train_ds)
     if not rows:
         raise ValueError(f"{args.tasks}: contains 0 train tasks")
     check_domains((r["domain_id"] for r in rows), bundles)
     train_bps = {(bp.domain_id, bp.task_id): bp for bp in train_ds.blueprints if bp.split == "train"}
     dev_ds = load_task_dataset(args.dev_tasks)
+    if "sealed_ood" in dev_ds.meta.splits:
+        raise ValueError(f"{args.dev_tasks}: sealed_ood TaskDataset forbidden in GRPO dev validation")
     dev_bps = [bp for bp in dev_ds.blueprints if bp.split == "dev_holdout"]
     if not dev_bps:
         raise ValueError(f"{args.dev_tasks}: contains 0 dev_holdout tasks")

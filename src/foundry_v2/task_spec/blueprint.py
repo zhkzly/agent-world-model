@@ -182,7 +182,7 @@ class TaskBlueprint:
     tool_subgraph: tuple[str, ...]
     read_write_pattern: tuple[str, ...]
     signature_4d: Signature
-    split: Literal["train", "dev_holdout"] = "train"
+    split: Literal["train", "dev_holdout", "sealed_ood"] = "train"
     allowed_workspace_writes: tuple[WorkspaceRule, ...] = ()
     workspace_assertions: tuple[WorkspaceMatch, ...] = ()
     policy_id: str | None = None

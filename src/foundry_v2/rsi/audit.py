@@ -25,12 +25,10 @@ def brief_system_prompt(task: TaskBlueprint, bundle: LoadedEnvironment) -> str:
     pack = bundle.spec_pack
     clock = (task.reset_start or {}).get("clock_utc") or pack.clock_utc
     format_text = ('Return only JSON with status ("completed" or "refused"), entity_id and policy_id '
-                   '(strings or null), and a nonempty summary.')
-    if task.output_spec.checks_summary:
-        format_text += " Include a summary_facts object with the requested facts."
-    if task.output_spec.expected_outcomes:
-        format_text += (" Include an outcomes array of objects with status, entity_id, policy_id, "
-                        "and optional item_key (string or null).")
+                   '(strings or null), and a nonempty summary.'
+                   + (" Include a summary_facts object with the requested facts." if task.output_spec.checks_summary else "")
+                   + (" Include an outcomes array of objects with status, entity_id, policy_id, and optional item_key (string or null)."
+                      if task.output_spec.expected_outcomes else ""))
     return "\n".join((
         BRIEF_SYSTEM_PREFIX,
         "Check the state of any unconfirmed write before retrying. Reuse observations. "
@@ -114,44 +112,29 @@ def clopper_pearson(successes: int, trials: int, confidence: float = 0.95) -> tu
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="foundry audit", description=__doc__)
-    parser.add_argument("--input", required=True, type=Path, help="Canonical TaskDataset directory")
-    parser.add_argument("--run", type=Path, help="Optional RunBundle directory supplying witnesses")
-    parser.add_argument("--out", required=True, type=Path)
-    parser.add_argument("--bundle", action="append", type=Path, required=True, help="Mounted EnvPackage directory")
-    parser.add_argument("--rng-seed", type=int, default=0)
-    parser.add_argument("--automated-only", action="store_true")
+    for flag, kw in (("--input", {"required": True, "type": Path}), ("--run", {"type": Path}),
+                     ("--out", {"required": True, "type": Path}), ("--bundle", {"action": "append", "type": Path, "required": True}),
+                     ("--rng-seed", {"type": int, "default": 0}), ("--automated-only", {"action": "store_true"})):
+        parser.add_argument(flag, **kw)
     args = parser.parse_args(argv)
-
     dataset = load_task_dataset(args.input)
-    bundles: dict[str, LoadedEnvironment] = {}
-    for path in args.bundle:
-        bundle = load_env_package(path)
-        bundles[bundle.spec_pack.domain_id] = bundle
+    bundles = {(b := load_env_package(p)).spec_pack.domain_id: b for p in args.bundle}
     if missing := set(dataset.meta.environments) - bundles.keys():
         parser.exit(2, f"missing --bundle for domain(s): {sorted(missing)}\n")
-
-    witnesses: dict[tuple[str, str], Mapping[str, Any]]
-    if args.run is not None:
-        run_bundle = load_run_bundle(args.run)
-        witnesses = {(str(t["domain_id"]), str(t["task_id"])): t for t in run_bundle.trials}
-    elif (args.input / "teacher_run" / "run.toml").is_file():
-        run_bundle = load_run_bundle(args.input / "teacher_run")
-        witnesses = {(str(t["domain_id"]), str(t["task_id"])): t for t in run_bundle.trials}
-    else:
-        witnesses = dict(dataset.solutions)
-
-    tasks = list(dataset.blueprints)
+    run_path = args.run or ((args.input / "teacher_run") if (args.input / "teacher_run" / "run.toml").is_file() else None)
+    witnesses: Mapping[tuple[str, str], Mapping[str, Any]] = (
+        {(str(t["domain_id"]), str(t["task_id"])): t for t in load_run_bundle(run_path).trials}
+        if run_path is not None else dict(dataset.solutions)
+    )
     args.out.mkdir(parents=True, exist_ok=True)
-    automated = automated_audit(tasks, witnesses, bundles)
+    automated = automated_audit(tasks := list(dataset.blueprints), witnesses, bundles)
     (args.out / "automated_summary.json").write_text(json.dumps(automated, indent=2) + "\n", encoding="utf-8")
     if not args.automated_only:
-        packets = [blind_case(task, bundles[task.domain_id]) for task in tasks]
         (args.out / "blind_packet.jsonl").write_text(
-            "".join(json.dumps(case, ensure_ascii=False) + "\n" for case in packets), encoding="utf-8",
+            "".join(json.dumps(blind_case(t, bundles[t.domain_id]), ensure_ascii=False) + "\n" for t in tasks), encoding="utf-8",
         )
         (args.out / "audit_index.json").write_text(json.dumps({
-            "private_answer_key": [{"line": i, "task_id": task.task_id, "bucket": task.bucket}
-                                   for i, task in enumerate(tasks, 1)],
+            "private_answer_key": [{"line": i, "task_id": t.task_id, "bucket": t.bucket} for i, t in enumerate(tasks, 1)],
             **({"95_percent_interval_if_0_failures": clopper_pearson(0, len(tasks))} if tasks else {}),
         }, indent=2) + "\n", encoding="utf-8")
     return 0 if tasks and automated["passed"] == len(tasks) else 1

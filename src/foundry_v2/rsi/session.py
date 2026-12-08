@@ -312,7 +312,7 @@ class TaskSessionPool:
             owned_temp.cleanup()
 
 
-def _mount_bundles(bundle_paths: Sequence[Path]) -> dict[str, LoadedEnvironment]:
+def _mount_bundles(bundle_paths: Sequence[Path], *, allow_sealed_ood: bool = False) -> dict[str, LoadedEnvironment]:
     if not bundle_paths:
         raise ValueError("open_task_session_pool requires at least one EnvPackage bundle path")
     mounted: dict[str, LoadedEnvironment] = {}
@@ -321,8 +321,8 @@ def _mount_bundles(bundle_paths: Sequence[Path]) -> dict[str, LoadedEnvironment]
         domain = loaded.spec_pack.domain_id
         if domain in mounted:
             raise ValueError(f"duplicate EnvPackage mounted for domain {domain!r}")
-        if loaded.policy_role == "sealed_ood_eval" or domain in SEALED_OOD_DOMAINS:
-            raise ValueError(f"sealed_ood domain {domain!r} cannot be mounted in a TaskDataset session pool")
+        if domain in SEALED_OOD_DOMAINS or (loaded.policy_role == "sealed_ood_eval") != allow_sealed_ood:
+            raise ValueError(f"sealed_ood policy_role {loaded.policy_role!r} disallowed for domain {domain!r}")
         mounted[domain] = loaded
     return mounted
 
@@ -352,15 +352,19 @@ def open_task_session_pool(
     active_split: RunSplit = split if split is not None else ("train" if purpose == "train" else "dev_holdout")
     if purpose == "train" and active_split != "train":
         raise ValueError(f"purpose='train' strictly requires split='train', got {active_split!r}")
-    if active_split not in ("train", "dev_holdout", "all"):
+    if active_split not in ("train", "dev_holdout", "sealed_ood", "all"):
         raise ValueError(f"TaskDataset session pool does not accept split={active_split!r}")
+    if active_split == "sealed_ood" and run_kind not in (None, "eval", "regrade"):
+        raise ValueError(f"sealed_ood session pool requires run_kind in ('eval', 'regrade'), got {run_kind!r}")
     if out_run_dir is not None:
         reject_symlink(out_run_dir, "out_run_dir")
 
     dataset = load_task_dataset(taskset_dir)
     if any(dom in SEALED_OOD_DOMAINS for dom in dataset.meta.environments):
         raise ValueError("sealed_ood domains are forbidden inside TaskDataset session pools")
-    mounted = _mount_bundles(bundle_paths)
+    if ("sealed_ood" in dataset.meta.splits) != (active_split == "sealed_ood"):
+        raise ValueError("sealed_ood TaskDataset strictly requires split='sealed_ood'")
+    mounted = _mount_bundles(bundle_paths, allow_sealed_ood=(active_split == "sealed_ood"))
     selected_bps = [bp for bp in dataset.blueprints if active_split == "all" or bp.split == active_split]
     selected_pubs = [pub for pub in dataset.public_tasks if active_split == "all" or pub.split == active_split]
     if not selected_bps:
@@ -392,7 +396,7 @@ def open_task_session_pool(
     )
 
     entries = [
-        _TaskEntry(bp.domain_id, bp.task_id, cast(TrialSplit, bp.split), mounted[bp.domain_id], blueprint=bp)
+        _TaskEntry(bp.domain_id, bp.task_id, bp.split, mounted[bp.domain_id], blueprint=bp)
         for bp in selected_bps
     ]
     return TaskSessionPool(

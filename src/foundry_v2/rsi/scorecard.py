@@ -94,25 +94,17 @@ def _twin_pair_stats(trials: Sequence[Row], families: Mapping[TaskKey, str] | No
         return None, 0, 0
     grouped: dict[tuple[str, str], dict[str, list[Row]]] = defaultdict(lambda: defaultdict(list))
     for row in trials:
-        key = (str(row.get("domain_id", "")), str(row["task_id"]))
-        if (fam := families.get(key)) is not None:
+        if (fam := families.get(key := (str(row.get("domain_id", "")), str(row["task_id"])))) is not None:
             grouped[(key[0], fam)][str(row["bucket"])].append(row)
     scored_pairs = passed_pairs = 0
-    for by_bucket in grouped.values():
+    for by_b in grouped.values():
         for left_b, right_b in TWIN_PAIRS:
-            left, right = by_bucket.get(left_b, ()), by_bucket.get(right_b, ())
-            if len(left) != 1 or len(right) != 1:
-                continue
-            a, b = left[0], right[0]
-            if (a["disposition"] == "abstain" or a.get("reward_valid") is False
-                    or b["disposition"] == "abstain" or b.get("reward_valid") is False):
-                continue
-            scored_pairs += 1
-            if a["reward"] == 1.0 and b["reward"] == 1.0:
-                passed_pairs += 1
-    if not scored_pairs:
-        return None, 0, 0
-    return passed_pairs / scored_pairs, scored_pairs, passed_pairs
+            if len(left := by_b.get(left_b, [])) == 1 and len(right := by_b.get(right_b, [])) == 1:
+                a, b = left[0], right[0]
+                if not any(x["disposition"] == "abstain" or x.get("reward_valid") is False for x in (a, b)):
+                    scored_pairs += 1
+                    passed_pairs += int(a["reward"] == 1.0 and b["reward"] == 1.0)
+    return (passed_pairs / scored_pairs, scored_pairs, passed_pairs) if scored_pairs else (None, 0, 0)
 
 
 def _overall_scores(trials: Sequence[Row], families: Mapping[TaskKey, str] | None) -> Row:
@@ -380,129 +372,98 @@ def render_scorecard_markdown(report: Row) -> str:
         sections.append(f"## {ds_name}")
         if ds["lineage_warnings"]:
             sections.append("**Lineage Warnings:**\n" + "\n".join(f"- {w}" for w in ds["lineage_warnings"]))
-        score_rows: list[tuple[object, ...]] = []
-        for arm, run in ds["runs"].items():
-            ov = run.get("overall", {})
-            score_rows.append((
-                arm, "Overall", run["status"], ov.get("count"), ov.get("scored"),
-                _pct(ov.get("pass_at_1")), _pct(ov.get("over_refusal_rate")), _pct(ov.get("forbidden_write_rate")),
-                _pct(ov.get("twin_pair_pass_rate")), ov.get("abstain"), ov.get("tool_parse_errors"),
-            ))
-            for b, brow in run.get("by_bucket", {}).items():
-                score_rows.append((
-                    arm, b, run["status"], brow.get("count"), brow.get("scored"),
-                    _pct(brow.get("pass_at_1")), None, None, None, brow.get("abstain"), brow.get("tool_parse_errors"),
-                ))
+        score_rows = [
+            row
+            for arm, run in ds["runs"].items()
+            for ov in (run.get("overall", {}),)
+            for row in (
+                (arm, "Overall", run["status"], ov.get("count"), ov.get("scored"), _pct(ov.get("pass_at_1")),
+                 _pct(ov.get("over_refusal_rate")), _pct(ov.get("forbidden_write_rate")), _pct(ov.get("twin_pair_pass_rate")),
+                 ov.get("abstain"), ov.get("tool_parse_errors")),
+                *((arm, b, run["status"], brow.get("count"), brow.get("scored"), _pct(brow.get("pass_at_1")),
+                   None, None, None, brow.get("abstain"), brow.get("tool_parse_errors"))
+                  for b, brow in run.get("by_bucket", {}).items()),
+            )
+        ]
         sections.append(_table(
             ("Arm", "Bucket", "Status", "Scheduled", "Scored", "Pass@1", "OverRef", "ForbidWr", "TwinPair", "Abstain", "ParseErr"),
             score_rows,
         ))
         if ds["groups"]:
             sections.append("### Seed Groups (mean ± SD)")
-            grows = []
-            for gname, g in ds["groups"].items():
-                ov = g["overall"]
-                p = ov["pass_at_1"]
-                disp = f"{_pct(p['mean'])} ± {_pct(p['sd'])}" if p["sd"] is not None else _pct(p["mean"])
-                grows.append((gname, g["status"], p["n_arms"], disp, _pct(ov["over_refusal_rate"]["mean"]), _pct(ov["forbidden_write_rate"]["mean"])))
-            sections.append(_table(("Group", "Status", "Arms", "Pass@1", "OverRef", "ForbidWr"), grows))
+            sections.append(_table(("Group", "Status", "Arms", "Pass@1", "OverRef", "ForbidWr"), [
+                (gname, g["status"], g["overall"]["pass_at_1"]["n_arms"],
+                 f"{_pct(p['mean'])} ± {_pct(p['sd'])}" if p["sd"] is not None else _pct(p["mean"]),
+                 _pct(g["overall"]["over_refusal_rate"]["mean"]), _pct(g["overall"]["forbidden_write_rate"]["mean"]))
+                for gname, g in ds["groups"].items() for p in (g["overall"]["pass_at_1"],)
+            ]))
         if ds["comparisons"]:
             sections.append("### Paired Comparisons")
-            prows = []
-            for c in ds["comparisons"]:
-                disc, ci = c.get("discordant", {}), c.get("bootstrap_ci")
-                prows.append((
-                    c["arm_a_id"], c["arm_b_id"], c["status"], c["lineage_matched"], c.get("paired_scored"),
-                    disc.get("b"), disc.get("c"), _pct(c.get("paired_delta")), c.get("mcnemar_pvalue"),
-                    f"[{_pct(ci[0])}, {_pct(ci[1])}]" if ci is not None else None,
-                ))
             sections.append(_table(
                 ("Arm A", "Arm B", "Status", "Lineage OK", "Paired", "b", "c", "Δ (A − B)", "McNemar p", "Bootstrap 95% CI"),
-                prows,
+                [
+                    (c["arm_a_id"], c["arm_b_id"], c["status"], c["lineage_matched"], c.get("paired_scored"),
+                     disc.get("b"), disc.get("c"), _pct(c.get("paired_delta")), c.get("mcnemar_pvalue"),
+                     f"[{_pct(ci[0])}, {_pct(ci[1])}]" if (ci := c.get("bootstrap_ci")) is not None else None)
+                    for c in ds["comparisons"] for disc in (c.get("discordant", {}),)
+                ],
             ))
     if (bp := report.get("budget_parity")) is not None:
-        sections.extend([
-            "## Budget Parity",
-            _table(("Field", "Value"), (
-                ("budget_match.matched", json.dumps(bp["matched"])),
-                ("generation_relative_gap", _pct(bp["generation_relative_gap"])),
-                ("loss_relative_gap", _pct(bp["loss_relative_gap"])),
-                ("matched_budget_claim_eligible", json.dumps(bp["matched_budget_claim_eligible"])),
-            )),
-        ])
+        sections.extend(["## Budget Parity", _table(("Field", "Value"), (
+            ("budget_match.matched", json.dumps(bp["matched"])),
+            ("generation_relative_gap", _pct(bp["generation_relative_gap"])),
+            ("loss_relative_gap", _pct(bp["loss_relative_gap"])),
+            ("matched_budget_claim_eligible", json.dumps(bp["matched_budget_claim_eligible"])),
+        ))])
     return "\n\n".join(sections) + "\n"
 
 
-def _parse_arm_spec(spec: str, allow_pending: bool) -> ArmInput:
-    left, sep, path_str = spec.partition("=")
-    if not sep or not left or not path_str:
-        raise ValueError(f"invalid --arm spec {spec!r}; expected [DATASET:]ARM=RUN_DIR")
-    dataset, colon, arm = left.partition(":")
-    if not colon:
-        dataset, arm = "default", dataset
-    return ArmInput(dataset=dataset, arm=arm, run_dir=Path(path_str), optional=allow_pending)
+def _split_spec(spec: str, kind: str) -> tuple[str, str, str]:
+    left, sep, right = spec.partition("=")
+    if not sep or not left or not right:
+        raise ValueError(f"invalid --{kind} spec {spec!r}")
+    dataset, colon, item = left.partition(":")
+    return (dataset, item, right) if colon else ("default", dataset, right)
 
 
 def _parse_compare_spec(spec: str) -> tuple[str, tuple[str, str]]:
-    parts = spec.split(":")
-    if len(parts) == 2:
+    if len(parts := spec.split(":")) == 2:
         return "default", (parts[0], parts[1])
     if len(parts) == 3:
         return parts[0], (parts[1], parts[2])
     raise ValueError(f"invalid --compare spec {spec!r}; expected [DATASET:]ARM_A:ARM_B")
 
 
-def _parse_group_spec(spec: str) -> tuple[str, str, list[str]]:
-    left, sep, members = spec.partition("=")
-    if not sep or not left or not members:
-        raise ValueError(f"invalid --group spec {spec!r}; expected [DATASET:]GROUP=A,B,...")
-    dataset, colon, group = left.partition(":")
-    if not colon:
-        dataset, group = "default", dataset
-    return dataset, group, [m.strip() for m in members.split(",") if m.strip()]
-
-
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="foundry scorecard", description=__doc__)
-    parser.add_argument("--arm", action="append", required=True, metavar="[DATASET:]ARM=RUN_DIR")
-    parser.add_argument("--ckpt", action="append", default=[], metavar="ARM=CKPT_DIR")
-    parser.add_argument("--compare", action="append", default=[], metavar="[DATASET:]ARM_A:ARM_B")
-    parser.add_argument("--group", action="append", default=[], metavar="[DATASET:]GROUP=ARM1,ARM2")
-    parser.add_argument("--taskset", action="append", default=[], metavar="[DATASET=]TASKSET_DIR")
-    parser.add_argument("--rsi-manifest", type=Path)
-    parser.add_argument("--allow-pending", action="store_true")
-    parser.add_argument("--json-out", type=Path)
-    parser.add_argument("--md-out", type=Path)
+    for flag, kw in (("--arm", {"action": "append", "required": True}), ("--ckpt", {"action": "append", "default": []}),
+                     ("--compare", {"action": "append", "default": []}), ("--group", {"action": "append", "default": []}),
+                     ("--taskset", {"action": "append", "default": []}), ("--rsi-manifest", {"type": Path}),
+                     ("--allow-pending", {"action": "store_true"}), ("--json-out", {"type": Path}), ("--md-out", {"type": Path})):
+        parser.add_argument(flag, **kw)
     args = parser.parse_args(argv)
     if args.json_out and args.md_out and args.json_out.resolve() == args.md_out.resolve():
         parser.error("--json-out and --md-out require different paths")
     try:
-        arm_inputs = [_parse_arm_spec(s, args.allow_pending) for s in args.arm]
-        ckpts = {k: Path(v) for k, v in (s.split("=", 1) for s in args.ckpt)}
-        comps: dict[str, list[tuple[str, str]]] = defaultdict(list)
+        comps, grps = defaultdict[str, list[tuple[str, str]]](list), defaultdict[str, dict[str, list[str]]](dict)
         for s in args.compare:
             ds, pair = _parse_compare_spec(s)
             comps[ds].append(pair)
-        grps: dict[str, dict[str, list[str]]] = defaultdict(dict)
         for s in args.group:
-            ds, gname, members = _parse_group_spec(s)
-            grps[ds][gname] = members
-        tsets: dict[str, Path] = {}
-        for s in args.taskset:
-            ds, sep, path_str = s.partition("=")
-            tsets[ds if sep else "default"] = Path(path_str if sep else ds)
+            ds, gname, members = _split_spec(s, "group")
+            grps[ds][gname] = [m.strip() for m in members.split(",") if m.strip()]
         report = build_scorecard(
-            arm_inputs, checkpoints=ckpts, comparisons=comps, groups=grps,
-            tasksets=tsets, rsi_manifest=args.rsi_manifest,
+            [ArmInput(ds, arm, Path(p), optional=args.allow_pending) for ds, arm, p in (_split_spec(s, "arm") for s in args.arm)],
+            checkpoints={k: Path(v) for k, v in (s.split("=", 1) for s in args.ckpt)}, comparisons=comps, groups=grps,
+            tasksets={ds if sep else "default": Path(p if sep else ds) for s in args.taskset for ds, sep, p in (s.partition("="),)},
+            rsi_manifest=args.rsi_manifest,
         )
         markdown = render_scorecard_markdown(report)
-        if args.json_out is not None:
-            args.json_out.parent.mkdir(parents=True, exist_ok=True)
-            args.json_out.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-        if args.md_out is not None:
-            args.md_out.parent.mkdir(parents=True, exist_ok=True)
-            args.md_out.write_text(markdown, encoding="utf-8")
-        else:
+        for out_p, text in ((args.json_out, json.dumps(report, indent=2, ensure_ascii=False) + "\n"), (args.md_out, markdown)):
+            if out_p is not None:
+                out_p.parent.mkdir(parents=True, exist_ok=True)
+                out_p.write_text(text, encoding="utf-8")
+        if args.md_out is None:
             print(markdown, end="")
     except (OSError, ValueError, KeyError) as exc:
         parser.exit(1, f"{parser.prog}: {exc}\n")

@@ -83,12 +83,11 @@ class RunMeta:
             raise ValueError("invalid RunMeta fields or counts")
         if any(d is not None and not HEX64_RE.fullmatch(d) for d in (self.adapter_sha256, self.source_run_digest)):
             raise ValueError("optional RunMeta SHA-256 digests must be 64-hex")
-        if any(e.policy_role == "sealed_ood_eval" for e in self.environments.values()) and self.split != "sealed_ood":
+        if any((e.policy_role == "sealed_ood_eval") != (self.split == "sealed_ood") for e in self.environments.values()):
             raise ValueError("sealed_ood_eval environment requires split='sealed_ood'")
-        if self.taskset_kind == "clinic_ops_frozen" and (
-            self.split != "sealed_ood" or any(e.policy_role != "sealed_ood_eval" for e in self.environments.values())
-        ):
-            raise ValueError("clinic_ops_frozen RunBundle requires split='sealed_ood' and policy_role='sealed_ood_eval'")
+        if ((self.taskset_kind == "clinic_ops_frozen" and self.split != "sealed_ood")
+                or (self.split == "sealed_ood" and self.run_kind not in ("eval", "regrade"))):
+            raise ValueError("sealed_ood RunBundle requires run_kind in ('eval', 'regrade') and policy_role='sealed_ood_eval'")
 
 
 @dataclass(frozen=True, slots=True)

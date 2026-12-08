@@ -24,7 +24,6 @@ from foundry_v2.run_bundle import (
     RunKind,
     RunMeta,
     RunSplit,
-    TrialSplit,
     atomic_write_bytes,
     ledger_to_dicts,
     reject_symlink,
@@ -104,7 +103,9 @@ class TaskDatasetMeta:
         if (self.schema_version != TASK_DATASET_SCHEMA_VERSION or not self.sampler_name
                 or self.task_count < 0 or not self.environments
                 or sum(self.splits.values()) != self.task_count or sum(self.buckets.values()) != self.task_count
-                or set(self.splits) - {"train", "dev_holdout"} or set(self.buckets) - set(BUCKETS)):
+                or set(self.splits) - {"train", "dev_holdout", "sealed_ood"}
+                or ("sealed_ood" in self.splits and len(self.splits) > 1)
+                or set(self.buckets) - set(BUCKETS)):
             raise ValueError("invalid TaskDatasetMeta fields or counts")
 
 
@@ -113,7 +114,7 @@ class PublicTask:
     task_id: str
     domain_id: str
     scenario_family: str
-    split: Literal["train", "dev_holdout"]
+    split: Literal["train", "dev_holdout", "sealed_ood"]
     complexity: ComplexityTier
     instruction: str
     reset_start: JSONObject | None
@@ -435,6 +436,6 @@ def run_task_dataset(
             task = compile_blueprint(bp, loaded, effective_seed=seed)
             rec = replay.run_witness(task, loaded, driver_factory(), seed, Path(temp) / f"{idx}.db",
                                      policy_doc=loaded.spec_pack.policy_text(clock), include_outcomes=task.allow_extended_output)
-            writer.append_episode(rec, split=cast(TrialSplit, bp.split), env_digest=loaded.verify_bundle(),
+            writer.append_episode(rec, split=bp.split, env_digest=loaded.verify_bundle(),
                                   seed_digest=file_sha256(seed), workspace_digest=snapshot.workspace_digest(ws) if ws else None)
     return writer.seal()

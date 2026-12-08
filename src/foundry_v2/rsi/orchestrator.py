@@ -17,7 +17,7 @@ from typing import Any, cast, get_args
 
 from foundry_v2 import snapshot
 from foundry_v2.env_gen.backend import CodeGenResponse, FakeBackend, OpenAIJSONBackend
-from foundry_v2.env_gen.loader import file_sha256, load_env_package
+from foundry_v2.env_gen.loader import file_sha256, load_env_package, parse_env_toml
 from foundry_v2.episodes import TurnCall
 from foundry_v2.openai_driver import OpenAIChatDriver
 from foundry_v2.rsi.compile_req import compile_matched_requests
@@ -231,34 +231,37 @@ def verify_disjoint(
 
 def _load_rsi_inputs(args: argparse.Namespace) -> tuple[dict[str, str], LoadedTaskDataset, LoadedTaskDataset | None, LoadedRunBundle | None]:
     paths = [path.resolve() for path in args.bundle]
-    names = {path.name for path in [*args.bundle, *paths]}
-    check_domains(names, names)
+    check_domains(names := {path.name for path in [*args.bundle, *paths]}, names)
+    for path in paths:
+        if parse_env_toml(path / "env.toml").policy_role == "sealed_ood_eval":
+            raise ValueError(f"sealed_ood environment forbidden in RSI: {path}")
     domains = {load_spec_pack(path / "spec_pack.json").domain_id: str(path) for path in paths}
-    allowed = tuple(domains)
-    check_domains(domains, allowed)
+    check_domains(domains, allowed := tuple(domains))
     if len(domains) != len(args.bundle):
         raise ValueError("bundle domains must be unique")
     dev_ds = load_task_dataset(args.dev_tasks)
+    if "sealed_ood" in dev_ds.meta.splits:
+        raise ValueError("dev_tasks cannot contain sealed_ood split")
     check_domains((bp.domain_id for bp in dev_ds.blueprints), allowed)
     replay_ds = load_task_dataset(args.train_replay_tasks) if args.train_replay_tasks else None
     if replay_ds is not None:
         check_domains((bp.domain_id for bp in replay_ds.blueprints), allowed)
-        if any(bp.split != "train" for bp in replay_ds.blueprints):
+        if "sealed_ood" in replay_ds.meta.splits or any(bp.split != "train" for bp in replay_ds.blueprints):
             raise ValueError("replay TaskDataset requires the train split")
         verify_disjoint([bp for bp in dev_ds.blueprints if bp.split == "dev_holdout"], replay_ds, "dev and replay")
     replay_run = load_run_bundle(args.train_replay_episodes) if args.train_replay_episodes else None
+    if replay_run is not None and (replay_run.meta.split != "train" or any(
+            e.policy_role == "sealed_ood_eval" for e in replay_run.meta.environments.values())):
+        raise ValueError("replay_episodes RunBundle must have split='train' without sealed_ood_eval environments")
     return domains, dev_ds, replay_ds, replay_run
 
 
 def _record_inputs(args: argparse.Namespace, dev_ds: LoadedTaskDataset, dev_run: LoadedRunBundle,
                    replay_ds: LoadedTaskDataset | None, replay_run: LoadedRunBundle | None) -> dict[str, dict[str, str]]:
-    inputs: dict[str, dict[str, str]] = {"dev_tasks": {"path": str(args.dev_tasks.resolve()), "sha256": dev_ds.digest}}
-    if args.dev_episodes is not None:
-        inputs["dev_episodes"] = {"path": str(args.dev_episodes.resolve()), "sha256": dev_run.digest}
-    if replay_ds is not None and args.train_replay_tasks is not None:
-        inputs["train_replay_tasks"] = {"path": str(args.train_replay_tasks.resolve()), "sha256": replay_ds.digest}
-    if replay_run is not None and args.train_replay_episodes is not None:
-        inputs["train_replay_episodes"] = {"path": str(args.train_replay_episodes.resolve()), "sha256": replay_run.digest}
+    pairs = (("dev_tasks", args.dev_tasks, dev_ds.digest), ("dev_episodes", args.dev_episodes, dev_run.digest if dev_run else ""),
+             ("train_replay_tasks", args.train_replay_tasks, replay_ds.digest if replay_ds else ""),
+             ("train_replay_episodes", args.train_replay_episodes, replay_run.digest if replay_run else ""))
+    inputs = {k: {"path": str(p.resolve()), "sha256": sha} for k, p, sha in pairs if p is not None}
     if args.offline_fixture is not None:
         inputs["offline_fixture"] = {"path": str(args.offline_fixture.resolve()), "sha256": file_sha256(args.offline_fixture)}
     return inputs
@@ -347,41 +350,27 @@ def main(
     dev.add_argument("--dev-episodes", type=Path, help="Canonical RunBundle directory")
     dev.add_argument("--student-model")
     parser.add_argument("--prescribe")
-    parser.add_argument("--target-policy", action="append", default=[])
-    parser.add_argument("--target-write-tool", action="append", default=[])
-    parser.add_argument("--train-replay-tasks", type=Path, help="Canonical TaskDataset directory")
-    parser.add_argument("--train-replay-episodes", type=Path, help="Canonical RunBundle directory")
-    parser.add_argument("--out", type=Path, required=True)
-    parser.add_argument("--quota", type=int, default=60)
-    parser.add_argument("--rng-seed", type=int, default=0)
-    parser.add_argument("--base-checkpoint", default=QWEN_MODEL, help="Shared checkpoint or Round-0 adapter identifier.")
-    parser.add_argument("--train-seed", type=int, action="append", help="Paired training seed. Repeat for multiple seeds.")
+    for flag in ("target-policy", "target-write-tool", "seed-override"):
+        parser.add_argument(f"--{flag}", action="append", default=[])
+    for flag in ("train-replay-tasks", "train-replay-episodes", "out", "offline-fixture"):
+        parser.add_argument(f"--{flag}", type=Path, required=(flag == "out"))
+    for flag, dflt in (("quota", 60), ("rng-seed", 0), ("max-llm-tokens", 1_000_000), ("max-candidates", 120)):
+        parser.add_argument(f"--{flag}", type=int, default=dflt)
+    parser.add_argument("--base-checkpoint", default=QWEN_MODEL)
+    parser.add_argument("--train-seed", type=int, action="append")
     parser.add_argument("--model", default=DEFAULT_MODEL)
-    parser.add_argument("--auditor-model")
-    parser.add_argument("--teacher-model")
+    for flag in ("auditor-model", "teacher-model", "teacher-base-url", "tokenizer"):
+        parser.add_argument(f"--{flag}")
     parser.add_argument("--base-url", default=os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1"))
-    parser.add_argument("--teacher-base-url")
-    parser.add_argument("--seed-override", action="append", default=[], metavar="DOMAIN=PATH")
-    parser.add_argument("--max-llm-tokens", type=int, default=1_000_000)
-    parser.add_argument("--max-candidates", type=int, default=120)
-    parser.add_argument("--tokenizer", help=f"Student tokenizer path or ID (live default: {QWEN_MODEL}).")
     parser.add_argument("--dry-run-offline", action="store_true")
-    parser.add_argument("--offline-fixture", type=Path,
-                        help="JSON with targeted/random verbalizer and blind_auditor response tapes plus teacher_episodes.")
     args = parser.parse_args(argv)
-    if bool(args.train_replay_tasks) != bool(args.train_replay_episodes):
-        parser.error("both replay TaskDataset and RunBundle are required when supplying Round-0 replay")
-    if args.dry_run_offline != bool(args.offline_fixture):
-        parser.error("--dry-run-offline and --offline-fixture must be supplied together")
-    if args.quota < 1 or min(args.max_candidates, args.max_llm_tokens) < 0:
-        parser.error("quota must be positive and synthesis limits must be nonnegative")
-    if not args.dry_run_offline and not os.getenv("OPENAI_API_KEY"):
-        parser.error("OPENAI_API_KEY is required for live synthesis")
-    token_counter = None
-    if args.tokenizer or not args.dry_run_offline:
-        if token_counter_loader is None:
-            raise ValueError("HF tokenizer requested without token_counter_loader (invoke via `foundry` CLI)")
-        token_counter = token_counter_loader(args.tokenizer or QWEN_MODEL, args.dry_run_offline)
+    if bool(args.train_replay_tasks) != bool(args.train_replay_episodes) or args.dry_run_offline != bool(args.offline_fixture):
+        parser.error("supply replay pair together and --dry-run-offline with --offline-fixture")
+    if args.quota < 1 or min(args.max_candidates, args.max_llm_tokens) < 0 or (not args.dry_run_offline and not os.getenv("OPENAI_API_KEY")):
+        parser.error("invalid quota/synthesis limits or missing OPENAI_API_KEY for live synthesis")
+    if (args.tokenizer or not args.dry_run_offline) and token_counter_loader is None:
+        raise ValueError("HF tokenizer requested without token_counter_loader (invoke via `foundry` CLI)")
+    token_counter = token_counter_loader(args.tokenizer or QWEN_MODEL, args.dry_run_offline) if (args.tokenizer or not args.dry_run_offline) and token_counter_loader else None
     result = run_rsi_cycle(args, token_counter=token_counter)
     print(json.dumps({"manifest": str(args.out / "rsi_manifest.json"), "budget_match": result["budget_match"]}))
     return 0 if all(arm["count"] for arm in result["sft"].values()) else 1
