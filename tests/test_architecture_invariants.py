@@ -1,4 +1,4 @@
-"""Structural invariants, anti-drift governance, zero coupling debt, and M3 AC #2 static AST gates."""
+"""Structural invariants, anti-drift governance, zero coupling debt, and Route-A static AST gates."""
 
 from __future__ import annotations
 
@@ -14,9 +14,9 @@ from foundry_v2.env_gen.clinic_adapter import verify_clinic_freeze
 
 ROOT = Path(__file__).resolve().parents[1]
 GPU_PACKAGES = frozenset({"torch", "transformers", "peft", "bitsandbytes", "safetensors", "vllm"})
-EXTERNAL_RL_PACKAGES = frozenset({"verl", "ray", "deepspeed", "pyarrow"})
+EXTERNAL_RL_PACKAGES = frozenset({"verl", "ray", "deepspeed", "pyarrow", "trl", "datasets"})
 FORBIDDEN_TRAINING_DOMAINS = ("order_ops", "warehouse_ops", "helpdesk_ops", "library_ops")
-_LAZY_GPU_LAYERS = ("train/",)
+_LAZY_GPU_LAYERS = ("eval/rollout.py",)
 
 # M3 Goal #2: ALL shrink-only coupling debt baselines driven to EXACT ZERO!
 _PREEXISTING_PRIVATE_IMPORTS: set[tuple[str, str]] = set()
@@ -29,6 +29,14 @@ _PREEXISTING_DOMAIN_LITERALS: set[tuple[str, str]] = set()
 def _iter_py(rel_root: str) -> list[Path]:
     base = ROOT / rel_root
     return sorted(base.rglob("*.py")) if base.exists() else []
+
+
+def _module_pkg(folder: str, path: Path) -> str:
+    if folder == "src/foundry_v2":
+        return ".".join(("foundry_v2", *path.relative_to(ROOT / "src" / "foundry_v2").parts[:-1]))
+    if folder == "integrations":
+        return ".".join(("integrations", *path.relative_to(ROOT / "integrations").parts[:-1]))
+    return ""
 
 
 def _resolve_import_from(node: ast.ImportFrom, pkg: str) -> str:
@@ -111,7 +119,7 @@ def _scan_private_attrs(tree: ast.AST, pkg: str) -> set[str]:
     hits: set[str] = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.Attribute) and node.attr.startswith("_") and not node.attr.startswith("__"):
-            if (parent := _dotted_name(node.value, aliases)) and parent.startswith(("foundry_v2.", "scripts.")):
+            if (parent := _dotted_name(node.value, aliases)) and parent.startswith(("foundry_v2.", "scripts.", "integrations.")):
                 hits.add(f"{parent}.{node.attr}")
     return hits
 
@@ -184,12 +192,14 @@ def test_charter_and_milestones_structure() -> None:
 
 def test_experiments_retired_wheel_clean_and_makefile_updated(tmp_path: Path) -> None:
     assert not (ROOT / "experiments").exists(), "experiments/ must be deleted in M3"
+    assert not (ROOT / "src" / "foundry_v2" / "train").exists(), "src/foundry_v2/train/ retired in M8a Route A"
+    assert not (ROOT / "src" / "foundry_v2" / "rsi").exists(), "src/foundry_v2/rsi/ retired in M8a Route A"
     pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     assert pyproject["tool"]["hatch"]["build"]["targets"]["wheel"]["packages"] == ["src/foundry_v2"]
 
     makefile = (ROOT / "Makefile").read_text(encoding="utf-8")
-    assert "ruff check src benchmarks scripts tests" in makefile
-    assert "mypy src benchmarks scripts" in makefile
+    assert "ruff check src benchmarks scripts integrations tests" in makefile
+    assert "mypy src benchmarks scripts integrations" in makefile
     assert "experiments" not in makefile
     assert ".artifacts/v22_" not in makefile
 
@@ -209,30 +219,35 @@ def test_experiments_retired_wheel_clean_and_makefile_updated(tmp_path: Path) ->
     offenders: list[tuple[str, str]] = []
     for folder in ("src/foundry_v2", "scripts"):
         for path in _iter_py(folder):
-            pkg = ".".join(("foundry_v2", *path.relative_to(ROOT / "src" / "foundry_v2").parts[:-1])) if folder == "src/foundry_v2" else ""
+            pkg = _module_pkg(folder, path)
             tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
             aliases = _collect_aliases(tree, pkg)
             for node in ast.walk(tree):
                 roots = _imported_roots(node, aliases)
-                if any(r == "experiments" or r.startswith("dynamic:experiments") for r in roots):
+                if any(
+                    r in {"experiments", "integrations"} or r.startswith(("dynamic:experiments", "dynamic:integrations"))
+                    for r in roots
+                ):
                     offenders.append((path.relative_to(ROOT).as_posix(), f"line {getattr(node, 'lineno', 0)}"))
-    assert not offenders, f"src/scripts must never import experiments/: {offenders}"
+    assert not offenders, f"src/scripts must never import experiments/ or integrations/: {offenders}"
 
 
 def test_cpu_import_and_gpu_isolation() -> None:
-    env = {**os.environ, "PYTHONPATH": str(ROOT / "src")}
+    forbidden = sorted(GPU_PACKAGES | EXTERNAL_RL_PACKAGES)
+    env = {**os.environ, "PYTHONPATH": f"{ROOT / 'src'}{os.pathsep}{ROOT}"}
     proc = subprocess.run(
         [
             sys.executable,
             "-c",
             (
-                "import sys, foundry_v2, foundry_v2.rsi, foundry_v2.rsi.session, "
-                "foundry_v2.rsi.verl_adapter, foundry_v2.cli; "
-                "assert 'foundry_v2.env_gen.clinic_adapter' not in sys.modules, 'rsi must import clinic_adapter lazily'; "
-                "import foundry_v2.train, foundry_v2.train.qlora, foundry_v2.train.rollout, "
-                "foundry_v2.train.sft, foundry_v2.train.dpo, foundry_v2.train.grpo; "
-                "bad = {'torch','transformers','peft','bitsandbytes','safetensors','vllm',"
-                "'verl','ray','deepspeed','pyarrow'} & set(sys.modules); "
+                "import sys, foundry_v2, foundry_v2.publish, foundry_v2.publish.session, "
+                "foundry_v2.publish.verl_adapter, foundry_v2.cli; "
+                "assert 'foundry_v2.env_gen.clinic_adapter' not in sys.modules, 'publish/cli must import clinic_adapter lazily'; "
+                "import foundry_v2.eval, foundry_v2.eval.checkpoint, foundry_v2.eval.metrics, "
+                "foundry_v2.eval.scorecard, foundry_v2.eval.rollout, "
+                "integrations.trl.common, integrations.trl.sft_trl, integrations.trl.dpo_trl, "
+                "integrations.trl.grpo_trl, integrations.verl.bridge, integrations.llamafactory.export_dataset; "
+                f"bad = set({forbidden!r}) & set(sys.modules); "
                 "assert not bad, f'GPU/external-RL modules loaded on import: {sorted(bad)}'"
             ),
         ],
@@ -249,7 +264,7 @@ def test_cpu_import_and_gpu_isolation() -> None:
     external_rl_violations: list[tuple[str, str]] = []
     for path in _iter_py("src/foundry_v2"):
         rel = path.relative_to(ROOT / "src" / "foundry_v2").as_posix()
-        pkg = ".".join(("foundry_v2", *path.relative_to(ROOT / "src" / "foundry_v2").parts[:-1]))
+        pkg = _module_pkg("src/foundry_v2", path)
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
         aliases = _collect_aliases(tree, pkg)
         for init_node in _module_init_nodes(tree):
@@ -264,7 +279,16 @@ def test_cpu_import_and_gpu_isolation() -> None:
                     external_rl_violations.append((rel, root))
                 if not rel.startswith(_LAZY_GPU_LAYERS) and norm in GPU_PACKAGES:
                     zero_gpu_violations.append((rel, root))
-    assert not top_level_violations, f"Module-init GPU imports forbidden in src/: {top_level_violations}"
+    for path in _iter_py("integrations"):
+        rel = path.relative_to(ROOT).as_posix()
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        aliases = _collect_aliases(tree, _module_pkg("integrations", path))
+        for init_node in _module_init_nodes(tree):
+            for root in _imported_roots(init_node, aliases):
+                norm = root.removeprefix("dynamic:").split(".")[0]
+                if norm in (GPU_PACKAGES | EXTERNAL_RL_PACKAGES):
+                    top_level_violations.append((rel, root))
+    assert not top_level_violations, f"Module-init GPU/RL imports forbidden: {top_level_violations}"
     assert not zero_gpu_violations, f"GPU imports forbidden outside {_LAZY_GPU_LAYERS}: {zero_gpu_violations}"
     assert not external_rl_violations, f"External RL libs forbidden anywhere in src/ (NO-06): {external_rl_violations}"
 
@@ -280,10 +304,13 @@ def test_no_english_reason_substring_matching_or_deleted_shims() -> None:
         "v3_manifest.json", "synthesis_manifest.json", "live-discovery-snapshot/1", "discovery-snapshot/1",
         "export_contrastive_dpo", "train_qlora_3060", "train_dpo_3060", "eval_local_qwen",
         "scripts.eval_clinic", "eval_clinic.py", "summarize_gpu_results", "run_rsi_e2e", "grpo_rlvr", "train_metadata.json",
+        "foundry_v2.train", "foundry_v2.rsi", "DeficitSpec", "compile_matched_requests",
+        "rsi_manifest", "check_budget_match", "diagnose_episodes", "parse_prescription",
+        "wilson_lower_bound", "choose_training_groups",
     )
     reason_match_re = re.compile(r'["\'](?:forbidden write|blind retry|duplicate write)[^"\']*["\']\s+in\s+\w*reason', re.I)
     offenders: list[tuple[str, str]] = []
-    for folder in ("src/foundry_v2", "scripts"):
+    for folder in ("src/foundry_v2", "scripts", "integrations"):
         for path in _iter_py(folder):
             rel = path.relative_to(ROOT).as_posix()
             text = path.read_text(encoding="utf-8")
@@ -303,10 +330,10 @@ def test_zero_coupling_debt_budgets() -> None:
         "src_to_scripts": set(),
         "domains": set(),
     }
-    for folder in ("src/foundry_v2", "scripts"):
+    for folder in ("src/foundry_v2", "scripts", "integrations"):
         for path in _iter_py(folder):
             rel = path.relative_to(ROOT).as_posix()
-            pkg = ".".join(("foundry_v2", *path.relative_to(ROOT / "src" / "foundry_v2").parts[:-1])) if folder == "src/foundry_v2" else ""
+            pkg = _module_pkg(folder, path)
             tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
             found = _scan_file_couplings(tree, folder=folder, rel=rel, pkg=pkg)
             for key, items in found.items():
@@ -320,7 +347,7 @@ def test_zero_coupling_debt_budgets() -> None:
 
 
 def test_m3_single_implementations_and_zero_underused_protocols() -> None:
-    """M3 AC #2: 1 masked logp kernel (w/ all 4 guards), 1 Qwen parser/rollout, 1 DPO builder, 0 <2-impl Protocol/ABC."""
+    """Route-A single-implementation invariants: zero in-src masked logp, 1 Qwen driver/parser, 1 DPO builder, 0 <2-impl Protocol/ABC."""
     masked_logp_fns: list[str] = []
     qwen_parser_modules: set[str] = set()
     dpo_builder_fns: list[str] = []
@@ -356,22 +383,16 @@ def test_m3_single_implementations_and_zero_underused_protocols() -> None:
                     ):
                         dpo_builder_fns.append(f"{rel}::{node.name}")
 
-    # 1. Single masked logp kernel with all 4 guards in qlora.py
-    assert masked_logp_fns == ["src/foundry_v2/train/qlora.py::masked_token_logps"], masked_logp_fns
-    qlora_src = (ROOT / "src/foundry_v2/train/qlora.py").read_text(encoding="utf-8")
-    for guard in ("model_type", "final_logit_softcapping", "logit_scale", "logits_scaling"):
-        assert guard in qlora_src, f"Missing guard {guard} in train/qlora.py"
+    # 1. Zero hand-rolled masked logp kernels in src/foundry_v2/ (Route A)
+    assert masked_logp_fns == [], f"Built-in training logp kernels retired from src/: {masked_logp_fns}"
 
     # 2. Single Qwen parser / rollout module
-    assert qwen_parser_modules == {"src/foundry_v2/train/rollout.py"}, qwen_parser_modules
+    assert qwen_parser_modules == {"src/foundry_v2/eval/rollout.py"}, qwen_parser_modules
     qwen_drivers = [f"{rel}:{cls.name}" for rel, cls in all_classes if "QwenDriver" in cls.name]
-    assert set(qwen_drivers) == {
-        "src/foundry_v2/train/rollout.py:LocalQwenDriver",
-        "src/foundry_v2/train/rollout.py:BatchedQwenDriver",
-    }, qwen_drivers
+    assert set(qwen_drivers) == {"src/foundry_v2/eval/rollout.py:LocalQwenDriver"}, qwen_drivers
 
     # 3. Single canonical DPO pair builder
-    assert dpo_builder_fns == ["src/foundry_v2/rsi/dpo.py::build_contrastive_dpo_pairs"], dpo_builder_fns
+    assert dpo_builder_fns == ["src/foundry_v2/publish/dpo.py::build_contrastive_dpo_pairs"], dpo_builder_fns
 
     # 4. Zero ABCs and zero <2-impl Protocols in src/foundry_v2/
     assert abcs == [], f"ABC classes forbidden: {abcs}"

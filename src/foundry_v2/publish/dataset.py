@@ -3,14 +3,13 @@
 from __future__ import annotations
 
 import json
-import random
 from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import Any, cast
 
 from foundry_v2.episodes import episode_to_messages
-from foundry_v2.rsi.diagnose import (
+from foundry_v2.publish.guards import (
     TWIN_PAIRS,
     EpisodeStream,
     Row,
@@ -27,12 +26,11 @@ from foundry_v2.runner import chat_tools
 
 QWEN_MODEL = "Qwen/Qwen2.5-Coder-3B-Instruct"
 MAX_SEQUENCE = 4096
-MICRO_BATCH = 1
-GRAD_ACCUM = 8
 type SFTGroup = list[Row]
 
 
 def episode_to_chat_messages(episode: Row) -> list[Row]:
+    """Convert an EpisodeRecord public dict into OpenAI wire messages."""
     return episode_to_messages(episode)
 
 
@@ -106,9 +104,16 @@ def estimate_chat_lengths(
     return count(rendered), loss
 
 
-def prepare_sft(episodes: EpisodeStream, tasks_by_id: TaskManifest, *, allowed_domains: Iterable[str],
-                allowed_split: str = "train", max_seq_tokens: int = MAX_SEQUENCE,
-                token_counter: Any = None) -> tuple[list[SFTGroup], int]:
+def prepare_sft(
+    episodes: EpisodeStream,
+    tasks_by_id: TaskManifest,
+    *,
+    allowed_domains: Iterable[str],
+    allowed_split: str = "train",
+    max_seq_tokens: int = MAX_SEQUENCE,
+    token_counter: Any = None,
+) -> tuple[list[SFTGroup], int]:
+    """Validate verified train trajectories and preserve complete scenario families."""
     allowed, tasks = tuple(allowed_domains), task_index(tasks_by_id)
     check_domains((), allowed)
     if allowed_split != "train" or not 0 < max_seq_tokens <= 8192:
@@ -125,14 +130,20 @@ def prepare_sft(episodes: EpisodeStream, tasks_by_id: TaskManifest, *, allowed_d
         messages, tools = episode_to_chat_messages(episode), chat_tools(episode.get("tool_specs", ()))
         total, loss = estimate_chat_lengths(messages, tools, token_counter)
         family = task.get("scenario_family", key[1])
-        families[key[0], family].append(dict(domain_id=key[0], task_id=key[1], scenario_family=family, split=allowed_split,
+        families[key[0], family].append(dict(
+            domain_id=key[0], task_id=key[1], scenario_family=family, split=allowed_split,
             bucket=task["bucket"], mechanism_tag=task.get("mechanism_tag", task["bucket"]),
-            messages=messages, tools=tools, total_tokens=total, assistant_loss_tokens=loss))
+            messages=messages, tools=tools, total_tokens=total, assistant_loss_tokens=loss,
+        ))
     # V4 publishes complete families, including singleton recovery and refusal scenarios.
-    v4_sizes = Counter((domain, task.get("scenario_family", task_id)) for (domain, task_id), task in tasks.items()
-                       if task.get("style_register") == "v4-discovery")
+    v4_sizes = Counter(
+        (domain, task.get("scenario_family", task_id))
+        for (domain, task_id), task in tasks.items()
+        if task.get("style_register") == "v4-discovery"
+    )
     eligible, dropped = [], 0
-    for key, group in families.items():
+    for key in sorted(families):
+        group = sorted(families[key], key=lambda row: row["task_id"])
         if any(row["total_tokens"] > max_seq_tokens for row in group):
             dropped += len(group)
             continue
@@ -143,71 +154,32 @@ def prepare_sft(episodes: EpisodeStream, tasks_by_id: TaskManifest, *, allowed_d
     return eligible, dropped
 
 
-def loss_tokens(rows: Iterable[Row]) -> int:
-    return sum(row["assistant_loss_tokens"] for row in rows)
-
-
-def _nearest(groups: list[SFTGroup], target: int) -> list[SFTGroup]:
-    """Use a bitset of reachable token sums to keep each family atomic."""
-    weights = [loss_tokens(group) for group in groups]
-    if target <= 0:
-        return []
-    if target >= sum(weights):
-        return groups
-    reachable = [1]
-    for weight in weights:
-        reachable.append(reachable[-1] | (reachable[-1] << weight))
-    lo = (reachable[-1] & ((1 << (target + 1)) - 1)).bit_length() - 1
-    above = reachable[-1] >> target
-    hi = target + (above & -above).bit_length() - 1
-    left = min((lo, hi), key=lambda n: (abs(target - n), n))
-    selected = []
-    for i in reversed(range(len(groups))):
-        if not (reachable[i] >> left) & 1:
-            selected.append(groups[i])
-            left -= weights[i]
-    return selected[::-1]
-
-
-def select_sft_groups(groups: list[SFTGroup], target: int, rng_seed: int, *, tolerance: float = 0.02) -> list[SFTGroup]:
-    strata: dict[tuple[str, str], list[SFTGroup]] = defaultdict(list)
-    ordered = sorted(groups, key=lambda g: (g[0]["domain_id"], g[0]["scenario_family"]))
-    random.Random(rng_seed).shuffle(ordered)
-    for group in ordered:
-        strata[group[0]["domain_id"], group[0]["bucket"]].append(group)
-    total = loss_tokens(row for group in groups for row in group)
-    if not total or target >= total:
-        return ordered
-    chosen = [group for stratum in strata.values()
-              for group in _nearest(stratum, round(target * loss_tokens(r for g in stratum for r in g) / total))]
-    if abs(loss_tokens(r for g in chosen for r in g) - target) > tolerance * target:
-        return _nearest(ordered, target)
-    return chosen
-
-
-def write_sft(groups: list[SFTGroup], out_path: Path, replay: set[str], dropped: int) -> Row:
+def write_sft(groups: list[SFTGroup], out_path: Path, dropped: int) -> Row:
+    """Write flat SFT rows JSONL and return aggregate token statistics."""
     rows = [row for group in groups for row in group]
-    replay_count = sum(row["task_id"] in replay for row in rows)
     write_jsonl(out_path, rows)
-    return dict(count=len(rows), total_tokens=sum(r["total_tokens"] for r in rows), assistant_loss_tokens=loss_tokens(rows),
-                dropped_overlength=dropped, dropped_abstain=0, replay_count=replay_count, fresh_count=len(rows) - replay_count)
+    return dict(
+        count=len(rows),
+        total_tokens=sum(r["total_tokens"] for r in rows),
+        assistant_loss_tokens=sum(r["assistant_loss_tokens"] for r in rows),
+        dropped_overlength=dropped,
+        dropped_abstain=0,
+    )
 
 
 def export_verified_sft(
-    episodes: EpisodeStream, tasks_by_id: TaskManifest, *, out_path: Path, allowed_domains: Iterable[str],
-    allowed_split: str = "train", max_seq_tokens: int = MAX_SEQUENCE, token_counter: Any = None,
-    replay_task_ids: Iterable[str] = (), target_loss_tokens: int | None = None, rng_seed: int = 0,
+    episodes: EpisodeStream,
+    tasks_by_id: TaskManifest,
+    *,
+    out_path: Path,
+    allowed_domains: Iterable[str],
+    allowed_split: str = "train",
+    max_seq_tokens: int = MAX_SEQUENCE,
+    token_counter: Any = None,
 ) -> Row:
-    """Export wire chats using a Hugging Face tokenizer or a callable that counts text tokens."""
-    groups, dropped = prepare_sft(episodes, tasks_by_id, allowed_domains=allowed_domains,
-                                  allowed_split=allowed_split, max_seq_tokens=max_seq_tokens, token_counter=token_counter)
-    replay = set(replay_task_ids)
-    if target_loss_tokens is not None:
-        fixed: list[SFTGroup] = []
-        fresh: list[SFTGroup] = []
-        for group in groups:
-            (fixed if any(row["task_id"] in replay for row in group) else fresh).append(group)
-        replay.update(row["task_id"] for group in fixed for row in group)
-        budget = target_loss_tokens - loss_tokens(row for group in fixed for row in group)
-        groups = fixed + select_sft_groups(fresh, budget, rng_seed)
-    return write_sft(groups, out_path, replay, dropped)
+    """Export wire chats using a Hugging Face tokenizer or deterministic length estimator."""
+    groups, dropped = prepare_sft(
+        episodes, tasks_by_id, allowed_domains=allowed_domains,
+        allowed_split=allowed_split, max_seq_tokens=max_seq_tokens, token_counter=token_counter,
+    )
+    return write_sft(groups, out_path, dropped)

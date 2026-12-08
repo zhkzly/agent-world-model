@@ -13,10 +13,10 @@ from typing import Annotated
 
 import typer
 
-from foundry_v2.rsi.checkpoint import CheckpointMeta, load_checkpoint_meta
-from foundry_v2.rsi.cli_util import cli_error, run_cli
-from foundry_v2.rsi.diagnose import TWIN_PAIRS, Row, TaskKey
-from foundry_v2.rsi.metrics import compare_arms
+from foundry_v2.eval.checkpoint import CheckpointMeta, load_checkpoint_meta
+from foundry_v2.eval.metrics import compare_arms
+from foundry_v2.publish.cli_util import cli_error, run_cli
+from foundry_v2.publish.guards import TWIN_PAIRS, Row, TaskKey
 from foundry_v2.run_bundle import RunMeta, load_run_bundle
 from foundry_v2.task_spec import load_public_tasks, verify_task_dataset
 
@@ -230,10 +230,9 @@ def _build_dataset_section(
     groups: Mapping[str, Sequence[str]],
     taskset_dir: Path | None,
     checkpoints: Mapping[str, CheckpointMeta],
-    budget_warnings: Sequence[str],
 ) -> Row:
     ts_digest, ts_families = _load_taskset_families(taskset_dir) if taskset_dir is not None else (None, None)
-    lineage_warnings: list[str] = list(budget_warnings)
+    lineage_warnings: list[str] = []
     ok_arms = [(name, loaded) for name, loaded in arms.items() if loaded is not None]
     if ok_arms:
         ref_name, ref_loaded = ok_arms[0]
@@ -284,12 +283,12 @@ def _build_dataset_section(
         row: Row = {"arm_a_id": a_id, "arm_b_id": b_id, "status": "pending", "lineage_matched": True, "lineage_warnings": []}
         a, b = arms.get(a_id), arms.get(b_id)
         if a is not None and b is not None:
-            warns = [*budget_warnings, *arm_warnings[a_id], *arm_warnings[b_id], *_diff_lineage(a_id, a.meta, b_id, b.meta)]
+            warns = [*arm_warnings[a_id], *arm_warnings[b_id], *_diff_lineage(a_id, a.meta, b_id, b.meta)]
             ca, cb = checkpoints.get(a_id), checkpoints.get(b_id)
             if ca is not None and cb is not None:
                 if ca.base_model != cb.base_model:
                     warns.append(f"checkpoint base_model: {a_id}={ca.base_model} vs {b_id}={cb.base_model}")
-                if ca.max_steps != cb.max_steps:
+                if ca.method == cb.method and ca.max_steps != cb.max_steps:
                     warns.append(f"checkpoint max_steps: {a_id}={ca.max_steps} vs {b_id}={cb.max_steps}")
             row.update(compare_arms(a.trials, b.trials, family_by_task=pair_families),
                        status="ok", lineage_matched=not warns, lineage_warnings=warns)
@@ -311,7 +310,6 @@ def build_scorecard(
     comparisons: Mapping[str, Sequence[tuple[str, str]]] | None = None,
     groups: Mapping[str, Mapping[str, Sequence[str]]] | None = None,
     tasksets: Mapping[str, Path] | None = None,
-    rsi_manifest: Path | None = None,
 ) -> Row:
     """Build a generic, lineage-checked multi-arm Scorecard from canonical RunBundles and checkpoints."""
     if not arm_inputs:
@@ -323,22 +321,6 @@ def build_scorecard(
             raise ValueError(f"duplicate arm {item.dataset}:{item.arm}")
         by_dataset[item.dataset][item.arm] = _load_arm(item)
 
-    budget_parity: Row | None = None
-    budget_warnings: list[str] = []
-    if rsi_manifest is not None:
-        manifest = json.loads(rsi_manifest.read_text(encoding="utf-8"))
-        budget = manifest["budget_match"]
-        budget_parity = {
-            "matched": budget.get("matched"),
-            "reasons": list(budget.get("reasons", [])),
-            "generation_relative_gap": budget.get("generation_relative_gap"),
-            "loss_relative_gap": budget.get("loss_relative_gap"),
-            "replay_mix_loss_tokens": manifest.get("replay_mix_loss_tokens", {}),
-            "matched_budget_claim_eligible": manifest.get("matched_budget_claim_eligible"),
-        }
-        if budget.get("matched") is not True:
-            budget_warnings.append("unmatched_budget: rsi_manifest budget_match.matched is not True")
-
     datasets_out: dict[str, Row] = {}
     for ds_name, ds_arms in by_dataset.items():
         datasets_out[ds_name] = _build_dataset_section(
@@ -348,7 +330,6 @@ def build_scorecard(
             (groups or {}).get(ds_name, {}),
             (tasksets or {}).get(ds_name),
             ckpt_meta,
-            budget_warnings,
         )
 
     recorded_gpus = sorted({m.gpu_name for m in ckpt_meta.values() if m.gpu_name})
@@ -358,7 +339,6 @@ def build_scorecard(
         "checkpoints": {name: meta.to_dict() for name, meta in ckpt_meta.items()},
         "datasets": datasets_out,
         "lineage_matched": all(ds["lineage_matched"] for ds in datasets_out.values()),
-        **({"budget_parity": budget_parity} if budget_parity is not None else {}),
     }
 
 
@@ -375,14 +355,15 @@ def _pct(value: float | None) -> str:
 
 
 def render_scorecard_markdown(report: Row) -> str:
+    """Render a multi-arm Scorecard dict as clean Markdown tables."""
     sections = ["# Foundry V2 Multi-Arm Scorecard"]
     if ckpts := report.get("checkpoints"):
         sections.append("## Checkpoints")
         sections.append(_table(
-            ("Arm", "Method", "Mode", "Base model", "Step/Max", "Tokens frozen", "Peak VRAM alloc/res (MB)", "GPU"),
+            ("Arm", "Method", "Mode", "Framework", "Base model", "Step/Max", "Tokens frozen", "Peak VRAM alloc/res (MB)", "GPU"),
             (
                 (
-                    name, c["method"], c["lora_mode"], c["base_model"],
+                    name, c["method"], c["lora_mode"], c.get("framework"), c["base_model"],
                     f"{c['global_step']}/{c['max_steps']}", c["special_tokens_frozen"],
                     f"{c['peak_vram_allocated_mb']}/{c['peak_vram_reserved_mb']}", c.get("gpu_name"),
                 )
@@ -429,13 +410,6 @@ def render_scorecard_markdown(report: Row) -> str:
                     for c in ds["comparisons"] for disc in (c.get("discordant", {}),)
                 ],
             ))
-    if (bp := report.get("budget_parity")) is not None:
-        sections.extend(["## Budget Parity", _table(("Field", "Value"), (
-            ("budget_match.matched", json.dumps(bp["matched"])),
-            ("generation_relative_gap", _pct(bp["generation_relative_gap"])),
-            ("loss_relative_gap", _pct(bp["loss_relative_gap"])),
-            ("matched_budget_claim_eligible", json.dumps(bp["matched_budget_claim_eligible"])),
-        ))])
     return "\n\n".join(sections) + "\n"
 
 
@@ -461,7 +435,6 @@ def _cli_scorecard(
     compare: Annotated[list[str] | None, typer.Option("--compare")] = None,
     group: Annotated[list[str] | None, typer.Option("--group")] = None,
     taskset: Annotated[list[str] | None, typer.Option("--taskset")] = None,
-    rsi_manifest: Annotated[Path | None, typer.Option("--rsi-manifest")] = None,
     allow_pending: Annotated[bool, typer.Option("--allow-pending")] = False,
     json_out: Annotated[Path | None, typer.Option("--json-out")] = None,
     md_out: Annotated[Path | None, typer.Option("--md-out")] = None,
@@ -480,7 +453,6 @@ def _cli_scorecard(
             [ArmInput(ds, name, Path(p), optional=allow_pending) for ds, name, p in (_split_spec(s, "arm") for s in arm)],
             checkpoints={k: Path(v) for k, v in (s.split("=", 1) for s in (ckpt or ()))}, comparisons=comps, groups=grps,
             tasksets={ds if sep else "default": Path(p if sep else ds) for s in (taskset or ()) for ds, sep, p in (s.partition("="),)},
-            rsi_manifest=rsi_manifest,
         )
         markdown = render_scorecard_markdown(report)
         for out_p, text in ((json_out, json.dumps(report, indent=2, ensure_ascii=False) + "\n"), (md_out, markdown)):

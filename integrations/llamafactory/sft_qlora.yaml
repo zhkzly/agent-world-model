@@ -1,0 +1,21 @@
+# Generic LLaMA-Factory QLoRA SFT template for Foundry ShareGPT exports
+# Caveat: LLaMA-Factory YAML does not expose PEFT trainable_token_indices; use integrations/trl/sft_trl.py for C-06.
+model_name_or_path: Qwen/Qwen2.5-Coder-3B-Instruct
+quantization_bit: 4
+quantization_method: bnb
+stage: sft
+do_train: true
+finetuning_type: lora
+lora_target: all
+lora_rank: 16
+lora_alpha: 32
+dataset: foundry_sft
+dataset_dir: ./lf_data
+template: qwen
+cutoff_len: 4096
+per_device_train_batch_size: 1
+gradient_accumulation_steps: 8
+learning_rate: 2.0e-4
+num_train_epochs: 5.0
+bf16: true
+output_dir: ./ckpts/lf_sft

@@ -14,7 +14,7 @@ from typing import Annotated, Any
 import typer
 
 from foundry_v2.env_gen.loader import LoadedEnvironment, load_env_package
-from foundry_v2.rsi.cli_util import cli_error, run_cli
+from foundry_v2.publish.cli_util import cli_error, run_cli
 from foundry_v2.run_bundle import load_run_bundle, write_jsonl
 from foundry_v2.task_gen.verbalize import blind_case as public_blind_case
 from foundry_v2.task_spec import BUCKETS, TaskBlueprint, load_task_dataset, replay_driver, screen_task

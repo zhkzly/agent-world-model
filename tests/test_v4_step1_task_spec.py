@@ -23,7 +23,7 @@ from foundry_v2.env_gen.mechanism_graph import build_static_mechanism_graph
 from foundry_v2.env_gen.qualify import QualificationError, qualify_stage1, qualify_stage2
 from foundry_v2.episodes import restore_raw_text
 from foundry_v2.proxy import FaultProxy, FaultRule, ProxyDefectError
-from foundry_v2.rsi.audit import automated_audit, brief_system_prompt
+from foundry_v2.publish.audit import automated_audit, brief_system_prompt
 from foundry_v2.run_bundle import RunEnvironment, RunMeta, load_run_bundle, trial_from_episode, write_run_bundle
 from foundry_v2.runner import DriverCall, DriverDecision, ScriptedDriver
 from foundry_v2.snapshot import (
@@ -583,14 +583,16 @@ def test_workspace_contains_accepts_appended_text_but_exact_rejects_it(tmp_path:
     ("runner.py", "runtime", b"from . import env_gen"),
     ("mcp/server.py", "runtime", b"from ..task_spec import TaskBlueprint"),
     ("env_gen/compiler.py", "env_gen", b"import foundry_v2.task_spec"),
-    ("task_spec/screen.py", "task_spec", b"from foundry_v2 import rsi"),
+    ("task_spec/contracts.py", "task_spec", b"from foundry_v2 import publish"),
     ("task_spec/contracts.py", "task_spec", b"from openai import OpenAI"),
     ("task_spec/replay.py", "task_spec", b"from google import genai"),
-    ("rsi/diagnose.py", "rsi", b"from importlib import import_module as load\nload('scripts.audit_tasks')"),
+    ("publish/dpo.py", "publish", b"from importlib import import_module as load\nload('scripts.audit_tasks')"),
+    ("publish/dpo.py", "publish", b"import integrations.trl.sft_trl"),
     ("cli.py", "entrypoints", b"def other():\n    import scripts.audit_tasks"),
     ("cli.py", "entrypoints", b"def main():\n    import scripts.check_architecture"),
-    ("rsi/scorecard.py", "rsi", b"from foundry_v2.train import qlora"),
-    ("train/sft.py", "train", b"import foundry_v2.cli"),
+    ("cli.py", "entrypoints", b"import integrations.trl.sft_trl"),
+    ("publish/publish.py", "publish", b"from foundry_v2.eval import checkpoint"),
+    ("eval/scorecard.py", "eval", b"import foundry_v2.cli"),
     ("task_spec/replay.py", "task_spec", b"from foundry_v2.runner import OpenAIChatDriver"),
     ("task_spec/replay.py", "task_spec", b"from foundry_v2 import OpenAIChatDriver"),
     ("task_spec/replay.py", "task_spec", b"from .. import OpenAIChatDriver"),
@@ -604,7 +606,7 @@ def test_workspace_contains_accepts_appended_text_but_exact_rejects_it(tmp_path:
     ("task_spec/replay.py", "task_spec", b"import importlib\nimportlib.import_module('.task_gen', 'foundry_v2')"),
     ("task_spec/replay.py", "task_spec", b"import importlib\nimportlib.import_module('..task_gen', package=__package__)"),
     ("task_spec/replay.py", "task_spec", b"from foundry_v2.env_gen import OpenAIJSONBackend"),
-    ("task_gen/pool.py", "task_gen", b"from ..rsi import diagnose"),
+    ("task_gen/pool.py", "task_gen", b"from ..publish import guards"),
     ("task_gen/pool.py", "task_gen", b"import scripts.audit_tasks"),
     ("task_gen/pool.py", "task_gen", b"from . import verbalize"),
     ("task_gen/pool.py", "task_gen", b"from .verbalize import blind_case"),
@@ -617,7 +619,7 @@ def test_workspace_contains_accepts_appended_text_but_exact_rejects_it(tmp_path:
     ("task_gen/pipeline.py", "task_gen",
      b"def run_pipeline():\n    if any((verbalizer_backend, teacher_factory, auditor_backend)):\n        pass\n"
      b"    else:\n        from .verbalize import refine_families"),
-    ("rsi/train.py", "rsi", b"import foundry_v2.cli"),
+    ("eval/rollout.py", "eval", b"import foundry_v2.cli"),
 ])
 def test_ast_guard_rejects_absolute_relative_and_dynamic_imports(path: str, layer: str, source: bytes) -> None:
     assert "forbidden dependency" in next(_violations(Path(path), source, layer))
@@ -668,8 +670,8 @@ def test_layer_governance_counts_ast_statements_and_limits(tmp_path: Path) -> No
     core = tmp_path / "src" / "foundry_v2"
     files = {
         "runner.py": 2000, "task_spec/blueprint.py": 2001, "env_gen/loader.py": 2801, "openai_driver.py": 201,
-        "task_gen/verbalize.py": 651, "task_gen/pipeline.py": 2201, "rsi/diagnose.py": 2801,
-        "train/qlora.py": 2201, "cli.py": 451,
+        "task_gen/verbalize.py": 651, "task_gen/pipeline.py": 2201, "publish/dpo.py": 2401,
+        "eval/rollout.py": 1201, "cli.py": 451,
     }
     for name, count in files.items():
         path = core / name
@@ -679,11 +681,15 @@ def test_layer_governance_counts_ast_statements_and_limits(tmp_path: Path) -> No
     scripts.mkdir()
     (scripts / "train.py").write_text("\n" * 400 + "x = 1\n" * 400)
     (scripts / "eval.py").write_text("y = 2\n" * 201)
+    integrations = tmp_path / "integrations"
+    integrations.mkdir()
+    (integrations / "sft.py").write_text("z = 3\n" * 1501)
     counts, errors = audit(tmp_path)
     assert counts["trust_core"] == 4001 and counts["core"] == sum(files.values())
     assert counts["task_gen_discovery"] == 2201 and counts["task_gen_live"] == 651 and counts["scripts"] == 601
     assert {problem.split(":")[0] for problem in errors} == {
-        "trust_core", "env_gen", "drivers", "task_gen_discovery", "task_gen_live", "rsi", "train", "entrypoints", "scripts",
+        "trust_core", "env_gen", "drivers", "task_gen_discovery", "task_gen_live",
+        "publish", "eval", "entrypoints", "scripts", "integrations",
     }
     (scripts / "big.py").write_text("def bloated():\n" + "    x = 1\n" * (MAX_FN_STMTS + 1))
     _, fn_errors = audit(tmp_path)

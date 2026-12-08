@@ -22,8 +22,9 @@ from benchmarks.clinic_ops.suite import build_clinic_suite
 from foundry_v2.env_gen.clinic_adapter import verify_clinic_freeze as verify_freeze_manifest
 from foundry_v2.env_gen.loader import load_env_package
 from foundry_v2.episodes import PolicySpec, TurnCall
-from foundry_v2.rsi.dataset import prepare_sft
-from foundry_v2.rsi.scorecard import render_scorecard_markdown
+from foundry_v2.eval import rollout
+from foundry_v2.eval.scorecard import render_scorecard_markdown
+from foundry_v2.publish.dataset import prepare_sft
 from foundry_v2.run_bundle import load_run_bundle
 from foundry_v2.runner import DriverCall, DriverDecision, PolicyDriver, ScriptedDriver, run_episode
 from foundry_v2.task_gen import admission, pipeline
@@ -37,7 +38,6 @@ from foundry_v2.task_spec.contracts import (
     read_artifacts,
 )
 from foundry_v2.task_spec.replay import run_witness
-from foundry_v2.train import rollout
 from foundry_v2.types import JSONObject, JSONValue
 
 ROOT = Path(__file__).resolve().parents[1]

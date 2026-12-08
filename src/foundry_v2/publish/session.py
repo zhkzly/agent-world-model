@@ -12,7 +12,7 @@ from typing import Literal, cast
 from foundry_v2 import snapshot
 from foundry_v2.env_gen.loader import LoadedEnvironment, episode_workspace, load_env_package
 from foundry_v2.episodes import DefectOwner, EpisodeRecord, FailureCode, RewardDisposition
-from foundry_v2.rsi.diagnose import SEALED_OOD_DOMAINS
+from foundry_v2.publish.guards import SEALED_OOD_DOMAINS
 from foundry_v2.run_bundle import (
     LoadedRunBundle,
     RunBundleWriter,

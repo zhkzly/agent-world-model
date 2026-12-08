@@ -8,8 +8,8 @@ from pathlib import Path
 import pytest
 
 from foundry_v2.episodes import EpisodeRecord, PolicySpec, VerificationAxes
-from foundry_v2.rsi.checkpoint import CheckpointMeta, write_checkpoint_toml
-from foundry_v2.rsi.scorecard import main as scorecard_main
+from foundry_v2.eval.checkpoint import CheckpointMeta, write_checkpoint_toml
+from foundry_v2.eval.scorecard import main as scorecard_main
 from foundry_v2.run_bundle import RunEnvironment, RunMeta, trial_from_episode, write_run_bundle
 from foundry_v2.task_spec import (
     OutputSpec,
@@ -131,20 +131,11 @@ def evidence(tmp_path):
         )
         write_eval(r1 / f"eval_{label}_clinic", "clinic", rewards, parse_errors=2 if label == "targeted_s1" else 0)
         write_eval(r1 / f"eval_{label}_dev", "dev", rewards, parse_errors=2 if label == "targeted_s1" else 0, taskset_digest=dev_ds.digest)
-    manifest_path = r1 / "rsi_manifest.json"
-    manifest_path.parent.mkdir(parents=True, exist_ok=True)
-    manifest_path.write_text(json.dumps({
-        "train_seeds": [0, 1, 2],
-        "budget_match": {"matched": True, "generation_relative_gap": 0.004, "loss_relative_gap": 0.007},
-        "replay_mix_loss_tokens": {arm: {"fresh": 600, "normal_replay": 200, "boundary_replay": 200}
-                                   for arm in ("targeted", "random")},
-        "matched_budget_claim_eligible": False,
-    }), encoding="utf-8")
-    return results, r1, tasks_dir, manifest_path
+    return results, r1, tasks_dir
 
 
 def scorecard_args(evidence, *, allow_pending=True):
-    results, r1, tasks, manifest = evidence
+    results, r1, tasks = evidence
     args = [
         "--arm", f"clinic_ops:base={results / 'eval_base_clinic_ops'}",
         "--arm", f"clinic_ops:r0={results / 'eval_r0_clinic_ops'}",
@@ -152,7 +143,6 @@ def scorecard_args(evidence, *, allow_pending=True):
         "--ckpt", f"r0={results / 'ckpt_r0'}",
         "--compare", "clinic_ops:r0:base",
         "--taskset", f"dev_holdout={tasks}",
-        "--rsi-manifest", str(manifest),
         "--group", "clinic_ops:targeted=targeted_s0,targeted_s1,targeted_s2",
         "--group", "clinic_ops:random=random_s0,random_s1,random_s2",
         "--group", "dev_holdout:targeted=targeted_s0,targeted_s1,targeted_s2",
@@ -212,17 +202,13 @@ def test_scorecard_pairs_families_and_preserves_budget_evidence(evidence, tmp_pa
     assert baseline["paired_scored"] == 7
     assert baseline["discordant"] == {"b": 6, "c": 0}
     assert baseline["mcnemar_pvalue"] == 0.03125
-    assert report["budget_parity"]["matched_budget_claim_eligible"] is False
-    assert report["budget_parity"]["generation_relative_gap"] == 0.004
-    assert report["budget_parity"]["loss_relative_gap"] == 0.007
-    assert report["budget_parity"]["replay_mix_loss_tokens"]["random"]["fresh"] == 600
     markdown = md_out.read_text()
-    for value in ("clinic_ops", "dev_holdout", "0.03125", "pending", "10262.5", "matched_budget_claim_eligible"):
+    for value in ("clinic_ops", "dev_holdout", "0.03125", "pending", "10262.5"):
         assert value in markdown
 
 
 def test_scorecard_rejects_bad_adapter_sha_and_missing_required_run(evidence, capsys):
-    results, _, _, _ = evidence
+    results, _, _ = evidence
     run_dir = results / "eval_r0_dev"
     run_toml = run_dir / "run.toml"
     stripped = "\n".join(

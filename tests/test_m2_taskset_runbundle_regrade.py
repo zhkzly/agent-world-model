@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import argparse
 import json
 import random
 import shutil
@@ -31,12 +30,12 @@ from foundry_v2.env_gen.loader import (
 from foundry_v2.env_gen.mechanism_graph import build_static_mechanism_graph
 from foundry_v2.env_gen.qualify import qualify_stage1
 from foundry_v2.episodes import EpisodeRecord, PolicySpec
-from foundry_v2.rsi import (
+from foundry_v2.eval import compare_arms, rollout
+from foundry_v2.publish import (
     build_contrastive_dpo_pairs,
-    compare_arms,
-    diagnose_episodes,
     export_verified_sft,
-    orchestrator,
+    export_verl_prompts,
+    open_task_session_pool,
 )
 from foundry_v2.run_bundle import (
     RunBundleWriter,
@@ -78,7 +77,6 @@ from foundry_v2.task_spec import (
     write_task_dataset,
 )
 from foundry_v2.task_spec.replay import run_witness
-from foundry_v2.train import grpo, rollout
 from test_env_ingest_and_qualify import SCHEMA, SEEDER, SERVICE, example_pack
 from test_env_package_m1 import _CLUB_SCHEMA, _CLUB_SEEDER, _CLUB_SERVICE, _make_club_spec
 from test_task_blueprint_and_mutations import ARGS, FIND, answer, blueprint, call, make_bundle
@@ -194,9 +192,9 @@ def test_swappable_stub_task_sampler_end_to_end(tmp_path: Path) -> None:
     )
     assert len(pairs) == 1 and dpo_meta["pairs_count"] == 1
 
-    # 6. Diagnose consumes dev RunBundle + TaskDataset directly
-    deficit = diagnose_episodes(dev_run, dataset, allowed_domains=(domain,), quota_total=4)
-    assert deficit.failure_counts == {"blind_retry_after_drop": 1}
+    # 6. Compare dev RunBundles cleanly via eval.compare_arms
+    cmp_res = compare_arms(dev_run, dev_run)
+    assert cmp_res["arm_a"]["scheduled"] == 1
 
 
 # ---------------------------------------------------------------------------
@@ -756,21 +754,21 @@ def test_capability_driven_discovery_custom_tool_names(tmp_path: Path) -> None:
     assert all("open_file" not in {c.tool_name for g in m.turn_groups for c in g.calls} for m in cross_inserts)
 
 
-def test_grpo_train_task_rows_and_schedule_preserve_instruction(tmp_path: Path) -> None:
-    """CPU regression test: GRPO --vram-smoke-test schedule rows carry 'instruction' from TaskDataset."""
+def test_grpo_verl_prompts_preserve_instruction(tmp_path: Path) -> None:
+    """CPU regression test: verl-prompts export carries instruction for train tasks."""
     loaded = make_bundle(tmp_path / "env")
     bp = replace(blueprint(loaded, mode="normal_write"), task_id="grpo-train-1", split="train")
-    ds = write_task_dataset(
+    write_task_dataset(
         tmp_path / "ds", [bp], environments={loaded.spec_pack.domain_id: env_ref_from_loaded(loaded)}, sampler_name="test"
     )
-    rows = grpo.train_task_rows(ds)
-    schedule = grpo.build_round_schedule(rows, num_rounds=1, batch_size=1, seed=0)
-    assert len(schedule) == 1 and len(schedule[0]) == 1
-    assert schedule[0][0]["instruction"] == bp.instruction
+    out_jsonl = tmp_path / "verl_prompts.jsonl"
+    export_verl_prompts(tmp_path / "ds", [loaded.bundle_dir], out_jsonl, split="train")
+    rows = [json.loads(line) for line in out_jsonl.read_text(encoding="utf-8").splitlines() if line]
+    assert len(rows) == 1 and bp.instruction in rows[0]["prompt"][1]["content"]
 
 
-def test_sealed_ood_rejected_in_rsi_and_grpo(tmp_path: Path) -> None:
-    """M1 Note #3 & C-08: policy_role='sealed_ood_eval' fails closed across RunMeta, RSI, and GRPO."""
+def test_sealed_ood_rejected_in_publish_and_session(tmp_path: Path) -> None:
+    """M1 Note #3 & C-08: policy_role='sealed_ood_eval' fails closed across RunMeta, publish, and session pool."""
     ood_dir = tmp_path / "secret_ood"
     pack = replace(example_pack(), domain_id="secret_ood")
     write_env_package(
@@ -797,39 +795,24 @@ def test_sealed_ood_rejected_in_rsi_and_grpo(tmp_path: Path) -> None:
         [],
     )
     with pytest.raises(ValueError, match="sealed OOD"):
-        diagnose_episodes(ood_run, [], allowed_domains=("secret_ood",), quota_total=4)
-    with pytest.raises(ValueError, match="sealed OOD"):
         export_verified_sft(ood_run, [], out_path=tmp_path / "ood_sft.jsonl", allowed_domains=("secret_ood",))
     with pytest.raises(ValueError, match="sealed OOD"):
         build_contrastive_dpo_pairs(
             ood_run, ood_run, [], out_path=tmp_path / "ood_dpo2.jsonl", allowed_domains=("secret_ood",), token_counter=None
         )
 
-    # 1. GRPO rejects sealed_ood_eval
-    with pytest.raises(ValueError, match="sealed OOD"):
-        grpo.load_training_bundles([ood_dir])
-
-    # 2. RSI evaluate_dev and generate both reject sealed_ood_eval
-    dev_ds = write_task_dataset(
-        tmp_path / "ood_ds",
+    # 1. TaskSessionPool (purpose='train') and verl export reject sealed_ood_eval / dev_holdout
+    dev_ds_dir = tmp_path / "ood_ds"
+    write_task_dataset(
+        dev_ds_dir,
         [replace(blueprint(ood_loaded, mode="normal_write"), split="dev_holdout")],
         environments={"secret_ood": env_ref_from_loaded(ood_loaded)},
         sampler_name="test",
     )
-    fake_args = argparse.Namespace(
-        student_model="m", dry_run_offline=True, out=tmp_path / "rsi_out",
-        model="m", auditor_model=None, teacher_model=None, base_url="", teacher_base_url=None,
-    )
-    with pytest.raises(ValueError, match="sealed OOD"):
-        orchestrator.evaluate_dev(dev_ds, {"secret_ood": str(ood_dir)}, fake_args, {"student_episodes": []})
-    req = SynthesisRequest(
-        mode="targeted",
-        domain_bundles={"secret_ood": str(ood_dir)},
-        quotas_by_bucket={"normal_l1_l2": 1},
-        max_candidates=2,
-    )
-    with pytest.raises(ValueError, match="sealed OOD"):
-        orchestrator.generate(req, fake_args, {"targeted": {"verbalizer": [], "blind_auditor": []}, "teacher_episodes": []})
+    with pytest.raises(ValueError, match="sealed_ood"):
+        open_task_session_pool(dev_ds_dir, [ood_dir], purpose="train", split="train")
+    with pytest.raises(ValueError, match="sealed_ood"):
+        export_verl_prompts(dev_ds_dir, [ood_dir], tmp_path / "ood_verl.jsonl", split="train")
 
 
 def test_symlink_rejected_on_spec_pack_and_clinic_seed_override(tmp_path: Path) -> None:

@@ -3,16 +3,16 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Annotated, Any, Literal, cast
 
 import typer
 
-from foundry_v2.rsi.cli_util import run_cli
-from foundry_v2.rsi.dataset import QWEN_MODEL, export_verified_sft
-from foundry_v2.rsi.diagnose import SEALED_OOD_DOMAINS, Row, check_domains, episode_view
-from foundry_v2.rsi.dpo import build_contrastive_dpo_pairs
+from foundry_v2.publish.cli_util import run_cli
+from foundry_v2.publish.dataset import QWEN_MODEL, export_verified_sft
+from foundry_v2.publish.dpo import build_contrastive_dpo_pairs
+from foundry_v2.publish.guards import SEALED_OOD_DOMAINS, Row, check_domains, episode_view
 from foundry_v2.run_bundle import (
     LoadedRunBundle,
     load_run_bundle,
@@ -119,6 +119,8 @@ def _emit_train_split(
     rejected_run: LoadedRunBundle | None,
     token_counter: Any,
     max_seq_tokens: int,
+    max_pairs_by_bucket: Mapping[str, int] | None,
+    max_refusal_share: float | None,
 ) -> tuple[TrainFormat, int, set[str], dict[str, str]]:
     allowed = _allowed_train_domains(taskset)
     out_path = out_dir / "splits" / "train.jsonl"
@@ -134,9 +136,11 @@ def _emit_train_split(
     assert chosen_run is not None and rejected_run is not None
     _check_train_run(chosen_run, taskset, "chosen")
     _check_train_run(rejected_run, taskset, "rejected")
+    bucket_caps = {"m2_must_refuse": 1} if max_pairs_by_bucket is None else max_pairs_by_bucket
     pairs, _ = build_contrastive_dpo_pairs(
         chosen_run, rejected_run, taskset, out_path=out_path, allowed_domains=allowed,
         token_counter=token_counter, max_seq_tokens=max_seq_tokens,
+        max_pairs_by_bucket=bucket_caps, max_refusal_share=max_refusal_share,
     )
     if not pairs:
         raise ValueError("train_dpo export produced 0 eligible contrastive DPO pairs")
@@ -224,6 +228,8 @@ def publish_dataset(
     sealed_run: Path | LoadedRunBundle | None = None,
     token_counter: Any = None,
     max_seq_tokens: int = 4096,
+    max_pairs_by_bucket: Mapping[str, int] | None = None,
+    max_refusal_share: float | None = 0.4,
 ) -> Row:
     """Publish a self-describing DerivedDataset bundle with strict split isolation."""
     if purpose not in _PURPOSES:
@@ -253,6 +259,7 @@ def publish_dataset(
         train_format, row_counts["train"], doms, rdig = _emit_train_split(
             out_dir, taskset=ts, train_run=t_run, chosen_run=c_run, rejected_run=r_run,
             token_counter=token_counter, max_seq_tokens=max_seq_tokens,
+            max_pairs_by_bucket=max_pairs_by_bucket, max_refusal_share=max_refusal_share,
         )
         domains.update(doms)
         run_digests.update(rdig)
@@ -377,6 +384,45 @@ def verify_derived_dataset(out_dir: Path) -> Row:
     return cast(Row, card)
 
 
+def resolve_train_jsonl(source: Path, *, expected_format: TrainFormat) -> Path:
+    """Resolve either a JSONL file or a verified DerivedDataset directory for training (fail-closed)."""
+    if source.is_symlink():
+        raise ValueError(f"training dataset path cannot be a symlink: {source}")
+    if source.is_dir():
+        card = verify_derived_dataset(source)
+        if "train" not in card.get("trainable_splits", ()):
+            raise ValueError(f"{source}: DerivedDataset purpose={card.get('purpose')!r} has no trainable 'train' split")
+        if card.get("train_format") != expected_format:
+            raise ValueError(f"{source}: expected train_format={expected_format!r}, got {card.get('train_format')!r}")
+        return source / "splits" / "train.jsonl"
+    if not source.is_file():
+        raise FileNotFoundError(source)
+    return source
+
+
+def iter_train_rows(source: Path, max_seq_len: int, *, expected_format: TrainFormat) -> list[Row]:
+    """Load and validate train-only rows, rejecting sealed OOD, dev_holdout, eval_only, and format mismatches."""
+    if not 0 < max_seq_len <= 8192:
+        raise ValueError("max_seq_len must be between 1 and 8192")
+    jsonl_path = resolve_train_jsonl(source, expected_format=expected_format)
+    rows: list[Row] = []
+    for line_no, row in enumerate(read_jsonl(jsonl_path), 1):
+        if row.get("domain_id") in SEALED_OOD_DOMAINS:
+            raise ValueError(f"{jsonl_path}:{line_no}: sealed OOD domain {row.get('domain_id')!r}")
+        if row.get("split") != "train":
+            raise ValueError(f"{jsonl_path}:{line_no}: training requires explicit split='train', got {row.get('split')!r}")
+        if row.get("eval_only") is True:
+            raise ValueError(f"{jsonl_path}:{line_no}: eval_only row forbidden in training")
+        if expected_format == "sft" and "messages" not in row:
+            raise ValueError(f"{jsonl_path}:{line_no}: SFT row missing 'messages'")
+        if expected_format == "dpo" and not {"prompt", "chosen", "rejected"} <= row.keys():
+            raise ValueError(f"{jsonl_path}:{line_no}: DPO row missing prompt/chosen/rejected")
+        rows.append(row)
+    if not rows:
+        raise ValueError(f"{jsonl_path}: empty {expected_format} training dataset")
+    return rows
+
+
 def _cli_publish(
     ctx: typer.Context,
     purpose: Annotated[Literal["train_sft", "train_dpo", "eval_benchmark", "full_archive"], typer.Option("--purpose")],
@@ -390,6 +436,8 @@ def _cli_publish(
     tokenizer: Annotated[str | None, typer.Option("--tokenizer", help=f"Optional HF tokenizer path/ID (e.g. {QWEN_MODEL}).")] = None,
     local_files_only: Annotated[bool, typer.Option("--local-files-only")] = False,
     max_seq_tokens: Annotated[int, typer.Option("--max-seq-tokens")] = 4096,
+    max_refusal_share: Annotated[float, typer.Option("--max-refusal-share")] = 0.4,
+    no_refusal_cap: Annotated[bool, typer.Option("--no-refusal-cap")] = False,
 ) -> int:
     loader = ctx.obj
     if tokenizer and loader is None:
@@ -399,6 +447,7 @@ def _cli_publish(
         out, purpose=purpose, taskset_dir=taskset, train_run=train_run,
         chosen_run=chosen_run, rejected_run=rejected_run, dev_run=dev_run, sealed_run=sealed_run,
         token_counter=token_counter, max_seq_tokens=max_seq_tokens,
+        max_refusal_share=None if no_refusal_cap else max_refusal_share,
     )
     print(json.dumps(card, indent=2, sort_keys=True))
     return 0

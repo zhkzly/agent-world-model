@@ -1,4 +1,4 @@
-"""Self-contained command-line entry point for Foundry V2 (zero scripts/ imports, lazy GPU)."""
+"""Self-contained command-line entry point for Foundry V2 (zero scripts/ imports, lazy GPU eval)."""
 
 from __future__ import annotations
 
@@ -16,20 +16,18 @@ from typing import Annotated, Any, Literal
 
 import typer
 
-from foundry_v2.rsi.cli_util import FORWARD_CTX, cli_error, make_typer, run_cli
+from foundry_v2.publish.cli_util import FORWARD_CTX, cli_error, make_typer, run_cli
 
 _APP = make_typer(__doc__, group=True)
 _RUN_APP = make_typer("RunBundle operations.", group=True)
 _DATASET_APP = make_typer("DerivedDataset publishing and verification.", group=True)
 _EXPORT_APP = make_typer("External trainer dataset exporters.", group=True)
-_TRAIN_APP = make_typer("12GB QLoRA training entry points.", group=True)
 _EVAL_APP = make_typer("Evaluation RunBundle producers.", group=True)
 _SPEC_AUDIT_APP = make_typer("Deterministic spec/taskset audit & slicing.", group=True)
 for _name, _sub in (
     ("run", _RUN_APP),
     ("dataset", _DATASET_APP),
     ("export", _EXPORT_APP),
-    ("train", _TRAIN_APP),
     ("eval", _EVAL_APP),
     ("spec-audit", _SPEC_AUDIT_APP),
 ):
@@ -74,7 +72,6 @@ def _v4_discover(
     seed: Annotated[int, typer.Option("--seed")] = 0,
     max_families: Annotated[int, typer.Option("--max-families")] = 20,
     max_invocations: Annotated[int, typer.Option("--max-invocations")] = 15000,
-    deficit: Annotated[Path | None, typer.Option("--deficit")] = None,
     resume: Annotated[bool, typer.Option("--resume")] = False,
     live: Annotated[bool, typer.Option("--live")] = False,
     model: Annotated[str, typer.Option("--model")] = "gpt-6.2-sol",
@@ -86,7 +83,7 @@ def _v4_discover(
     timeout: Annotated[float, typer.Option("--timeout")] = 240.0,
 ) -> int:
     from foundry_v2.env_gen.loader import load_env_package
-    from foundry_v2.rsi.diagnose import DeficitSpec, check_domains
+    from foundry_v2.publish.guards import check_domains
     from foundry_v2.task_gen.pipeline import run_pipeline
     from foundry_v2.task_gen.public_env import InvocationBudget
     from foundry_v2.task_spec import SynthesisRequest
@@ -94,15 +91,8 @@ def _v4_discover(
 
     loaded = load_env_package(bundle)
     domain = loaded.spec_pack.domain_id
-    parsed_deficit = DeficitSpec.from_dict(json.loads(deficit.read_text())) if deficit else None
-    check_domains((domain,), parsed_deficit.allowed_domains if parsed_deficit else (domain,))
+    check_domains((domain,), (domain,))
     request = SynthesisRequest(rng_seed=seed)
-    if parsed_deficit:
-        request = replace(
-            request, mode="targeted", quotas_by_bucket=parsed_deficit.quotas_by_bucket,
-            target_mechanisms=parsed_deficit.target_mechanisms, target_policies=parsed_deficit.target_policies,
-            target_write_tools=parsed_deficit.target_write_tools,
-        )
     verbalizer = auditor = None
     teacher: DriverFactory | None = None
     resolved_url = os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1") if base_url is None else base_url
@@ -117,9 +107,8 @@ def _v4_discover(
         auditor = OpenAIJSONBackend(auditor_model or model, base_url=resolved_url, api_key=key, timeout=timeout)
     print(json.dumps(run_pipeline(
         loaded, out, request, budget=InvocationBudget(max_invocations), limit=max_families,
-        resume=resume, weights=parsed_deficit.bd_feature_weights if parsed_deficit else None, cache_dir=cache_dir,
-        max_llm_tokens=max_llm_tokens, verbalizer_backend=verbalizer, teacher_factory=teacher,
-        auditor_backend=auditor,
+        resume=resume, cache_dir=cache_dir, max_llm_tokens=max_llm_tokens,
+        verbalizer_backend=verbalizer, teacher_factory=teacher, auditor_backend=auditor,
     ), sort_keys=True))
     return 0
 
@@ -190,72 +179,43 @@ def _run_regrade(
 
 @_APP.command("audit", context_settings=FORWARD_CTX, help="Replay witnesses and export a blind audit packet.")
 def _audit_fwd(ctx: typer.Context) -> int:
-    from foundry_v2.rsi.audit import main as audit_main
+    from foundry_v2.publish.audit import main as audit_main
 
     return audit_main(ctx.args)
 
 
 @_APP.command("scorecard", context_settings=FORWARD_CTX, help="Build a generic multi-arm Scorecard.")
 def _scorecard_fwd(ctx: typer.Context) -> int:
-    from foundry_v2.rsi.scorecard import main as scorecard_main
+    from foundry_v2.eval.scorecard import main as scorecard_main
 
     return scorecard_main(ctx.args)
 
 
-@_APP.command("rsi", context_settings=FORWARD_CTX, help="Run an RSI synthesis/export cycle.")
-def _rsi_fwd(ctx: typer.Context) -> int:
-    from foundry_v2.rsi.orchestrator import main as rsi_main
-    from foundry_v2.train.qlora import load_tokenizer
-
-    return rsi_main(ctx.args, token_counter_loader=load_tokenizer)
-
-
 @_DATASET_APP.command("publish", context_settings=FORWARD_CTX, help="Publish and seal a DerivedDataset.")
 def _dataset_publish_fwd(ctx: typer.Context) -> int:
-    from foundry_v2.rsi.publish import main as publish_main
-    from foundry_v2.train.qlora import load_tokenizer
+    from foundry_v2.eval.rollout import load_tokenizer
+    from foundry_v2.publish.publish import main as publish_main
 
     return publish_main(ctx.args, token_counter_loader=load_tokenizer)
 
 
 @_EXPORT_APP.command("verl-prompts", context_settings=FORWARD_CTX, help="Export verl-compatible RL prompts.")
 def _export_verl_fwd(ctx: typer.Context) -> int:
-    from foundry_v2.rsi.verl_adapter import main as verl_main
+    from foundry_v2.publish.verl_adapter import main as verl_main
 
     return verl_main(ctx.args)
 
 
-@_TRAIN_APP.command("sft", context_settings=FORWARD_CTX, help="Train verified assistant-only SFT.")
-def _train_sft_fwd(ctx: typer.Context) -> int:
-    from foundry_v2.train.sft import main as sft_main
-
-    return sft_main(ctx.args)
-
-
-@_TRAIN_APP.command("dpo", context_settings=FORWARD_CTX, help="Train contrastive DPO.")
-def _train_dpo_fwd(ctx: typer.Context) -> int:
-    from foundry_v2.train.dpo import main as dpo_main
-
-    return dpo_main(ctx.args)
-
-
-@_TRAIN_APP.command("grpo", context_settings=FORWARD_CTX, help="Train on-policy Dr.GRPO / RLVR.")
-def _train_grpo_fwd(ctx: typer.Context) -> int:
-    from foundry_v2.train.grpo import main as grpo_main
-
-    return grpo_main(ctx.args)
-
-
 @_EVAL_APP.command("clinic", context_settings=FORWARD_CTX, help="Evaluate OpenAI/vLLM endpoint on frozen clinic_ops.")
 def _eval_clinic_fwd(ctx: typer.Context) -> int:
-    from foundry_v2.train.rollout import main_eval_clinic
+    from foundry_v2.eval.rollout import main_eval_clinic
 
     return main_eval_clinic(ctx.args)
 
 
 @_EVAL_APP.command("local", context_settings=FORWARD_CTX, help="Evaluate local Qwen (+ adapter) on clinic_ops or TaskDataset.")
 def _eval_local_fwd(ctx: typer.Context) -> int:
-    from foundry_v2.train.rollout import main_eval_local
+    from foundry_v2.eval.rollout import main_eval_local
 
     return main_eval_local(ctx.args)
 
@@ -269,7 +229,7 @@ def _spec_audit_check(
     min_novelty: Annotated[float, typer.Option("--min-novelty")] = 0.25,
     require_taskset: Annotated[bool, typer.Option("--require-taskset")] = False,
 ) -> int:
-    from foundry_v2.rsi.spec_audit import audit_spec_bundle
+    from foundry_v2.publish.spec_audit import audit_spec_bundle
 
     try:
         res = audit_spec_bundle(
@@ -289,7 +249,7 @@ def _spec_audit_slice(
     max_hops: Annotated[int, typer.Option("--max-hops")] = 2,
     min_score: Annotated[float, typer.Option("--min-score")] = 1.0,
 ) -> int:
-    from foundry_v2.rsi.spec_audit import slice_dirty_corpus
+    from foundry_v2.publish.spec_audit import slice_dirty_corpus
 
     try:
         res = slice_dirty_corpus(input_paths, max_docs=max_docs, max_hops=max_hops, min_score=min_score)
@@ -306,7 +266,7 @@ def _spec_audit_niche(
     exclude_domain: Annotated[list[str] | None, typer.Option("--exclude-domain")] = None,
     friction_count: Annotated[int, typer.Option("--friction-count")] = 3,
 ) -> int:
-    from foundry_v2.rsi.spec_audit import sample_niche_brief
+    from foundry_v2.publish.spec_audit import sample_niche_brief
 
     try:
         res = sample_niche_brief(
@@ -340,7 +300,7 @@ def seal_ood_benchmark(
 ) -> dict[str, Any]:
     """Atomically clone and re-seal an EnvPackage + TaskDataset into an isolated sealed_ood benchmark."""
     from foundry_v2.env_gen.loader import load_env_package, parse_env_toml, render_env_toml, write_env_manifest
-    from foundry_v2.rsi.diagnose import SEALED_OOD_DOMAINS
+    from foundry_v2.publish.guards import SEALED_OOD_DOMAINS
     from foundry_v2.run_bundle import reject_symlink
     from foundry_v2.task_spec.dataset import env_ref_from_loaded, load_task_dataset, write_task_dataset
 

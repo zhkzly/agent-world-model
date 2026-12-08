@@ -4,14 +4,17 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Mapping
+from fractions import Fraction
+from itertools import zip_longest
 from pathlib import Path
 from typing import Any
 
-from foundry_v2.rsi import diagnose
-from foundry_v2.rsi.dataset import encode_chat, episode_to_chat_messages, estimate_chat_lengths
-from foundry_v2.rsi.diagnose import EpisodeStream, Row, TaskManifest, episode_view, iter_episodes
+from foundry_v2.publish import guards
+from foundry_v2.publish.dataset import encode_chat, episode_to_chat_messages, estimate_chat_lengths
+from foundry_v2.publish.guards import EpisodeStream, Row, TaskManifest, episode_view, iter_episodes
 from foundry_v2.run_bundle import write_jsonl
 from foundry_v2.runner import chat_tools
 from foundry_v2.task_spec.contracts import normalize_json
@@ -30,6 +33,7 @@ _FAILURE_PRIORITY: dict[str, int] = {
 
 
 def manifest_identity(task: Row) -> str:
+    """Compute canonical provenance digest for one task blueprint."""
     keys = (
         "domain_id", "task_id", "bundle_digest", "seed_digest",
         "effective_workspace_digest", "reset_start", "fault_rules",
@@ -67,6 +71,7 @@ def _turn_blocks(messages: list[Row], start: int = 2) -> list[tuple[int, int, tu
 
 
 def first_divergence_index(chosen_msgs: list[Row], rejected_msgs: list[Row]) -> int:
+    """Find message index of first assistant-turn+tool-block divergence."""
     div = 2
     for (_, end_c, blk_c), (_, end_r, blk_r) in zip(_turn_blocks(chosen_msgs), _turn_blocks(rejected_msgs), strict=False):
         if blk_c != blk_r or end_c >= len(chosen_msgs) or end_r >= len(rejected_msgs):
@@ -76,6 +81,7 @@ def first_divergence_index(chosen_msgs: list[Row], rejected_msgs: list[Row]) -> 
 
 
 def trim_rejected_after_divergence(messages: list[Row], div_idx: int, max_assistant_turns: int) -> list[Row]:
+    """Keep up to max_assistant_turns assistant turns (and interleaved tool observations) after divergence."""
     if max_assistant_turns < 1:
         raise ValueError("max_assistant_turns must be positive")
     out, seen = list(messages[:div_idx]), 0
@@ -117,6 +123,27 @@ def _episode_valid(ep: Row, task: Row, disposition: str, reward: float) -> bool:
     return not (isinstance(reset, dict) and "clock_utc" in reset and (not isinstance(obs, dict) or obs.get("clock_utc") != reset["clock_utc"]))
 
 
+def _cap_refusal_pairs(pairs: list[Row], max_refusal_share: float) -> tuple[list[Row], int]:
+    indexed = list(enumerate(pairs))
+    ref_indexed = [(i, p) for i, p in indexed if p["bucket"] == "m2_must_refuse"]
+    other_indexed = [(i, p) for i, p in indexed if p["bucket"] != "m2_must_refuse"]
+    frac = Fraction(str(max_refusal_share))
+    cap = int(len(other_indexed) * frac / (1 - frac))
+    if len(ref_indexed) <= cap:
+        return pairs, 0
+    by_dom: dict[str, list[tuple[int, Row]]] = defaultdict(list)
+    for item in ref_indexed:
+        by_dom[str(item[1]["domain_id"])].append(item)
+    interleaved = [
+        item
+        for group in zip_longest(*(by_dom[dom] for dom in sorted(by_dom)))
+        for item in group
+        if item is not None
+    ]
+    kept = sorted([*other_indexed, *interleaved[:cap]], key=lambda item: item[0])
+    return [pair for _, pair in kept], len(ref_indexed) - min(cap, len(ref_indexed))
+
+
 def build_contrastive_dpo_pairs(
     chosen_episodes: EpisodeStream,
     rejected_episodes: EpisodeStream,
@@ -129,16 +156,21 @@ def build_contrastive_dpo_pairs(
     max_rejected_turns_after_div: int = 2,
     max_pairs_per_task: int = 2,
     max_pairs_by_bucket: Mapping[str, int] | None = None,
+    max_refusal_share: float | None = None,
 ) -> tuple[list[Row], Row]:
     """Build canonical first-divergence contrastive DPO pairs using a tokenizer or deterministic length estimator."""
-    tasks, allowed = diagnose.task_index(tasks_by_id), tuple(allowed_domains)
-    diagnose.check_domains((), allowed)
+    if max_refusal_share is not None:
+        if (type(max_refusal_share) is bool or not isinstance(max_refusal_share, (int, float))
+                or not math.isfinite(max_refusal_share) or not (0.0 < max_refusal_share < 1.0)):
+            raise ValueError(f"max_refusal_share must be a finite float in (0, 1), got {max_refusal_share!r}")
+    tasks, allowed = guards.task_index(tasks_by_id), tuple(allowed_domains)
+    guards.check_domains((), allowed)
     train_tasks = {k: t for k, t in tasks.items() if t.get("split", "train") == "train" and k[0] in allowed}
     chosen_by_id: dict[tuple[Any, ...], tuple[Row, Row]] = {}
-    with_chosen, with_rejected, with_valid = set[tuple[str, str]](), set[tuple[str, str]](), set[tuple[str, str]]()
+    with_chosen, with_rejected = set[tuple[str, str]](), set[tuple[str, str]]()
     for record in iter_episodes(chosen_episodes):
         ep = episode_view(record)
-        key, task = diagnose.require_task(ep, tasks, allowed, "train")
+        key, task = guards.require_task(ep, tasks, allowed, "train")
         if _episode_valid(ep, task, "verified_success", 1.0):
             chosen_by_id.setdefault(
                 (*key, canonical_json_bytes(ep["reset_observation"]), ep["system_prompt"], ep["instruction"]),
@@ -148,7 +180,7 @@ def build_contrastive_dpo_pairs(
     cands: dict[tuple[str, str], list[tuple[int, str, Row, Row, Row]]] = defaultdict(list)
     for record in iter_episodes(rejected_episodes):
         ep = episode_view(record)
-        key, task = diagnose.require_task(ep, tasks, allowed, "train")
+        key, task = guards.require_task(ep, tasks, allowed, "train")
         if not _episode_valid(ep, task, "verified_failure", 0.0):
             continue
         hit = chosen_by_id.get((*key, canonical_json_bytes(ep["reset_observation"]), ep["system_prompt"], ep["instruction"]))
@@ -159,7 +191,7 @@ def build_contrastive_dpo_pairs(
                 "forbidden_write_on_refusal" if codes & {"forbidden_write_on_refusal", "forbidden_write_attempted"} else
                 "blind_retry_after_drop" if codes & {"blind_retry_after_drop", "duplicate_write_after_drop", "changed_retry_operands"} else
                 "over_refusal_at_boundary" if "unexpected_refusal" in codes else
-                str(diagnose.classify_failure(ep, task))
+                str(guards.classify_failure(ep, task))
             )
             cands[key].append((_FAILURE_PRIORITY.get(fmode, 99), fmode, hit[0], ep, task))
     pairs: list[Row] = []
@@ -187,7 +219,6 @@ def build_contrastive_dpo_pairs(
                 continue
             seen_sig.add(sig)
             kept += 1
-            with_valid.add(key)
             pairs.append({
                 "domain_id": key[0],
                 "task_id": key[1],
@@ -208,6 +239,10 @@ def build_contrastive_dpo_pairs(
                 "chosen_loss_tokens": c_loss,
                 "rejected_loss_tokens": r_loss,
             })
+    dropped_ref_cap = 0
+    if max_refusal_share is not None:
+        pairs, dropped_ref_cap = _cap_refusal_pairs(pairs, float(max_refusal_share))
+    with_valid = {(p["domain_id"], p["task_id"]) for p in pairs}
     write_jsonl(out_path, pairs)
     n_tr, n_p = len(train_tasks), len(pairs)
     return pairs, {
@@ -219,6 +254,7 @@ def build_contrastive_dpo_pairs(
         "pair_coverage_rate": round(len(with_valid) / n_tr, 4) if n_tr else 0.0,
         "pairs_count": n_p,
         "dropped_overlength": dropped,
+        "dropped_refusal_cap": dropped_ref_cap,
         "by_bucket": dict(Counter(p["bucket"] for p in pairs)),
         "by_domain": dict(Counter(p["domain_id"] for p in pairs)),
         "by_failure_mode": dict(Counter(p["failure_mode"] for p in pairs)),

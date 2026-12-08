@@ -9,7 +9,6 @@ import sys
 from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
@@ -27,14 +26,14 @@ from foundry_v2.env_gen.compiler import BuildSession, _heal_shell_pre_stage3
 from foundry_v2.env_gen.discovery import _rekey
 from foundry_v2.env_gen.loader import infer_capabilities
 from foundry_v2.env_gen.mechanism_graph import build_static_mechanism_graph
-from foundry_v2.rsi.dataset import prepare_sft
-from foundry_v2.rsi.diagnose import diagnose_episodes, task_index
-from foundry_v2.rsi.dpo import build_contrastive_dpo_pairs
-from foundry_v2.rsi.orchestrator import _load_rsi_inputs
-from foundry_v2.rsi.publish import publish_dataset, verify_derived_dataset
-from foundry_v2.rsi.scorecard import ArmInput, build_scorecard
-from foundry_v2.rsi.session import open_task_session_pool
-from foundry_v2.rsi.spec_audit import (
+from foundry_v2.eval.rollout import eval_local_run
+from foundry_v2.eval.scorecard import ArmInput, build_scorecard
+from foundry_v2.publish.dataset import prepare_sft
+from foundry_v2.publish.dpo import build_contrastive_dpo_pairs
+from foundry_v2.publish.guards import task_index
+from foundry_v2.publish.publish import iter_train_rows, publish_dataset, verify_derived_dataset
+from foundry_v2.publish.session import open_task_session_pool
+from foundry_v2.publish.spec_audit import (
     ALL_MECHANISMS,
     append_spec_archive,
     audit_spec_bundle,
@@ -42,7 +41,7 @@ from foundry_v2.rsi.spec_audit import (
     sample_niche_brief,
     slice_dirty_corpus,
 )
-from foundry_v2.rsi.verl_adapter import export_verl_prompts
+from foundry_v2.publish.verl_adapter import export_verl_prompts
 from foundry_v2.run_bundle import RunEnvironment, RunMeta, load_run_bundle, write_run_bundle
 from foundry_v2.runner import ScriptedDriver
 from foundry_v2.spec_pack import EntitySpec, PolicyClause, SpecPack, ToolContract
@@ -65,9 +64,6 @@ from foundry_v2.task_spec import (
 )
 from foundry_v2.task_spec.contracts import CallStep
 from foundry_v2.task_spec.dataset import TaskDatasetMeta
-from foundry_v2.train import grpo as train_grpo
-from foundry_v2.train import qlora as train_qlora
-from foundry_v2.train.rollout import eval_local_run
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -461,25 +457,18 @@ def test_m7_seal_ood_and_generic_c08_isolation_matrix(tmp_path: Path) -> None:
     card = publish_dataset(pub_eval, purpose="eval_benchmark", taskset_dir=out_t, sealed_run=sealed_run)
     assert verify_derived_dataset(pub_eval)["splits"] == ["sealed_ood"] and card["sealed_ood_included"] is True
 
-    # C-08 Fail-Closed Matrix across ALL training/RSI paths
+    # C-08 Fail-Closed Matrix across ALL training/publish/eval paths
     for fn in (
         lambda: run_pipeline(sealed_loaded, tmp_path / "bad_p"),
         lambda: task_index(sealed_ds),
-        lambda: diagnose_episodes(sealed_run, sealed_ds, allowed_domains=["grant_ops"], quota_total=1),
         lambda: prepare_sft(sealed_run, sealed_ds, allowed_domains=["grant_ops"]),
         lambda: build_contrastive_dpo_pairs(sealed_run, sealed_run, sealed_ds, out_path=tmp_path / "bad.jsonl", allowed_domains=["grant_ops"]),
         lambda: publish_dataset(tmp_path / "bad_sft", purpose="train_sft", taskset_dir=out_t, train_run=sealed_run),
-        lambda: train_grpo.load_training_bundles([out_b]),
-        lambda: train_grpo.load_prior_rollouts(sealed_run_dir),
-        lambda: train_grpo.encode_grpo_run_bundle(sealed_run_dir, MagicMock()),
-        lambda: train_grpo.build_round_schedule([{"domain_id": "grant_ops", "task_id": "t-0", "split": "sealed_ood", "bucket": "normal_l1_l2"}],
-                                                num_rounds=1, batch_size=1, seed=0),
         lambda: open_task_session_pool(out_t, [out_b], purpose="train", split="train"),
         lambda: open_task_session_pool(out_t, [out_b], purpose="eval", split="dev_holdout"),
         lambda: open_task_session_pool(out_t, [out_b], purpose="eval", split="all"),
         lambda: open_task_session_pool(out_t, [out_b], purpose="eval", split="sealed_ood", run_kind="teacher"),
         lambda: export_verl_prompts(out_t, [out_b], tmp_path / "verl.jsonl", split="dev_holdout"),
-        lambda: _load_rsi_inputs(SimpleNamespace(bundle=[out_b], dev_tasks=out_t, train_replay_tasks=None, train_replay_episodes=None)),
         lambda: eval_local_run(tmp_path / "bad_eval", driver=MagicMock(), base_model="m", clinic=False, tasks_dir=out_t, bundles=[out_b], split="dev_holdout"),
     ):
         with pytest.raises(ValueError):
@@ -487,7 +476,7 @@ def test_m7_seal_ood_and_generic_c08_isolation_matrix(tmp_path: Path) -> None:
     bad_ql = tmp_path / "bad_ql.jsonl"
     bad_ql.write_text(json.dumps({"domain_id": "grant_ops", "split": "sealed_ood", "messages": [{"role": "assistant", "content": "x"}]}) + "\n")
     with pytest.raises(ValueError):
-        train_qlora.iter_train_rows(bad_ql, 1024, expected_format="sft")
+        iter_train_rows(bad_ql, 1024, expected_format="sft")
 
     # Gate 3 negative: mixed clinic_ops_frozen sealed_run rejected against generic sealed_ood TaskDataset
     clinic_meta_run = tmp_path / "clinic_sealed_run"

@@ -1,0 +1,27 @@
+# Reference multi-GPU veRL GRPO config template for Foundry V2 verl-prompts
+# Export prompts first: foundry export verl-prompts --taskset <ts> --bundle <env>... --out verl_train.jsonl --split train
+algorithm:
+  adv_estimator: grpo
+  norm_adv_by_std_in_grpo: false # Dr.GRPO zero-mean without std scaling
+  kl_ctrl:
+    type: fixed
+    kl_coef: 0.04
+data:
+  train_files: verl_train.jsonl
+  prompt_key: prompt
+  max_prompt_length: 2560
+  max_response_length: 1536
+  train_batch_size: 32
+actor_rollout_ref:
+  model:
+    path: Qwen/Qwen2.5-Coder-3B-Instruct
+    use_remove_padding: true
+  rollout:
+    name: sglang
+    mode: async
+    n: 4
+    temperature: 0.7
+    top_p: 0.95
+custom_reward_function:
+  path: integrations/verl/bridge.py
+  name: score_from_verdict

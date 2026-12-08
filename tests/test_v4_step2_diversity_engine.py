@@ -19,8 +19,8 @@ from foundry_v2.env_gen.mechanism_graph import (
     verify_static_rename_invariance,
 )
 from foundry_v2.episodes import PolicyTurn, TurnCall
+from foundry_v2.eval.rollout import generated_episodes
 from foundry_v2.proxy import LedgerEntry
-from foundry_v2.rsi.diagnose import DeficitSpec
 from foundry_v2.runner import DriverCall, DriverDecision, ScriptedDriver, build_system_prompt
 from foundry_v2.snapshot import RowChange, diff_sqlite, diff_workspace, open_readonly_sqlite
 from foundry_v2.task_gen import pipeline
@@ -47,7 +47,6 @@ from foundry_v2.task_gen.topology import (
 from foundry_v2.task_spec import SynthesisRequest, compile_blueprint, load_task_dataset, screen_task
 from foundry_v2.task_spec.contracts import CallStep, CandidateFamily, CandidateTrusted, read_artifacts
 from foundry_v2.task_spec.replay import leaked_internal_ids, missing_provenance, run_witness, seed_id_values
-from foundry_v2.train.rollout import generated_episodes
 from foundry_v2.types import canonical_json_bytes, success_observation
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -451,7 +450,7 @@ def test_prepared_warehouse_reservation_reads_are_interchangeable(discoveries, t
         ledger = []
         out.mkdir()
         with monkeypatch.context() as patch:
-            patch.setattr("foundry_v2.train.rollout.run_witness", partial(run_witness, ledger=ledger))
+            patch.setattr("foundry_v2.eval.rollout.run_witness", partial(run_witness, ledger=ledger))
             episode, = generated_episodes([task], {WAREHOUSE: loaded}, ScriptedDriver(steps, max_turns=len(steps)), out)
         assert episode.axes.passed and episode.reward == 1
         assert not missing_provenance(episode, loaded.write_tools, seed_ids=seed_ids)
@@ -633,15 +632,16 @@ def test_selection_weights_connected_split_and_reserve(discoveries):
     assert covered == set().union(*(factor_pairs(families[fid], loaded.spec_pack) for fid in report["selected"]))
     assert feasible - covered == {tuple(map(tuple, pair)) for pair in report["remaining_gaps"]}
     assert report["gap_fill_passes"] == (1 if report["initial_gaps"] else 0)
-    deficit = DeficitSpec("human_prescription", (ORDER,), target_write_tools=("issue_refund",),
-                          quotas_by_bucket={"m2_must_refuse": 3, "m2_just_inside": 3},
-                          bd_feature_weights={"issue_refund": 4.0})
-    request = SynthesisRequest(mode="targeted", target_write_tools=deficit.target_write_tools,
-                               quotas_by_bucket=deficit.quotas_by_bucket)
-    selected = select_families(list(families.values()), feasible, request, 12, deficit.bd_feature_weights)
+    weights = {"issue_refund": 4.0}
+    request = SynthesisRequest(
+        mode="targeted",
+        target_write_tools=("issue_refund",),
+        quotas_by_bucket={"m2_must_refuse": 3, "m2_just_inside": 3},
+    )
+    selected = select_families(list(families.values()), feasible, request, 12, weights)
     assert len(selected.selected) == 12 and len(selected.reserve) > 0
     dropped = selected.selected[-1]
-    refill = refill_selection(selected.selected[:-1], selected.reserve, feasible, request, 12, deficit.bd_feature_weights)
+    refill = refill_selection(selected.selected[:-1], selected.reserve, feasible, request, 12, weights)
     assert dropped not in refill.selected and len(refill.selected) == 12
     assert set(refill.selected[i].family_id for i in range(11)) == {f.family_id for f in selected.selected[:-1]}
     assert Counter(m.bucket for f in refill.selected for m in f.members)["m2_must_refuse"] <= 3
@@ -705,7 +705,7 @@ def test_step2_architecture_and_removed_entrypoint():
     assert errors == []
     assert counts["task_gen_discovery"] <= STMT_LIMITS["task_gen_discovery"]
     graph = Path("env_gen/mechanism_graph.py")
-    for name in ("foundry_v2.task_spec", "foundry_v2.task_gen", "foundry_v2.rsi", "foundry_v2.cli", "scripts", "openai"):
+    for name in ("foundry_v2.task_spec", "foundry_v2.task_gen", "foundry_v2.publish", "foundry_v2.eval", "foundry_v2.cli", "scripts", "integrations", "openai"):
         assert list(_violations(graph, f"import {name}".encode(), "env_gen"))
 
 

@@ -17,12 +17,11 @@ from foundry_v2 import EpisodeSession, SessionReset, StepResult
 from foundry_v2.env_gen.clinic_adapter import default_clinic_bench_dir, load_clinic_env_package, load_clinic_suite
 from foundry_v2.env_gen.loader import LoadedEnvironment, episode_workspace, load_env_package
 from foundry_v2.episodes import EpisodeRecord, TurnCall
+from foundry_v2.eval import ArmInput, build_scorecard
 from foundry_v2.proxy import LedgerEntry
-from foundry_v2.rsi import (
+from foundry_v2.publish import (
     VERL_PROMPT_SCHEMA_VERSION,
-    ArmInput,
     FoundryVerlAdapter,
-    build_scorecard,
     export_verl_prompts,
     open_clinic_session_pool,
     open_task_session_pool,
@@ -33,11 +32,10 @@ from foundry_v2.run_bundle import ledger_to_dicts
 from foundry_v2.runner import DriverCall, DriverDecision, PolicyDriver, ScriptedDriver, run_episode
 from foundry_v2.task_spec import compile_blueprint, env_ref_from_loaded, regrade_run_bundle, write_task_dataset
 from foundry_v2.task_spec.replay import effective_seed_path, effective_workspace_path
-from foundry_v2.train import grpo as train_grpo
 from foundry_v2.types import EnvironmentRuntimeError, JSONObject, JSONValue, ToolObservation, ToolSpec
 from test_clinic_suite_and_runner import _public_policy_solver
 from test_m2_taskset_runbundle_regrade import FORBIDDEN_PUBLIC_KEYS
-from test_rsi_loop import CharTokenizer
+from test_publish_and_eval import CharTokenizer
 from test_task_blueprint_and_mutations import ARGS, FIND, answer, blueprint, call, make_bundle
 from test_v3_phase3_long_horizon import DOC, _workspace_blueprint, _workspace_bundle
 
@@ -636,8 +634,15 @@ def test_ac3_simulated_verl_end_to_end_and_downstream_consumers(tmp_path: Path) 
     overall = sc["datasets"]["train"]["runs"]["verl-sim"]["overall"]
     assert overall["count"] == 4 and overall["abstain"] == 1 and overall["scored"] == 3
 
-    grpo_samples, grpo_stats = train_grpo.encode_grpo_run_bundle(mixed_run_dir, CharTokenizer(), max_seq_len=8192)
-    assert grpo_stats["mixed_groups"] == 1 and len(grpo_samples) == 2  # paired tr-1 success + failure; abstain excluded
+    from integrations.trl.grpo_trl import build_grpo_task_index
+    from integrations.verl.bridge import score_from_verdict
+
+    from foundry_v2.task_spec import load_public_tasks
+
+    grpo_rows, grpo_idx = build_grpo_task_index([t for t in load_public_tasks(ds_dir) if t.split == "train"])
+    assert len(grpo_rows) == 2 and len(grpo_idx) == 2
+    assert score_from_verdict({"reward_valid": False, "score": 0.0}) is None
+    assert score_from_verdict({"reward_valid": True, "score": 1.0}) == 1.0
 
     # 3. Verified-success pull-mode RunBundle -> publish_dataset(train_sft & train_dpo) + verify_derived_dataset
     sft_run_dir = tmp_path / "verl_sft_run"
@@ -702,7 +707,7 @@ def test_verl_execute_tool_defect_resilience_without_index_error(tmp_path: Path,
         orig_factory = env_pkg.env_factory
         return replace(env_pkg, env_factory=lambda work_db, seed_override=None: _FailOnInvokeEnv(orig_factory(work_db, seed_override=seed_override)))
 
-    monkeypatch.setattr("foundry_v2.rsi.session.load_env_package", _wrapped_load)
+    monkeypatch.setattr("foundry_v2.publish.session.load_env_package", _wrapped_load)
     with FoundryVerlAdapter(open_task_session_pool(ds_dir, [env_dir], purpose="train", split="train")) as adapter:
         iid, info = adapter.create("crash-1", domain_id=dom, task_id="tr-1")
         assert info.ok
@@ -760,7 +765,7 @@ def test_ac2_reservation_races_temp_cleanup_and_raw_malformed_json(
 
         return replace(env_pkg, env_factory=_slow_factory)
 
-    monkeypatch.setattr("foundry_v2.rsi.session.load_env_package", _slow_load)
+    monkeypatch.setattr("foundry_v2.publish.session.load_env_package", _slow_load)
     pool = open_task_session_pool(ds_dir, [env_dir], purpose="train", split="train")
     with ThreadPoolExecutor(max_workers=1) as ex:
         fut = ex.submit(pool.create, "slow-1", domain_id=dom, task_id="tr-1")
@@ -782,7 +787,7 @@ def test_ac2_reservation_races_temp_cleanup_and_raw_malformed_json(
     assert list(temp_root.glob("foundry-session-*")) == []
 
     # 3. execute_tool passes malformed raw JSON string straight through (preserving malformed write-tool poisoning)
-    monkeypatch.setattr("foundry_v2.rsi.session.load_env_package", orig_load)
+    monkeypatch.setattr("foundry_v2.publish.session.load_env_package", orig_load)
     with FoundryVerlAdapter(open_task_session_pool(ds_dir, [env_dir], purpose="train", split="train")) as adapter:
         iid, info = adapter.create("malformed-1", domain_id=dom, task_id="tr-1")
         assert info.ok

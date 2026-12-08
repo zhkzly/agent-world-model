@@ -15,7 +15,7 @@ from foundry_v2.env_gen.backend import OpenAIJSONBackend
 from foundry_v2.env_gen.loader import LoadedEnvironment, load_env_package, write_env_package
 from foundry_v2.openai_driver import OpenAIChatDriver
 from foundry_v2.proxy import FaultRule
-from foundry_v2.rsi.audit import audit_sample, clopper_pearson
+from foundry_v2.publish.audit import audit_sample, clopper_pearson
 from foundry_v2.runner import DriverCall, DriverDecision, ScriptedDriver, run_episode
 from foundry_v2.spec_pack import EntitySpec, PolicyClause, SpecPack, ToolContract
 from foundry_v2.task_gen.admission import capture

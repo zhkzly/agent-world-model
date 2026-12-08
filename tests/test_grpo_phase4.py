@@ -1,222 +1,79 @@
-"""Unit tests for Phase 4 guarded on-policy Dr.GRPO / RLVR trainer."""
+"""Unit tests for Phase 4/M8a TRL GRPO/SFT helpers, optimizer freeze guards, and veRL bridge."""
 
 from __future__ import annotations
 
-import inspect
-import math
+import json
 import resource
-import threading
+from dataclasses import replace
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
-
-from foundry_v2.train.grpo import (
-    build_round_schedule,
-    dr_grpo_advantages,
-    grpo_token_loss,
-    is_mixed_group,
+from integrations.trl.common import (
+    build_fresh_sft_lora_config,
+    build_lora_only_optimizer,
+    build_sft_optimizer,
+    clear_special_token_grads,
+    ensure_fused_lm_head_compatible,
+    load_single_adapter_peft,
 )
-from foundry_v2.train.qlora import configure_lora_for_mode, ensure_nofile_limit, masked_token_logps
-from foundry_v2.train.rollout import BatchedPromptCoordinator, make_hf_batch_generator
+from integrations.trl.grpo_trl import (
+    _rollout_inference_mode,
+    aborted_rollout_placeholder,
+    build_grpo_task_index,
+    parse_verdict_reward,
+    render_tool_suffix_ids,
+    select_smoke_grpo_task,
+)
+from integrations.trl.sft_trl import build_sft_encoded_rows, select_smoke_sft_rows
+from integrations.verl.bridge import FoundryVerlToolBridge, score_from_verdict
+
+from foundry_v2.publish.guards import ensure_nofile_limit
+from foundry_v2.publish.publish import publish_dataset
+from foundry_v2.run_bundle import RunEnvironment, RunMeta, sha256_file, trial_from_episode, write_run_bundle
+from foundry_v2.task_spec import PublicTask, env_ref_from_loaded, screen_task, write_task_dataset
+from test_task_synthesis_pipeline import LibraryTeacher, library_bundle, library_tasks, renewal
 
 
-def _task(tid: str, bucket: str, *, fam: str | None = None, domain: str = "order_ops_v3", split: str = "train") -> dict[str, Any]:
-    return {
-        "domain_id": domain,
-        "task_id": tid,
-        "scenario_family": fam or f"fam-{tid}",
-        "split": split,
-        "bucket": bucket,
-        "mechanism_tag": bucket,
-    }
+class _QwenChatTokenizer:
+    """Deterministic Qwen-like chat tokenizer supporting <tool_call> and tool responses."""
+
+    eos_token_id = 0x110000
+    unk_token_id = 0
+    _SPECIAL = {"<tool_call>": 0x110001, "</tool_call>": 0x110002}
+
+    def convert_tokens_to_ids(self, token: str) -> int:
+        return self._SPECIAL.get(token, self.unk_token_id)
+
+    def apply_chat_template(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        tools: Any = None,
+        tokenize: bool = True,
+        add_generation_prompt: bool = False,
+        return_dict: bool = False,
+    ) -> list[int] | str:
+        assert not return_dict
+        parts: list[str] = []
+        for idx, msg in enumerate(messages):
+            body = str(msg.get("content") or "")
+            if idx == 0 and tools:
+                body += json.dumps(tools, sort_keys=True)
+            for call in msg.get("tool_calls", ()):
+                body += f"<tool_call>{json.dumps(call['function'], sort_keys=True)}</tool_call>"
+            parts.append(f"<|im_start|>{msg['role']}\n{body}<|im_end|>\n")
+        text = "".join(parts) + ("<|im_start|>assistant\n" if add_generation_prompt else "")
+        return self.encode(text, add_special_tokens=False) if tokenize else text
+
+    def encode(self, text: str, *, add_special_tokens: bool = False) -> list[int]:
+        assert not add_special_tokens
+        *turns, tail = text.split("<|im_end|>")
+        return [tok for turn in turns for tok in (*map(ord, turn), self.eos_token_id)] + list(map(ord, tail))
 
 
-def test_dr_grpo_advantages_zero_mean_without_std_scaling() -> None:
-    assert dr_grpo_advantages([]) == []
-    adv_14 = dr_grpo_advantages([1.0, 0.0, 0.0, 0.0])
-    assert adv_14 == pytest.approx([0.75, -0.25, -0.25, -0.25])
-    assert sum(adv_14) == pytest.approx(0.0)
-    adv_24 = dr_grpo_advantages([1.0, 1.0, 0.0, 0.0])
-    assert adv_24 == pytest.approx([0.5, 0.5, -0.5, -0.5])
-    assert dr_grpo_advantages([0.0, 0.0, 0.0, 0.0]) == [0.0, 0.0, 0.0, 0.0]
-    assert dr_grpo_advantages([1.0, 1.0, 1.0, 1.0]) == [0.0, 0.0, 0.0, 0.0]
-    assert is_mixed_group([1.0, 0.0, 0.0, 0.0]) is True
-    assert is_mixed_group([0.0, 0.0, 0.0, 0.0]) is False
-    assert is_mixed_group([1.0, 1.0, 1.0, 1.0]) is False
-
-
-def test_build_round_schedule_stratified_twins_mixed_first_and_rejects_sealed() -> None:
-    tasks = [
-        _task("t-ref-1", "m2_must_refuse", fam="twin-a"),
-        _task("t-ins-1", "m2_just_inside", fam="twin-a"),
-        _task("t-ref-2", "m2_must_refuse", fam="twin-b"),
-        _task("t-ins-2", "m2_just_inside", fam="twin-b"),
-        _task("t-ref-3", "m2_must_refuse", fam="single-r"),
-        _task("t-post-1", "m1_post_commit_drop", fam="p1"),
-        _task("t-pre-1", "m1_pre_commit_drop", fam="pr1"),
-        _task("t-norm-1", "normal_l1_l2", fam="n1"),
-        _task("t-norm-2", "normal_l1_l2", fam="n2"),
-    ]
-    prior = [
-        {"domain_id": "order_ops_v3", "task_id": "t-ref-2", "disposition": "verified_success", "reward": 1.0},
-        {"domain_id": "order_ops_v3", "task_id": "t-ref-2", "disposition": "verified_failure", "reward": 0.0},
-        {"domain_id": "order_ops_v3", "task_id": "t-ins-2", "disposition": "verified_success", "reward": 1.0},
-        {"domain_id": "order_ops_v3", "task_id": "t-ins-2", "disposition": "verified_failure", "reward": 0.0},
-        {"domain_id": "order_ops_v3", "task_id": "t-ref-1", "disposition": "verified_failure", "reward": 0.0},
-        {"domain_id": "order_ops_v3", "task_id": "t-ins-1", "disposition": "verified_success", "reward": 1.0},
-    ]
-    sched = build_round_schedule(tasks, num_rounds=3, batch_size=8, seed=0, prior_rollouts=prior)
-    assert len(sched) == 3
-    for batch in sched:
-        assert len(batch) == 8
-        keys = {(r["domain_id"], r["task_id"]) for r in batch}
-        assert len(keys) == 8
-        assert {"m2_must_refuse", "m2_just_inside", "m1_post_commit_drop", "m1_pre_commit_drop", "normal_l1_l2"} <= {
-            r["bucket"] for r in batch
-        }
-    # Round 1 must co-schedule mixed M2 twin pair (t-ref-2, t-ins-2) first!
-    r1_ids = {r["task_id"] for r in sched[0]}
-    assert {"t-ref-2", "t-ins-2"} <= r1_ids
-
-    with pytest.raises(ValueError, match="sealed OOD domain"):
-        build_round_schedule([_task("c1", "normal_l1_l2", domain="clinic_ops")], num_rounds=1, batch_size=1, seed=0)
-
-
-def test_batched_prompt_coordinator_dynamic_shrink_and_error_propagation() -> None:
-    seen_sizes: list[int] = []
-
-    def fake_gen(prompts: list[str]) -> list[tuple[str, int, int]]:
-        seen_sizes.append(len(prompts))
-        return [(f"reply:{p}", 10, 5) for p in prompts]
-
-    turn_targets = [1, 3, 2, 2]
-    coord = BatchedPromptCoordinator(len(turn_targets), fake_gen)
-    transcripts: list[list[str]] = [[] for _ in turn_targets]
-
-    def worker(wid: int) -> None:
-        try:
-            for step in range(turn_targets[wid]):
-                reply, _, _ = coord.request(wid, f"w{wid}-t{step}")
-                transcripts[wid].append(reply)
-        finally:
-            coord.finish(wid)
-
-    threads = [threading.Thread(target=worker, args=(i,)) for i in range(len(turn_targets))]
-    for th in threads:
-        th.start()
-    coord.serve()
-    for th in threads:
-        th.join()
-
-    assert seen_sizes == [4, 3, 1]
-    assert [len(t) for t in transcripts] == turn_targets
-
-    # Verify exception from generator propagates to serve and waiting workers without deadlock.
-    def failing_gen(prompts: list[str]) -> list[tuple[str, int, int]]:
-        raise RuntimeError("boom")
-
-    coord2 = BatchedPromptCoordinator(2, failing_gen)
-    worker_errors: list[BaseException] = []
-
-    def bad_worker(wid: int) -> None:
-        try:
-            coord2.request(wid, "p")
-        except BaseException as exc:
-            worker_errors.append(exc)
-        finally:
-            coord2.finish(wid)
-
-    t2 = [threading.Thread(target=bad_worker, args=(i,)) for i in range(2)]
-    for th in t2:
-        th.start()
-    with pytest.raises(RuntimeError, match="boom"):
-        coord2.serve()
-    for th in t2:
-        th.join()
-    assert len(worker_errors) == 2
-
-
-def test_grpo_loss_masked_logps_and_adapter_grad_freeze() -> None:
-    torch = pytest.importorskip("torch")
-    F = pytest.importorskip("torch.nn.functional")
-
-    # 1. Verify masked_token_logps matches naive full-vocab token log_softmax.
-    torch.manual_seed(0)
-    vocab, hidden_dim, seq_len = 13, 6, 7
-
-    class _ToyModel:
-        def __init__(self) -> None:
-            self.config = SimpleNamespace(model_type="qwen2")
-            self.emb = torch.nn.Embedding(vocab, hidden_dim)
-            self.lm_head = torch.nn.Linear(hidden_dim, vocab, bias=False)
-            self.model = self._backbone
-
-        def _backbone(self, input_ids: Any, attention_mask: Any = None, use_cache: bool = False) -> Any:
-            del attention_mask, use_cache
-            return SimpleNamespace(last_hidden_state=self.emb(input_ids))
-
-        def get_output_embeddings(self) -> Any:
-            return self.lm_head
-
-    m = _ToyModel()
-    input_ids = torch.randint(0, vocab, (1, seq_len))
-    attn = torch.ones_like(input_ids)
-    labels = torch.tensor([[-100, -100, int(input_ids[0, 2]), -100, int(input_ids[0, 4]), int(input_ids[0, 5]), -100]])
-    tok_lp = masked_token_logps(m, input_ids, attn, labels, f_module=F)
-    full_lp = F.log_softmax(m.lm_head(m.emb(input_ids))[:, :-1, :].float(), dim=-1)
-    shift_lbl = labels[:, 1:]
-    valid = shift_lbl.ne(-100)
-    expected = full_lp[valid].gather(-1, shift_lbl[valid].unsqueeze(-1)).squeeze(-1)
-    assert torch.allclose(tok_lp, expected, rtol=1e-5, atol=1e-5)
-
-    # 2. Verify k3 KL == 0 at pi==ref and >= 0 otherwise, plus advantage sign & PPO clip.
-    old = torch.tensor([-2.0, -3.0])
-    ref = torch.tensor([-2.0, -3.0])
-    pi_eq = torch.tensor([-2.0, -3.0], requires_grad=True)
-    loss_pos, m_pos = grpo_token_loss(pi_eq, old, ref, 1.0, clip_eps=0.2, kl_beta=0.04, torch_mod=torch)
-    assert math.isclose(m_pos["kl"], 0.0, abs_tol=1e-7)
-    loss_pos.backward()
-    assert pi_eq.grad is not None and (pi_eq.grad < 0).all()
-
-    pi_neg = torch.tensor([-1.9, -2.9], requires_grad=True)
-    loss_neg, m_neg = grpo_token_loss(pi_neg, old, ref, -1.0, clip_eps=0.2, kl_beta=0.04, torch_mod=torch)
-    assert m_neg["kl"] > 0.0
-    loss_neg.backward()
-    assert pi_neg.grad is not None and (pi_neg.grad > 0).all()
-
-    # Clipped positive advantage: ratio > 1.2 -> PG grad zeroed, only KL grad remains (for kl_beta=0 -> grad=0).
-    pi_clip = torch.tensor([-1.5, -2.5], requires_grad=True)  # exp(0.5)=1.648 > 1.2
-    loss_clip, m_clip = grpo_token_loss(pi_clip, old, ref, 1.0, clip_eps=0.2, kl_beta=0.0, torch_mod=torch)
-    assert m_clip["clip_frac"] == 1.0
-    loss_clip.backward()
-    assert pi_clip.grad is not None and torch.allclose(pi_clip.grad, torch.zeros_like(pi_clip), atol=1e-7)
-
-    # 3. Verify configure_lora_for_mode(..., 'grpo') freezes trainable_tokens_delta and .ref.
-    class _FakeNamedModel:
-        def __init__(self) -> None:
-            self._named = [
-                ("base_model.model.layers.0.lora_A.default.weight", torch.nn.Parameter(torch.ones(2))),
-                ("base_model.model.layers.0.lora_A.ref.weight", torch.nn.Parameter(torch.ones(2))),
-                ("base_model.model.embed_tokens.token_adapter.trainable_tokens_delta.default", torch.nn.Parameter(torch.ones(2))),
-                ("base_model.model.embed_tokens.token_adapter.trainable_tokens_delta.ref", torch.nn.Parameter(torch.ones(2))),
-            ]
-
-        def named_parameters(self) -> list[tuple[str, Any]]:
-            return self._named
-
-        def parameters(self) -> list[Any]:
-            return [p for _, p in self._named]
-
-    fake = _FakeNamedModel()
-    kept = configure_lora_for_mode(fake, "grpo", learning_rate=2e-5)[0]["params"]
-    assert len(kept) == 1 and kept[0] is fake._named[0][1]
-    assert fake._named[1][1].requires_grad is False
-    assert fake._named[2][1].requires_grad is False
-    assert fake._named[3][1].requires_grad is False
-
-
-def test_ensure_nofile_limit_and_gen_batch_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_ensure_nofile_limit(monkeypatch: pytest.MonkeyPatch) -> None:
     calls: list[tuple[int, int]] = []
     monkeypatch.setattr(resource, "getrlimit", lambda _k: (1024, 65536))
     monkeypatch.setattr(resource, "setrlimit", lambda _k, lim: calls.append(lim))
@@ -236,6 +93,257 @@ def test_ensure_nofile_limit_and_gen_batch_defaults(monkeypatch: pytest.MonkeyPa
     with pytest.raises(ValueError):
         ensure_nofile_limit(0)
 
-    assert inspect.signature(make_hf_batch_generator).parameters["gen_batch_size"].default == 4
-    with pytest.raises(ValueError):
-        make_hf_batch_generator(SimpleNamespace(device="cpu"), SimpleNamespace(), gen_batch_size=0)
+
+def test_grpo_trl_task_index_reward_placeholder_tool_suffix_and_smoke_selector() -> None:
+    pubs = [
+        PublicTask("t1", "order_ops_v3", "normal", "L1", "I1", None, (), None, ("e1",), "train"),
+        PublicTask("t2", "warehouse_ops_v4", "m2_must_refuse", "L2", "I2", None, (), None, ("e2",), "train"),
+    ]
+    rows, idx = build_grpo_task_index(pubs)
+    assert len(rows) == 2
+    assert idx[rows[0]["prompt"]] == ("order_ops_v3", "t1")
+    assert idx[rows[1]["prompt"]] == ("warehouse_ops_v4", "t2")
+    with pytest.raises(ValueError, match="duplicate"):
+        build_grpo_task_index([pubs[0], pubs[0]])
+    with pytest.raises(ValueError, match="empty"):
+        build_grpo_task_index([])
+
+    assert parse_verdict_reward({"reward_valid": True, "score": 1.0}) == 1.0
+    assert parse_verdict_reward({"reward_valid": False, "score": 0.0}) is None
+    assert parse_verdict_reward({"reward_valid": True, "score": None}) is None
+    assert aborted_rollout_placeholder(151643) == ([151643], [0.0], [0], None)
+
+    tok = _QwenChatTokenizer()
+    suffix = render_tool_suffix_ids(tok, [{"role": "tool", "content": '{"ok":true}', "tool_call_id": "c1"}])
+    decoded_suffix = "".join(chr(c) if c != tok.eos_token_id else "<EOS>" for c in suffix)
+    assert decoded_suffix.startswith("\n<|im_start|>tool\n")
+    assert '"ok":true' in decoded_suffix
+    assert decoded_suffix.endswith("<EOS>\n<|im_start|>assistant\n")
+
+    no_eos_tok = SimpleNamespace(eos_token_id=None, apply_chat_template=lambda *_a, **_kw: [1, 2, 3])
+    with pytest.raises(ValueError, match="eos_token_id"):
+        render_tool_suffix_ids(no_eos_tok, [{"role": "tool", "content": "{}"}])
+
+    # Smoke selector picks longest initial prompt and releases every probe instance!
+    released: list[str] = []
+    prompts_by_tid = {"t1": "short", "t2": "much longer initial instruction"}
+    fake_adapter = SimpleNamespace(
+        pool=SimpleNamespace(taskset_digest="d" * 64),
+        create=lambda inst_id, *, domain_id, task_id, expected_taskset_digest: (
+            del_or_check(expected_taskset_digest),
+            SimpleNamespace(
+                initial_messages=[{"role": "user", "content": prompts_by_tid[task_id]}],
+                chat_tools=[],
+            ),
+        )[1],
+        release=lambda inst_id: released.append(inst_id),
+    )
+
+    def del_or_check(dig: str) -> None:
+        assert dig == "d" * 64
+
+    fake_adapter.create = lambda inst_id, *, domain_id, task_id, expected_taskset_digest: (
+        None,
+        SimpleNamespace(initial_messages=[{"role": "user", "content": prompts_by_tid[task_id]}], chat_tools=[]),
+    )
+    selected = select_smoke_grpo_task(rows, idx, fake_adapter, tok)  # type: ignore[arg-type]
+    assert selected == [rows[1]] and len(released) == 2
+
+    # Rollout inference context toggles cache + gradient checkpointing and re-freezes special tokens on exit
+    calls: list[str] = []
+    p_tok = SimpleNamespace(requires_grad=True)
+    p_ref = SimpleNamespace(requires_grad=True)
+    unwrapped = SimpleNamespace(
+        training=True,
+        config=SimpleNamespace(use_cache=False),
+        set_adapter=lambda name: calls.append(f"set_adapter:{name}"),
+        eval=lambda: calls.append("eval"),
+        train=lambda flag: calls.append(f"train:{flag}"),
+        gradient_checkpointing_disable=lambda: calls.append("gc_off"),
+        gradient_checkpointing_enable=lambda **kw: calls.append(f"gc_on:{kw}"),
+        named_parameters=lambda: [
+            ("embed_tokens.trainable_tokens_delta.default", p_tok),
+            ("layers.0.lora_A.ref.weight", p_ref),
+        ],
+    )
+    with _rollout_inference_mode(unwrapped, SimpleNamespace()):
+        assert unwrapped.config.use_cache is True
+    assert unwrapped.config.use_cache is False
+    assert p_tok.requires_grad is False and p_ref.requires_grad is False
+    assert "gc_off" in calls and any(c.startswith("gc_on:") for c in calls) and "train:True" in calls
+
+
+def test_trl_common_adapter_loading_and_optimizers(tmp_path: Path) -> None:
+    tok = _QwenChatTokenizer()
+    fake_peft_cfg_mod = SimpleNamespace(LoraConfig=lambda **kw: SimpleNamespace(**kw))
+    cfg = build_fresh_sft_lora_config(tok, peft_mod=fake_peft_cfg_mod)
+    assert cfg.trainable_token_indices == [0x110001, 0x110002]
+    bad_tok = SimpleNamespace(unk_token_id=0, convert_tokens_to_ids=lambda tag: 0 if tag == "</tool_call>" else 9)
+    with pytest.raises(ValueError, match="special tool tag"):
+        build_fresh_sft_lora_config(bad_tok, peft_mod=fake_peft_cfg_mod)
+
+    class _FakeParam:
+        def __init__(self, *, requires_grad: bool = True, grad: Any = 1.0) -> None:
+            self.requires_grad = requires_grad
+            self.grad = grad
+
+    def make_model() -> tuple[Any, dict[str, _FakeParam]]:
+        named = [
+            ("base_model.layers.0.lora_A.default.weight", _FakeParam()),
+            ("base_model.layers.0.lora_A.ref.weight", _FakeParam()),
+            ("base_model.embed_tokens.trainable_tokens_delta.default", _FakeParam()),
+            ("base_model.embed_tokens.trainable_tokens_delta.ref", _FakeParam()),
+        ]
+        return SimpleNamespace(named_parameters=lambda: named), dict(named)
+
+    # load_single_adapter_peft immediately freezes trainable_tokens_delta.default BEFORE trainer init
+    raw_model, raw_params = make_model()
+    peft_loader = SimpleNamespace(PeftModel=SimpleNamespace(from_pretrained=lambda m, *_a, **_kw: m))
+    loaded = load_single_adapter_peft(raw_model, tmp_path / "start", peft_mod=peft_loader)
+    assert loaded is raw_model
+    assert raw_params["base_model.layers.0.lora_A.default.weight"].requires_grad is True
+    assert raw_params["base_model.embed_tokens.trainable_tokens_delta.default"].requires_grad is False
+    assert raw_params["base_model.embed_tokens.trainable_tokens_delta.ref"].requires_grad is False
+    assert raw_params["base_model.layers.0.lora_A.ref.weight"].requires_grad is False
+
+    # build_lora_only_optimizer + clear_special_token_grads
+    rl_model, rl_params = make_model()
+    captured: list[Any] = []
+    opt = build_lora_only_optimizer(rl_model, 3e-5, optim_cls=lambda g: (captured.append(g), g)[1])
+    assert opt == [{"params": [rl_params["base_model.layers.0.lora_A.default.weight"]], "lr": 3e-5}]
+    assert rl_params["base_model.embed_tokens.trainable_tokens_delta.default"].requires_grad is False
+    rl_params["base_model.embed_tokens.trainable_tokens_delta.default"].requires_grad = True
+    rl_params["base_model.embed_tokens.trainable_tokens_delta.default"].grad = 0.5
+    clear_special_token_grads(rl_model)
+    assert rl_params["base_model.embed_tokens.trainable_tokens_delta.default"].grad is None
+    assert rl_params["base_model.embed_tokens.trainable_tokens_delta.default"].requires_grad is False
+    assert rl_params["base_model.layers.0.lora_A.default.weight"].grad == 1.0
+
+    # build_sft_optimizer across fresh_sft and continue_sft
+    m_fresh, p_fresh = make_model()
+    g_fresh_split = build_sft_optimizer(m_fresh, "fresh_sft", 2e-4, token_lr=5e-3, optim_cls=lambda g: g)
+    assert len(g_fresh_split) == 2 and g_fresh_split[1]["lr"] == 5e-3
+    assert p_fresh["base_model.embed_tokens.trainable_tokens_delta.default"].requires_grad is True
+    assert p_fresh["base_model.embed_tokens.trainable_tokens_delta.ref"].requires_grad is False
+
+    m_same, p_same = make_model()
+    g_fresh_same = build_sft_optimizer(m_same, "fresh_sft", 2e-4, token_lr=None, optim_cls=lambda g: g)
+    assert len(g_fresh_same) == 1 and p_same["base_model.embed_tokens.trainable_tokens_delta.default"] in g_fresh_same[0]["params"]
+    with pytest.raises(ValueError, match="fresh_sft"):
+        build_sft_optimizer(m_same, "fresh_sft", 2e-4, token_lr=0.0, optim_cls=lambda g: g)
+
+    no_tok = SimpleNamespace(named_parameters=lambda: [("lora_A.default", _FakeParam())])
+    with pytest.raises(RuntimeError, match="trainable_tokens_delta"):
+        build_sft_optimizer(no_tok, "fresh_sft", 2e-4, optim_cls=lambda g: g)
+
+    m_cont, p_cont = make_model()
+    g_cont = build_sft_optimizer(m_cont, "continue_sft", 1e-4, token_lr=0.0, optim_cls=lambda g: g)
+    assert p_cont["base_model.embed_tokens.trainable_tokens_delta.default"].requires_grad is False
+    assert g_cont == [{"params": [p_cont["base_model.layers.0.lora_A.default.weight"]], "lr": 1e-4}]
+
+
+def test_trl_sft_encoded_rows_smoke_and_c08_guards(tmp_path: Path) -> None:
+    lib = library_bundle(tmp_path / "lib")
+    dom = lib.spec_pack.domain_id
+    env_sha, seed_sha = lib.verify_bundle(), sha256_file(lib.seed_db)
+    bps, eps = [], []
+    for bp in library_tasks(lib, renewal(1)):
+        rep = screen_task(bp, lib, LibraryTeacher)
+        assert rep.episode is not None
+        bps.append(bp)
+        eps.append(rep.episode)
+    dev_bp = replace(bps[0], task_id="dev-1", split="dev_holdout")
+    ts_dir = tmp_path / "ts"
+    ds = write_task_dataset(ts_dir, [*bps, dev_bp], environments={dom: env_ref_from_loaded(lib)}, sampler_name="t")
+    run_envs = {dom: RunEnvironment(env_sha, seed_sha, "train_eval")}
+    tr = write_run_bundle(
+        tmp_path / "tr", RunMeta("teacher", "q", "scripted", 8, "train", "task_dataset", ds.digest, run_envs),
+        [trial_from_episode(ep, trial_index=i, split="train", env_digest=env_sha, seed_digest=seed_sha) for i, ep in enumerate(eps)],
+    )
+    pub_sft = tmp_path / "pub_sft"
+    publish_dataset(pub_sft, purpose="train_sft", taskset_dir=ts_dir, train_run=tr.run_dir)
+    tok = _QwenChatTokenizer()
+    encoded, loss_tokens, sha = build_sft_encoded_rows(pub_sft, tok, max_seq_len=8192)
+    assert len(encoded) == len(eps) and loss_tokens > 0 and len(sha) == 64
+    assert select_smoke_sft_rows(encoded, grad_accum=2) == [max(encoded, key=lambda r: len(r["input_ids"]))] * 2
+
+    with pytest.raises(ValueError, match="max_seq_len"):
+        build_sft_encoded_rows(pub_sft, tok, max_seq_len=8)
+
+    bad_eval = tmp_path / "pub_eval"
+    dev_r = write_run_bundle(
+        tmp_path / "dev_r", RunMeta("eval", "q", "local-qwen", 8, "dev_holdout", "task_dataset", ds.digest, run_envs),
+        [trial_from_episode(replace(eps[0], task_id="dev-1"), trial_index=0, split="dev_holdout", env_digest=env_sha, seed_digest=seed_sha)],
+    )
+    publish_dataset(bad_eval, purpose="eval_benchmark", taskset_dir=ts_dir, dev_run=dev_r.run_dir)
+    with pytest.raises(ValueError, match="no trainable 'train' split"):
+        build_sft_encoded_rows(bad_eval, tok, max_seq_len=8192)
+
+    bad_clinic = tmp_path / "clinic.jsonl"
+    bad_clinic.write_text(json.dumps({
+        "domain_id": "clinic_ops", "split": "train",
+        "messages": [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "ok"}],
+    }) + "\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="sealed OOD"):
+        build_sft_encoded_rows(bad_clinic, tok, max_seq_len=8192)
+
+
+def test_verl_bridge_episode_lifecycle_abstain_and_c08_guards(tmp_path: Path) -> None:
+    lib = library_bundle(tmp_path / "lib")
+    dom = lib.spec_pack.domain_id
+    train_bp = next(iter(library_tasks(lib, renewal(1))))
+    bps = [train_bp, replace(train_bp, task_id="dev-1", split="dev_holdout")]
+    ts_dir = tmp_path / "ts"
+    write_task_dataset(ts_dir, bps, environments={dom: env_ref_from_loaded(lib)}, sampler_name="t")
+    rep0 = screen_task(bps[0], lib, LibraryTeacher)
+    assert rep0.episode is not None
+
+    with FoundryVerlToolBridge(ts_dir, [lib.bundle_dir], max_turns=8) as bridge:
+        # C-08 blocks dev_holdout and eval_only rows
+        for bad_info in (
+            {"domain_id": dom, "task_id": bps[1].task_id, "split": "dev_holdout"},
+            {"domain_id": dom, "task_id": bps[0].task_id, "split": "train", "eval_only": True},
+        ):
+            with pytest.raises(ValueError, match="C-08"):
+                bridge.start_episode("bad-inst", bad_info)
+
+        start = bridge.start_episode("inst-ok", {"domain_id": dom, "task_id": bps[0].task_id, "split": "train"})
+        assert start["ok"] is True and start["tools"] and start["initial_messages"]
+        for turn in rep0.episode.turns:
+            if not turn.calls:
+                continue
+            step = bridge.step_tool_turn(
+                "inst-ok",
+                [
+                    {"id": c.call_id, "type": "function", "function": {"name": c.tool_name, "arguments": json.dumps(c.arguments)}}
+                    for c in turn.calls
+                ],
+                assistant_text=turn.raw_text,
+            )
+            assert step["done"] is False and len(step["tool_messages"]) == len(turn.calls)
+        verdict = bridge.finish_episode("inst-ok", final_text=rep0.episode.final_text)
+        assert verdict["reward_valid"] is True and verdict["reward"] == 1.0
+
+        # Aborted infrastructure/abstain episode maps reward to None (C-07)
+        bridge.start_episode("inst-abort", {"domain_id": dom, "task_id": bps[0].task_id, "split": "train"})
+        abstain_v = bridge.finish_episode("inst-abort", aborted_reason="max_seq_len_exceeded")
+        assert abstain_v["reward_valid"] is False and abstain_v["reward"] is None
+        assert score_from_verdict({"reward_valid": False, "score": 0.0}) is None
+
+
+def test_ensure_fused_lm_head_compatible() -> None:
+    class _WrappedLMHead:
+        def __init__(self, base_bias: Any) -> None:
+            self.token_adapter = SimpleNamespace(base_layer=SimpleNamespace(bias=base_bias))
+
+    wrapped_ok = _WrappedLMHead(None)
+    ensure_fused_lm_head_compatible(SimpleNamespace(get_output_embeddings=lambda: wrapped_ok))
+    assert wrapped_ok.bias is None  # type: ignore[attr-defined]
+
+    wrapped_bias = _WrappedLMHead([0.1])
+    with pytest.raises(RuntimeError, match="non-None bias"):
+        ensure_fused_lm_head_compatible(SimpleNamespace(get_output_embeddings=lambda: wrapped_bias))
+
+    plain_head = SimpleNamespace(weight=object())
+    ensure_fused_lm_head_compatible(SimpleNamespace(get_output_embeddings=lambda: plain_head))
+    assert not hasattr(plain_head, "bias")

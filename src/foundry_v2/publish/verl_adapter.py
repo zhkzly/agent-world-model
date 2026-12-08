@@ -10,8 +10,8 @@ from typing import Annotated, Any, Final, Literal, cast
 import typer
 
 from foundry_v2.episodes import DefectOwner
-from foundry_v2.rsi.cli_util import cli_error, run_cli
-from foundry_v2.rsi.session import SessionPurpose, TaskSessionPool, open_task_session_pool
+from foundry_v2.publish.cli_util import cli_error, run_cli
+from foundry_v2.publish.session import SessionPurpose, TaskSessionPool, open_task_session_pool
 from foundry_v2.run_bundle import LoadedRunBundle, reject_symlink, write_jsonl
 from foundry_v2.runner import DriverCall, SessionReset, StepResult
 from foundry_v2.types import JSONObject, canonical_json_bytes

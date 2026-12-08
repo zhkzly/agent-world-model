@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 import tomllib
 from dataclasses import asdict, dataclass
@@ -28,6 +29,7 @@ class CheckpointMeta:
     method: TrainMethod
     lora_mode: LoraMode
     base_model: str
+    framework: str | None = None
     start_adapter: str | None = None
     adapter_sha256: _Hex64CI | None = None
     special_tokens_frozen: bool = True
@@ -52,6 +54,8 @@ class CheckpointMeta:
             raise ValueError(f"invalid lora_mode: {self.lora_mode!r}")
         if not self.base_model:
             raise ValueError("base_model must be non-empty")
+        if self.framework is not None and not self.framework.strip():
+            raise ValueError("framework must be non-empty when set")
         if self.adapter_sha256 is not None and _SHA256_RE.fullmatch(self.adapter_sha256) is None:
             raise ValueError(f"adapter_sha256 must be 64-char hex, got {self.adapter_sha256!r}")
         if self.dataset_sha256 is not None and _SHA256_RE.fullmatch(self.dataset_sha256) is None:
@@ -99,6 +103,14 @@ def write_checkpoint_toml(ckpt_dir: Path, meta: CheckpointMeta) -> Path:
     out_path = ckpt_dir / "checkpoint.toml"
     out_path.write_text(dump_toml(meta.to_dict()), encoding="utf-8")
     return out_path
+
+
+def save_checkpoint_bundle(out_dir: Path, meta: CheckpointMeta, *, metrics: dict[str, Any] | None = None) -> Path:
+    """Persist canonical checkpoint.toml plus optional non-overlapping train_metrics.json."""
+    toml_path = write_checkpoint_toml(out_dir, meta)
+    if metrics is not None:
+        (out_dir / "train_metrics.json").write_text(json.dumps(metrics, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    return toml_path
 
 
 def load_checkpoint_meta(ckpt_dir: Path) -> CheckpointMeta:

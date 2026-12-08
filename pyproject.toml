@@ -32,7 +32,7 @@ packages = ["src/foundry_v2"]
 [tool.ruff]
 line-length = 120
 target-version = "py312"
-src = ["src", "benchmarks", "scripts", "tests"]
+src = ["src", "benchmarks", "scripts", "integrations", "tests"]
 
 [tool.ruff.lint]
 select = ["E", "W", "F", "I", "B", "UP"]
@@ -43,10 +43,23 @@ python_version = "3.12"
 strict = true
 explicit_package_bases = true
 mypy_path = "src:."
-files = ["src", "benchmarks"]
+files = ["src", "benchmarks", "scripts", "integrations"]
 
 [[tool.mypy.overrides]]
 module = ["jsonschema.*"]
+ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+module = [
+    "torch", "torch.*",
+    "transformers", "transformers.*",
+    "peft", "peft.*",
+    "bitsandbytes", "bitsandbytes.*",
+    "safetensors", "safetensors.*",
+    "datasets", "datasets.*",
+    "trl", "trl.*",
+    "verl", "verl.*",
+]
 ignore_missing_imports = true
 
 [tool.pytest.ini_options]

@@ -13,6 +13,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from integrations.trl import common as trl_common_mod
 from pydantic import ValidationError, with_config
 
 from foundry_v2 import cli
@@ -26,12 +27,11 @@ from foundry_v2.env_gen.loader import (
     parse_env_toml,
     render_env_toml,
 )
+from foundry_v2.eval import rollout as rollout_mod
+from foundry_v2.eval import scorecard as scorecard_mod
+from foundry_v2.eval.checkpoint import CheckpointMeta, load_checkpoint_meta, write_checkpoint_toml
 from foundry_v2.openai_driver import OpenAIChatDriver
-from foundry_v2.rsi import orchestrator as orchestrator_mod
-from foundry_v2.rsi import publish as publish_mod
-from foundry_v2.rsi import scorecard as scorecard_mod
-from foundry_v2.rsi.checkpoint import CheckpointMeta, load_checkpoint_meta, write_checkpoint_toml
-from foundry_v2.rsi.diagnose import DeficitSpec
+from foundry_v2.publish import publish as publish_mod
 from foundry_v2.run_bundle import (
     RunEnvironment,
     RunMeta,
@@ -44,9 +44,6 @@ from foundry_v2.run_bundle import (
 from foundry_v2.spec_pack import SpecPackError, parse_spec_pack
 from foundry_v2.task_spec.contracts import CallStep, TurnGroup, wire_record
 from foundry_v2.task_spec.dataset import TaskDatasetMeta, TaskEnvironmentRef, parse_dataset_toml
-from foundry_v2.train import qlora as qlora_mod
-from foundry_v2.train import rollout as rollout_mod
-from foundry_v2.train import sft as sft_mod
 from foundry_v2.types import WIRE_CONFIG, JSONValue, dump_toml, validate_wire
 from test_task_blueprint_and_mutations import make_bundle
 
@@ -174,9 +171,9 @@ def test_pydantic_strict_wire_contracts_and_validators(tmp_path: Path) -> None:
             EntitySearchCapability("items", "s2", "q", "name"),
         ))
 
-    # CheckpointMeta accepts upper+lower 64-hex and DeficitSpec round-trips with allow_tuples
+    # CheckpointMeta accepts upper+lower 64-hex and optional non-empty framework
     ckpt = CheckpointMeta(
-        method="dpo", lora_mode="dpo", base_model="qwen", start_adapter="/tmp/a",
+        method="dpo", lora_mode="dpo", base_model="qwen", framework="trl", start_adapter="/tmp/a",
         adapter_sha256="A" * 64, dataset_sha256="b" * 64,
         special_tokens_frozen=True, special_tokens_verified_equal=True,
     )
@@ -185,9 +182,11 @@ def test_pydantic_strict_wire_contracts_and_validators(tmp_path: Path) -> None:
     assert load_checkpoint_meta(ckpt_dir) == ckpt
     with pytest.raises((ValidationError, ValueError)):
         validate_wire(CheckpointMeta, {**ckpt.to_dict(), "adapter_sha256": "Z" * 64}, required_keys=("schema_version",))
-
-    deficit = DeficitSpec(source="human_prescription", allowed_domains=("demo_ops",), target_policies=("P1",))
-    assert DeficitSpec.from_dict(deficit.to_dict()) == deficit
+    with pytest.raises(ValueError, match="framework"):
+        CheckpointMeta(
+            method="dpo", lora_mode="dpo", base_model="qwen", framework="   ", start_adapter="/tmp/a",
+            special_tokens_frozen=True, special_tokens_verified_equal=True,
+        )
 
 
 def test_dump_toml_and_artifact_round_trips(tmp_path: Path) -> None:
@@ -295,9 +294,6 @@ def test_package2_deduplicated_helpers(tmp_path: Path) -> None:
 
     sync_calls: list[str] = []
     fake_torch = SimpleNamespace(
-        long="long",
-        tensor=lambda data, dtype, device: ("tensor", data, dtype, device),
-        ones=lambda shape, dtype, device: ("ones", shape, dtype, device),
         cuda=SimpleNamespace(
             synchronize=lambda: sync_calls.append("sync"),
             max_memory_allocated=lambda: 123_456_789,
@@ -305,11 +301,7 @@ def test_package2_deduplicated_helpers(tmp_path: Path) -> None:
             get_device_name=lambda idx: f"GPU-{idx}",
         ),
     )
-    ids_t, attn_t, lbl_t = qlora_mod.to_cuda_tensors(fake_torch, [10, 20], [-100, 20])
-    assert ids_t == ("tensor", [[10, 20]], "long", "cuda:0")
-    assert attn_t == ("ones", (1, 2), "long", "cuda:0")
-    assert lbl_t == ("tensor", [[-100, 20]], "long", "cuda:0")
-    assert qlora_mod.cuda_peak_vram_mb(fake_torch) == (123.5, 234.6, "GPU-0")
+    assert trl_common_mod.cuda_peak_vram_mb(fake_torch) == (123.5, 234.6, "GPU-0")
     assert sync_calls == ["sync"]
 
 
@@ -318,12 +310,11 @@ def test_typer_cli_groups_flags_aliases_xor_and_isolation(
 ) -> None:
     # 1. --help and -h exit 0 across root, groups, direct leaves, and lazy forwarders
     help_paths = (
-        [], ["run"], ["dataset"], ["export"], ["train"], ["eval"], ["spec-audit"],
+        [], ["run"], ["dataset"], ["export"], ["eval"], ["spec-audit"],
         ["verify-freeze"], ["serve-mcp"], ["build-env"], ["v4-discover"], ["synthesize"],
         ["run", "regrade"], ["spec-audit", "check"], ["spec-audit", "slice"], ["spec-audit", "niche"],
         ["seal-ood"], ["audit"], ["dataset", "publish"], ["export", "verl-prompts"],
-        ["train", "sft"], ["train", "dpo"], ["train", "grpo"], ["eval", "clinic"], ["eval", "local"],
-        ["scorecard"], ["rsi"],
+        ["eval", "clinic"], ["eval", "local"], ["scorecard"],
     )
     for sub in help_paths:
         for flag in ("--help", "-h"):
@@ -333,16 +324,14 @@ def test_typer_cli_groups_flags_aliases_xor_and_isolation(
             capsys.readouterr()
 
     # 2. Group apps NEVER collapse when invoked without a subcommand (exit 2)
-    for grp in ([], ["run"], ["dataset"], ["export"], ["train"], ["eval"], ["spec-audit"]):
+    for grp in ([], ["run"], ["dataset"], ["export"], ["eval"], ["spec-audit"]):
         with pytest.raises(SystemExit) as exc:
             cli.main(grp)
         assert exc.value.code == 2, f"missing subcommand {grp} expected 2, got {exc.value.code}"
         capsys.readouterr()
 
     # 3. Single-switch booleans reject --no-* with exit 2
-    for bad_bool in (["spec-audit", "check", "--bundle", str(tmp_path), "--no-record"],
-                     ["train", "dpo", "--pairs", str(tmp_path), "--out", str(tmp_path),
-                      "--start-adapter", str(tmp_path), "--no-length-norm"]):
+    for bad_bool in (["spec-audit", "check", "--bundle", str(tmp_path), "--no-record"],):
         with pytest.raises(SystemExit) as exc:
             cli.main(bad_bool)
         assert exc.value.code == 2
@@ -354,22 +343,15 @@ def test_typer_cli_groups_flags_aliases_xor_and_isolation(
         ["run", "regrade", "--run", str(tmp_path), "--clinic", "--taskset", str(tmp_path)],
         ["eval", "local", "--out", str(tmp_path)],
         ["eval", "local", "--out", str(tmp_path), "--clinic", "--tasks", str(tmp_path)],
-        ["rsi", "--bundle", str(tmp_path), "--dev-tasks", str(tmp_path), "--out", str(tmp_path),
-         "--dry-run-offline", "--offline-fixture", str(tmp_path)],
-        ["rsi", "--bundle", str(tmp_path), "--dev-tasks", str(tmp_path), "--dev-episodes", str(tmp_path),
-         "--student-model", "m", "--out", str(tmp_path), "--dry-run-offline", "--offline-fixture", str(tmp_path)],
     ):
         with pytest.raises(SystemExit) as exc:
             cli.main(xor_bad)
         assert exc.value.code == 2, f"XOR {xor_bad} expected 2, got {exc.value.code}"
         capsys.readouterr()
 
-    # 5. Dual aliases & runtime env vars: synthesize, --train-file, --output-dir, --model
+    # 5. Dual aliases & runtime env vars: synthesize, --output-dir, --model
     discovered: list[str] = []
     monkeypatch.setenv("OPENAI_BASE_URL", "http://127.0.0.1:9999/v1")
-    monkeypatch.setattr(sft_mod, "train_sft", lambda ns: discovered.append(f"sft:{ns.train}"))
-    assert sft_mod.main(["--train-file", str(tmp_path / "s.jsonl"), "--out", str(tmp_path / "o")]) == 0
-    assert discovered[-1] == f"sft:{tmp_path / 's.jsonl'}"
 
     seen_urls: list[str] = []
     monkeypatch.setattr(
@@ -407,21 +389,15 @@ def test_typer_cli_groups_flags_aliases_xor_and_isolation(
         [
             sys.executable, "-c",
             "import sys, foundry_v2.cli as c; "
-            "bad = {'torch','transformers','peft','bitsandbytes','safetensors','vllm','foundry_v2.env_gen.clinic_adapter'} & set(sys.modules); "
+            "bad = {'torch','transformers','peft','bitsandbytes','safetensors','vllm','trl','datasets','foundry_v2.env_gen.clinic_adapter'} & set(sys.modules); "
             "assert not bad, sorted(bad); "
-            "c.main(['train', 'sft', '-h'])",
+            "c.main(['dataset', 'publish', '-h'])",
         ],
         cwd=ROOT, env={**os.environ, "PYTHONPATH": str(ROOT / "src")}, capture_output=True, text=True, check=False,
     )
     assert proc.returncode == 0, proc.stdout + proc.stderr
-    assert "foundry train sft" in proc.stdout
+    assert "foundry dataset publish" in proc.stdout
 
     # Preserve non-typer ValueError propagation on missing token_counter_loader
     with pytest.raises(ValueError, match="token_counter_loader"):
         publish_mod.main(["--purpose", "eval_benchmark", "--out", str(tmp_path / "p"), "--tokenizer", "q"])
-    with pytest.raises(ValueError, match="token_counter_loader"):
-        orchestrator_mod.main([
-            "--bundle", str(tmp_path), "--dev-tasks", str(tmp_path), "--dev-episodes", str(tmp_path),
-            "--out", str(tmp_path / "r"), "--dry-run-offline", "--offline-fixture", str(tmp_path / "f.json"),
-            "--tokenizer", "q",
-        ])

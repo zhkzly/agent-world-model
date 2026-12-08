@@ -1,11 +1,10 @@
-"""Single Qwen tool-call parser, local/batched rollout drivers, and RunBundle eval entry points."""
+"""Single Qwen tool-call parser, local rollout driver, lazy tokenizer loader, and RunBundle eval entry points."""
 
 from __future__ import annotations
 
 import json
 import os
 import re
-import threading
 from collections.abc import Callable, Iterator, Sequence
 from importlib import import_module
 from pathlib import Path
@@ -23,23 +22,28 @@ from foundry_v2.env_gen.clinic_adapter import (
 )
 from foundry_v2.env_gen.loader import LoadedEnvironment, load_env_package
 from foundry_v2.episodes import EpisodeRecord, PolicySpec, TurnCall
+from foundry_v2.eval.checkpoint import compute_adapter_sha256
 from foundry_v2.openai_driver import OpenAIChatDriver
-from foundry_v2.rsi.checkpoint import compute_adapter_sha256
-from foundry_v2.rsi.cli_util import cli_error, run_cli
-from foundry_v2.rsi.dataset import QWEN_MODEL, prepare_chat_messages
-from foundry_v2.rsi.diagnose import Row, check_domains
+from foundry_v2.publish.cli_util import cli_error, run_cli
+from foundry_v2.publish.dataset import QWEN_MODEL, prepare_chat_messages
+from foundry_v2.publish.guards import Row, check_domains
 from foundry_v2.run_bundle import RunBundleWriter, RunEnvironment, RunMeta, TrialSplit, sha256_file
 from foundry_v2.runner import DriverCall, DriverDecision, PolicyDriver, chat_tools, run_episode, summarize_episodes
 from foundry_v2.task_spec import LoadedTaskDataset, check_static, load_task_dataset
 from foundry_v2.task_spec.blueprint import TaskBlueprint, compile_blueprint, effective_seed_path
 from foundry_v2.task_spec.dataset import env_ref_from_loaded
 from foundry_v2.task_spec.replay import effective_workspace_path, run_witness
-from foundry_v2.train.qlora import ensure_nofile_limit
 from foundry_v2.types import JSONValue, ToolSpec, canonical_json_bytes, is_json_object
 
 _TOOL_START = re.compile(r"<tool_call\s*>\s*")
 _TOOL_END = re.compile(r"\s*</tool_call\s*>")
 _DECODER = json.JSONDecoder()
+
+
+def load_tokenizer(model_id: str, local_files_only: bool = False) -> Any:
+    """Lazily load a fast Hugging Face tokenizer."""
+    transformers = import_module("transformers")
+    return transformers.AutoTokenizer.from_pretrained(model_id, use_fast=True, local_files_only=local_files_only)
 
 
 def has_malformed_tool_tag(text: str | None) -> bool:
@@ -143,245 +147,6 @@ class LocalQwenDriver(PolicyDriver):
 
     def close(self) -> None:
         pass
-
-
-class BatchedPromptCoordinator:
-    """Synchronize concurrent episode threads into main-thread batched prompt generation rounds."""
-
-    def __init__(self, total_workers: int, generate_batch_fn: Callable[[list[str]], list[tuple[str, int, int]]]) -> None:
-        self._active = total_workers
-        self._generate_batch_fn = generate_batch_fn
-        self._cond = threading.Condition()
-        self._pending: dict[int, str] = {}
-        self._responses: dict[int, tuple[str, int, int]] = {}
-        self._error: BaseException | None = None
-
-    def request(self, worker_id: int, prompt: str) -> tuple[str, int, int]:
-        with self._cond:
-            if self._error is not None:
-                raise RuntimeError("batched generation aborted") from self._error
-            self._pending[worker_id] = prompt
-            self._cond.notify_all()
-            while worker_id not in self._responses:
-                if self._error is not None:
-                    raise RuntimeError("batched generation aborted") from self._error
-                self._cond.wait()
-            return self._responses.pop(worker_id)
-
-    def finish(self, worker_id: int) -> None:
-        with self._cond:
-            self._pending.pop(worker_id, None)
-            self._active -= 1
-            self._cond.notify_all()
-
-    def fail(self, exc: BaseException) -> None:
-        with self._cond:
-            if self._error is None:
-                self._error = exc
-            self._cond.notify_all()
-
-    def serve(self) -> None:
-        while True:
-            with self._cond:
-                while self._active > 0 and len(self._pending) < self._active and self._error is None:
-                    self._cond.wait()
-                if self._error is not None:
-                    raise self._error
-                if self._active == 0 and not self._pending:
-                    return
-                batch_ids = sorted(self._pending)
-                prompts = [self._pending.pop(wid) for wid in batch_ids]
-            try:
-                outputs = self._generate_batch_fn(prompts)
-                if len(outputs) != len(prompts):
-                    raise RuntimeError(f"expected {len(prompts)} outputs, got {len(outputs)}")
-            except BaseException as exc:
-                self.fail(exc)
-                raise
-            with self._cond:
-                for wid, out in zip(batch_ids, outputs, strict=True):
-                    self._responses[wid] = out
-                self._cond.notify_all()
-
-
-class BatchedQwenDriver(PolicyDriver):
-    """PolicyDriver forwarding per-turn Qwen chat prompts to a shared BatchedPromptCoordinator."""
-
-    def __init__(
-        self,
-        worker_id: int,
-        coordinator: BatchedPromptCoordinator,
-        tokenizer: Any,
-        *,
-        model_id: str = QWEN_MODEL,
-        max_turns: int = 12,
-    ) -> None:
-        self._wid = worker_id
-        self._coord = coordinator
-        self._tokenizer = tokenizer
-        self._spec = PolicySpec(model_id, "grpo-batched-qwen", "", max_turns)
-        self._messages: list[Row] = []
-        self._tools: list[Row] = []
-        self._turn = 0
-        self._closed = False
-
-    @property
-    def policy_spec(self) -> PolicySpec:
-        return self._spec
-
-    def start(self, system_prompt: str, instruction: str, reset_obs: JSONValue, tools: tuple[ToolSpec, ...]) -> None:
-        user_msg = f"{instruction}\n\nInitial context: {canonical_json_bytes(reset_obs).decode()}"
-        self._messages = [{"role": "system", "content": system_prompt}, {"role": "user", "content": user_msg}]
-        self._tools = chat_tools(tools)
-        self._turn = 0
-
-    def next_decision(self, prior_results: tuple[TurnCall, ...]) -> DriverDecision:
-        self._messages.extend(
-            {"role": "tool", "tool_call_id": res.call_id, "content": canonical_json_bytes(res.observation).decode()}
-            for res in prior_results
-        )
-        self._turn += 1
-        prompt = cast(
-            str,
-            self._tokenizer.apply_chat_template(
-                prepare_chat_messages(self._messages),
-                tools=self._tools or None,
-                tokenize=False,
-                add_generation_prompt=True,
-            ),
-        )
-        text, prompt_tokens, completion_tokens = self._coord.request(self._wid, prompt)
-        decision = parse_qwen_reply(text, turn=self._turn, prompt_tokens=prompt_tokens, completion_tokens=completion_tokens)
-        if decision.calls:
-            self._messages.append({
-                "role": "assistant",
-                "content": decision.assistant_text or "",
-                "tool_calls": [
-                    {"id": c.call_id, "type": "function", "function": {"name": c.tool_name, "arguments": c.raw_arguments}}
-                    for c in decision.calls
-                ],
-            })
-        return decision
-
-    def close(self) -> None:
-        if not self._closed:
-            self._closed = True
-            self._coord.finish(self._wid)
-
-
-def run_batched_episodes(
-    work_items: Sequence[tuple[TaskBlueprint, LoadedEnvironment]],
-    tokenizer: Any,
-    generate_batch_fn: Callable[[list[str]], list[tuple[str, int, int]]],
-    *,
-    max_turns: int = 12,
-    model_id: str = QWEN_MODEL,
-) -> list[EpisodeRecord]:
-    """Run all (task, bundle) episodes concurrently via main-thread batched prompt generation."""
-    ensure_nofile_limit()
-    coordinator = BatchedPromptCoordinator(len(work_items), generate_batch_fn)
-    results: list[EpisodeRecord | None] = [None] * len(work_items)
-
-    with TemporaryDirectory(prefix="foundry-batched-rollout-") as tmp:
-        tmp_dir = Path(tmp)
-
-        def _worker(wid: int, bp: TaskBlueprint, bundle: LoadedEnvironment) -> None:
-            driver = BatchedQwenDriver(wid, coordinator, tokenizer, model_id=model_id, max_turns=max_turns)
-            try:
-                seed = effective_seed_path(bp, bundle)
-                if reason := check_static(bp, bundle, seed):
-                    raise ValueError(f"task {bp.task_id}: {reason}")
-                clock = cast(str | None, (bp.reset_start or {}).get("clock_utc"))
-                results[wid] = run_witness(
-                    compile_blueprint(bp, bundle, effective_seed=seed),
-                    bundle,
-                    driver,
-                    seed,
-                    tmp_dir / f"final_{wid}.db",
-                    policy_doc=bundle.spec_pack.policy_text(clock),
-                    include_outcomes=bool(bp.output_spec.expected_outcomes or bp.output_spec.checks_summary),
-                )
-            except BaseException as exc:
-                coordinator.fail(exc)
-            finally:
-                driver.close()
-
-        threads = [
-            threading.Thread(target=_worker, args=(wid, bp, bundle), daemon=True)
-            for wid, (bp, bundle) in enumerate(work_items)
-        ]
-        for th in threads:
-            th.start()
-        try:
-            coordinator.serve()
-        finally:
-            for th in threads:
-                th.join()
-
-    out: list[EpisodeRecord] = []
-    for idx, rec in enumerate(results):
-        if rec is None:
-            raise RuntimeError(f"worker {idx} finished without an EpisodeRecord")
-        out.append(rec)
-    return out
-
-
-def make_hf_batch_generator(
-    model: Any,
-    tokenizer: Any,
-    *,
-    max_new_tokens: int = 512,
-    temperature: float = 0.7,
-    top_p: float = 0.95,
-    gen_batch_size: int = 4,
-) -> Callable[[list[str]], list[tuple[str, int, int]]]:
-    """Create a chunked left-padded stochastic generator keeping generation VRAM within 12GB."""
-    if gen_batch_size < 1:
-        raise ValueError("gen_batch_size must be >= 1")
-    torch = import_module("torch")
-
-    def _generate_batch(prompts: list[str]) -> list[tuple[str, int, int]]:
-        results: list[tuple[str, int, int]] = []
-        orig_side = tokenizer.padding_side
-        tokenizer.padding_side = "left"
-        try:
-            for start in range(0, len(prompts), gen_batch_size):
-                chunk = prompts[start : start + gen_batch_size]
-                inputs = tokenizer(chunk, padding=True, add_special_tokens=False, return_tensors="pt").to(model.device)
-                prompt_len = int(inputs.input_ids.shape[1])
-                gen_kwargs: dict[str, Any] = {
-                    **inputs,
-                    "do_sample": True,
-                    "temperature": temperature,
-                    "top_p": top_p,
-                    "max_new_tokens": max_new_tokens,
-                    "pad_token_id": tokenizer.pad_token_id,
-                    "return_dict_in_generate": False,
-                }
-                with torch.inference_mode():
-                    try:
-                        outputs = model.generate(**gen_kwargs, logits_to_keep=1)
-                    except TypeError:
-                        outputs = model.generate(**gen_kwargs)
-                gen_tokens = outputs[:, prompt_len:]
-                attn, eos_id, pad_id = inputs.attention_mask, tokenizer.eos_token_id, tokenizer.pad_token_id
-                for row_idx in range(len(chunk)):
-                    toks = gen_tokens[row_idx]
-                    text = tokenizer.decode(toks, skip_special_tokens=True)
-                    p_tok = int(attn[row_idx].sum().item())
-                    if eos_id is not None and (eos_hits := toks.eq(eos_id).nonzero(as_tuple=False)).numel() > 0:
-                        c_tok = int(eos_hits[0].item()) + 1
-                    else:
-                        c_tok = int(toks.ne(pad_id).sum().item())
-                    results.append((text, p_tok, c_tok))
-                del inputs, outputs, gen_tokens, attn
-        finally:
-            tokenizer.padding_side = orig_side
-            if hasattr(torch, "cuda") and torch.cuda.is_available():
-                torch.cuda.empty_cache()
-        return results
-
-    return _generate_batch
 
 
 def generated_episodes(

@@ -20,7 +20,7 @@ from foundry_v2.env_gen.loader import (
     write_env_toml,
 )
 from foundry_v2.episodes import EpisodeRecord, PolicySpec, PolicyTurn, TurnCall
-from foundry_v2.rsi.audit import automated_audit, blind_case, brief_system_prompt
+from foundry_v2.publish.audit import automated_audit, blind_case, brief_system_prompt
 from foundry_v2.run_bundle import sha256_file
 from foundry_v2.runner import DriverDecision, ScriptedDriver, run_episode
 from foundry_v2.snapshot import (
@@ -395,8 +395,8 @@ def test_premature_write_and_audit_fixes_regression(tmp_path: Path) -> None:
     from benchmarks.clinic_ops.service import PRIMARY_KEYS, WRITE_TOOLS, ClinicOpsEnvironment, seed_clinic_db
     from benchmarks.clinic_ops.suite import build_clinic_suite
 
-    from foundry_v2.rsi import audit as audit_tasks
-    from foundry_v2.train import rollout
+    from foundry_v2.eval import rollout
+    from foundry_v2.publish import audit as audit_tasks
 
     clinic_db = tmp_path / "clinic.db"
     seed_clinic_db(clinic_db)

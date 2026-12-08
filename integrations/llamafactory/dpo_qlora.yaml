@@ -1,0 +1,22 @@
+# Generic LLaMA-Factory QLoRA DPO (ranking: true) template for Foundry ShareGPT exports
+# Export with: python -m integrations.llamafactory.export_dataset --dataset <dpo_derived> --out ./lf_data --name foundry_dpo
+model_name_or_path: Qwen/Qwen2.5-Coder-3B-Instruct
+adapter_name_or_path: ./ckpts/sft_trl_r0
+quantization_bit: 4
+quantization_method: bnb
+stage: dpo
+do_train: true
+finetuning_type: lora
+lora_target: all
+pref_beta: 0.1
+pref_loss: sigmoid
+dataset: foundry_dpo
+dataset_dir: ./lf_data
+template: qwen
+cutoff_len: 4608
+per_device_train_batch_size: 1
+gradient_accumulation_steps: 8
+learning_rate: 1.0e-5
+num_train_epochs: 1.0
+bf16: true
+output_dir: ./ckpts/lf_dpo

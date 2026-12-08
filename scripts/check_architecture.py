@@ -9,17 +9,18 @@ from pathlib import Path
 
 RUNTIME = frozenset({"types", "spec_pack", "snapshot", "proxy", "episodes", "run_bundle", "verifier", "runner", "mcp"})
 DRIVERS = frozenset({"openai_driver"})
-LAYERS = ("runtime", "env_gen", "drivers", "task_spec", "task_gen", "rsi", "train", "entrypoints")
+LAYERS = ("runtime", "env_gen", "drivers", "task_spec", "task_gen", "publish", "eval", "entrypoints")
 STMT_LIMITS = {
     "trust_core": 4000,
     "env_gen": 2800,
     "drivers": 200,
     "task_gen_discovery": 2200,
     "task_gen_live": 650,
-    "rsi": 2800,
-    "train": 2200,
+    "publish": 2400,
+    "eval": 1200,
     "entrypoints": 450,
     "scripts": 600,
+    "integrations": 1500,
 }
 MAX_FN_STMTS = 120
 FN_STMT_ALLOWLIST: dict[tuple[str, str], int] = {}
@@ -33,13 +34,13 @@ PROVIDER_FREE_ENV_GEN = frozenset({
     Path("env_gen/discovery.py"),
 })
 UPWARD = {
-    "runtime": {"env_gen", "openai_driver", "task_spec", "task_gen", "rsi", "train", "cli"},
-    "env_gen": {"openai_driver", "task_spec", "task_gen", "rsi", "train", "cli"},
-    "drivers": {"task_spec", "task_gen", "rsi", "train", "cli"},
-    "task_spec": {"openai_driver", "task_gen", "rsi", "train", "cli"},
-    "task_gen": {"rsi", "train", "cli"},
-    "rsi": {"train", "cli"},
-    "train": {"cli"},
+    "runtime": {"env_gen", "openai_driver", "task_spec", "task_gen", "publish", "eval", "cli"},
+    "env_gen": {"openai_driver", "task_spec", "task_gen", "publish", "eval", "cli"},
+    "drivers": {"task_spec", "task_gen", "publish", "eval", "cli"},
+    "task_spec": {"openai_driver", "task_gen", "publish", "eval", "cli"},
+    "task_gen": {"publish", "eval", "cli"},
+    "publish": {"eval", "cli"},
+    "eval": {"cli"},
 }
 LLM_CLIENTS = {
     "anthropic", "cohere", "google.genai", "google.generativeai", "langchain", "langchain_openai",
@@ -196,7 +197,7 @@ def _violations(path: Path, source: bytes, layer: str, *, tree: ast.Module | Non
             continue
         root, _, submodule = target.partition(".")
         subsystem = submodule.split(".", 1)[0] if root == "foundry_v2" else ""
-        if (root == "scripts" or subsystem == "scripts"
+        if (root in {"scripts", "integrations"} or subsystem in {"scripts", "integrations"}
                 or subsystem in UPWARD.get(layer, ())
                 or layer == "task_spec" and subsystem == "env_gen" and not _is_loader_import(node, target, package)
                 or provider_free and _provider(target) and target not in pipeline_imports.get(node, ())):
@@ -225,6 +226,18 @@ def _function_stmt_violations(rel_from_repo: Path, tree: ast.Module) -> list[str
     return errors
 
 
+def _count_tree_dir(root: Path, rel_dir: str, counts: Counter[str], errors: list[str]) -> int:
+    total = 0
+    target = root / rel_dir
+    if target.is_dir():
+        for file in sorted(target.rglob("*.py")):
+            tree = ast.parse(file.read_bytes(), filename=file.as_posix())
+            total += _count_statements(tree)
+            errors.extend(_function_stmt_violations(file.relative_to(root), tree))
+    counts[rel_dir] = total
+    return total
+
+
 def audit(root: Path) -> tuple[dict[str, int], list[str]]:
     core = root / "src" / "foundry_v2"
     counts: Counter[str] = Counter(dict.fromkeys(LAYERS, 0))
@@ -248,13 +261,9 @@ def audit(root: Path) -> tuple[dict[str, int], list[str]]:
         errors.extend(_function_stmt_violations(file.relative_to(root), tree))
     counts["core"] = sum(counts[layer] for layer in LAYERS)
     counts["trust_core"] = counts["runtime"] + counts["task_spec"]
-    scripts_stmts = 0
-    for file in sorted((root / "scripts").rglob("*.py")):
-        tree = ast.parse(file.read_bytes(), filename=file.as_posix())
-        scripts_stmts += _count_statements(tree)
-        errors.extend(_function_stmt_violations(file.relative_to(root), tree))
-    counts["scripts"] = scripts_stmts
-    counts["production"] = counts["core"] + counts["scripts"]
+    scripts_stmts = _count_tree_dir(root, "scripts", counts, errors)
+    _count_tree_dir(root, "integrations", counts, errors)
+    counts["production"] = counts["core"] + scripts_stmts
     if any(not counts[layer] for layer in LAYERS):
         errors.append("missing source files for one or more layers")
     errors.extend(f"{name}: {counts[name]} statements exceeds {limit}" for name, limit in STMT_LIMITS.items()

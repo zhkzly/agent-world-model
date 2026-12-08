@@ -33,8 +33,6 @@ from foundry_v2.env_gen.qualify import (
     qualify_stage2,
     qualify_stage3,
 )
-from foundry_v2.rsi.compile_req import compile_matched_requests
-from foundry_v2.rsi.diagnose import parse_prescription
 from foundry_v2.spec_pack import EntitySpec, PolicyClause, SpecPack, ToolContract, save_spec_pack
 from foundry_v2.task_gen.pipeline import run_pipeline
 from test_env_ingest_and_qualify import DOC, SCHEMA, SEEDER, SERVICE, example_pack
@@ -364,21 +362,6 @@ def test_clinic_adapter_and_fail_closed_ood_isolation(tmp_path: Path) -> None:
 
     with pytest.raises(ValueError, match="sealed OOD"):
         run_pipeline(loaded, tmp_path / "ood_synth_out", limit=5)
-
-    deficit = parse_prescription("Exercise l1_direct checks.", allowed_domains=("library_ops",), quota_total=5)
-    flat_dir = tmp_path / "library_ops"
-    flat_dir.mkdir()
-    save_spec_pack(example_pack(), flat_dir / "spec_pack.json")
-    with pytest.raises(FileNotFoundError, match="env.toml"):
-        compile_matched_requests(deficit, domain_bundles={"library_ops": flat_dir})
-
-    ood_dir = tmp_path / "warehouse_fixture"
-    ood_dir.mkdir()
-    save_spec_pack(example_pack(), ood_dir / "spec_pack.json")
-    write_env_toml(ood_dir, example_pack(), policy_role="sealed_ood_eval", seed_workspace=False)
-    wh_def = parse_prescription("Exercise l1_direct checks.", allowed_domains=("warehouse_fixture",), quota_total=5)
-    with pytest.raises(ValueError, match="sealed OOD"):
-        compile_matched_requests(wh_def, domain_bundles={"warehouse_fixture": ood_dir})
 
     # Tamper detection on copied freeze directory (benchmarks/clinic_ops itself untouched)
     copied_clinic = tmp_path / "copied_clinic"

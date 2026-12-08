@@ -1,9 +1,8 @@
 """V4 family-level live refinement contracts exercised with local tapes."""
 
-import hashlib
+from __future__ import annotations
+
 import json
-import subprocess
-import sys
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
@@ -17,27 +16,15 @@ from scripts.check_architecture import _violations
 
 from foundry_v2.env_gen.backend import CodeGenResponse, FakeBackend
 from foundry_v2.env_gen.loader import load_env_package
-from foundry_v2.episodes import TRIAL_SCHEMA_VERSION, episode_json, episode_to_messages
-from foundry_v2.rsi import episode_to_chat_messages, parse_prescription
-from foundry_v2.rsi.dataset import estimate_chat_lengths, prepare_sft
-from foundry_v2.rsi.orchestrator import TapeDriver, verify_disjoint
-from foundry_v2.run_bundle import RunEnvironment, RunMeta, load_run_bundle, write_run_bundle
-from foundry_v2.runner import build_system_prompt, chat_tools
-from foundry_v2.snapshot import workspace_digest
+from foundry_v2.episodes import PolicySpec
+from foundry_v2.publish.dataset import prepare_sft
+from foundry_v2.runner import ScriptedDriver, build_system_prompt
 from foundry_v2.task_gen import pipeline, verbalize
 from foundry_v2.task_gen.admission import ground_candidate, rewritten_targets_are_unique
 from foundry_v2.task_gen.diversity import Selection, factor_pairs, freeze_feasible_factor_pairs
 from foundry_v2.task_gen.verbalize import BudgetTeacher, RefinementRejected, TokenBudget, check_gateway_roundtrip
-from foundry_v2.task_spec import (
-    SynthesisRequest,
-    artifact_payload,
-    env_ref_from_loaded,
-    load_task_dataset,
-    read_artifacts,
-    regrade_run_bundle,
-    write_task_dataset,
-)
-from foundry_v2.task_spec.replay import replay_driver, seed_id_values
+from foundry_v2.task_spec import SynthesisRequest, read_artifacts
+from foundry_v2.task_spec.replay import replay_decision, replay_driver, seed_id_values
 
 ROOT = Path(__file__).resolve().parents[1]
 PASS = {"verdict": "pass", "reason": "Public evidence and durable changes agree.", "issues": []}
@@ -47,6 +34,20 @@ PRIVATE = {"process_spec", "allowed_writes", "fault_schedule", "oracle_assertion
 
 def read_jsonl(path: Path) -> list[dict]:
     return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+
+class TapeDriver(ScriptedDriver):
+    """Test-only scripted driver replaying public episode turns matched by task instruction."""
+
+    def __init__(self, episodes: list[dict], model_id: str = "fixture", max_turns: int = 8) -> None:
+        super().__init__([], model_id=model_id, max_turns=max_turns)
+        self._episodes = {str(ep["instruction"]): list(ep["turns"]) for ep in episodes}
+        self._spec = PolicySpec(model_id, "scripted", "", max_turns)
+
+    def start(self, system_prompt: str, instruction: str, reset_obs: object, tools: tuple[object, ...]) -> None:
+        del system_prompt, reset_obs, tools
+        self._steps = [replay_decision(turn) for turn in self._episodes[instruction]]
+        self._idx = 0
 
 
 class JsonTape(FakeBackend):
@@ -678,7 +679,7 @@ def test_architecture_provider_imports_are_limited_to_verbalize():
             assert list(_violations(relative, statement, "task_gen"))
 
 
-def test_migrated_rsi_preserves_standalone_v4_recovery_and_complete_boundary_families(warehouse_gold):
+def test_prepare_sft_preserves_standalone_v4_recovery_and_complete_boundary_families(warehouse_gold):
     loaded, selected, _, admitted = warehouse_gold
     boundary = next(f for f in selected if f.source_kind == "boundary_twin")
     recovery = next(f for f in selected if len(f.members) == 1 and f.members[0].bd.fault_mode == "pre_commit_drop")
@@ -687,149 +688,3 @@ def test_migrated_rsi_preserves_standalone_v4_recovery_and_complete_boundary_fam
     full, _ = prepare_sft(episodes, tasks, allowed_domains=(loaded.spec_pack.domain_id,))
     partial_group, _ = prepare_sft(episodes[1:], tasks, allowed_domains=(loaded.spec_pack.domain_id,))
     assert sorted(map(len, full)) == [1, 2] and len(partial_group) == len(partial_group[0]) == 1
-
-
-def test_rsi_disjointness_recognizes_legacy_and_current_entity_encodings(warehouse_gold):
-    loaded, selected, _, admitted = warehouse_gold
-    current = artifact_payload(admitted[selected[0].family_id][0][2])
-    _, table, pk = current["primary_entities"][0].split("/", 2)
-    legacy = current | {"scenario_family": "different-family",
-                        "primary_entities": [f"{loaded.spec_pack.domain_id}/{table}/{json.loads(pk)!r}"]}
-    with pytest.raises(ValueError, match="entity or scenario-family overlap"):
-        verify_disjoint([legacy], [current], "archive and fresh")
-
-
-def loss(episodes):
-    return sum(estimate_chat_lengths(episode_to_chat_messages(ep), chat_tools(ep["tool_specs"]), None)[1] for ep in episodes)
-
-
-def pad_group(records, target):
-    episodes = deepcopy(records)
-    end = episodes[-1]
-    output = json.loads(end["final_text"])
-    output["summary"] += "." * (4 * (target - loss(episodes)))
-    end["final_text"] = end["turns"][-1]["raw_text"] = json.dumps(output, ensure_ascii=False, separators=(",", ":"))
-    assert loss(episodes) == target
-    return episodes
-
-
-def terse_summaries(records):
-    episodes = deepcopy(records)
-    for ep in episodes:
-        output = json.loads(ep["final_text"])
-        output["summary"] = "Done."
-        ep["final_text"] = ep["turns"][-1]["raw_text"] = json.dumps(output, separators=(",", ":"))
-    return episodes
-
-
-def offline_rsi_fixture(gold, directory):
-    loaded, selected, _, admitted = gold
-    domain = loaded.spec_pack.domain_id
-    boundary = next(f for f in selected if f.source_kind == "boundary_twin")
-    normals = [f for f in selected if len(f.members) == 1 and f.members[0].mechanism_tag in ("l1_direct", "l2_chain")]
-    def entities(family):
-        return {entity for record in admitted[family.family_id] for entity in record[2].primary_entities}
-    ordinary = next(f for f in normals if entities(f).isdisjoint(entities(boundary)))
-    dev = next(f for f in normals if f != ordinary and entities(f).isdisjoint(entities(boundary) | entities(ordinary)))
-    replay = [ordinary, boundary]
-    dev_tasks = [replace(a[2], split="dev_holdout") for a in admitted[dev.family_id]]
-    replay_tasks = [a[2] for f in replay for a in admitted[f.family_id]]
-    excluded = tuple(sorted({e for bp in [*dev_tasks, *replay_tasks] for e in bp.primary_entities}))
-    prescribed = "Exercise a public record check."
-    deficit = parse_prescription(prescribed, allowed_domains=(domain,), quota_total=1)
-    request = SynthesisRequest(quotas_by_bucket=deficit.quotas_by_bucket, max_candidates=24, dev_ratio=0.0,
-                               exclude_entities=excluded)
-    _, fresh, _, fresh_records = discover(loaded, directory / "fixture-discovery", request, limit=1)
-    assert len(fresh) == len(fresh[0].members) == 1
-    normal_tape, boundary_tape = (terse_summaries(teacher_tapes(admitted, [family])) for family in replay)
-    fresh_tape = terse_summaries(teacher_tapes(fresh_records, fresh))
-    unit = max(loss(normal_tape), loss(boundary_tape), (loss(fresh_tape) + 2) // 3)
-    replay_tapes = pad_group(normal_tape, unit) + pad_group(boundary_tape, unit)
-    fresh_tape = pad_group(fresh_tape, 3 * unit)
-    student, = teacher_tapes(admitted, [dev])
-    student["final_text"] = student["turns"][-1]["raw_text"] = "No result."
-    student.update(
-        reward=0.0, reward_valid=True, disposition="verified_failure",
-        axes=student["axes"] | {"format_ok": False, "passed": False, "failure_codes": ["invalid_json_output"]},
-    )
-
-    env_ref = env_ref_from_loaded(loaded)
-    env_digest, seed_digest = env_ref.env_digest, env_ref.seed_digest
-    ws_digest = workspace_digest(loaded.seed_workspace) if loaded.seed_workspace else None
-    run_env = RunEnvironment(env_digest, seed_digest, loaded.policy_role, ws_digest)
-
-    def _to_trial(ep: dict, idx: int, split: str) -> dict:
-        ep_id = hashlib.sha256(episode_json(ep, canonical=True)).hexdigest()
-        return {
-            **ep,
-            "schema_version": TRIAL_SCHEMA_VERSION,
-            "trial_index": idx,
-            "trial_id": f"t{idx:06d}-{ep_id[:16]}",
-            "episode_id": ep_id,
-            "split": split,
-            "messages": episode_to_messages(ep),
-            "ledger": [],
-            "provenance": {
-                "env_digest": env_digest,
-                "seed_digest": seed_digest,
-                "workspace_digest": ws_digest,
-                "system_prompt_digest": hashlib.sha256(ep["system_prompt"].encode()).hexdigest(),
-            },
-        }
-
-    dev_ds = write_task_dataset(directory / "dev_tasks", blueprints=dev_tasks, environments={domain: env_ref}, sampler_name="fixture")
-    replay_ds = write_task_dataset(directory / "replay_tasks", blueprints=replay_tasks, environments={domain: env_ref}, sampler_name="fixture")
-    replay_run = write_run_bundle(
-        directory / "replay_run",
-        RunMeta("teacher", "fixture", "scripted", 8, "train", "task_dataset", replay_ds.digest, {domain: run_env}),
-        [_to_trial(ep, idx, "train") for idx, ep in enumerate(replay_tapes)],
-    )
-    dev_run = write_run_bundle(
-        directory / "dev_run_input",
-        RunMeta("eval", "fixture-student", "scripted", 12, "dev_holdout", "task_dataset", dev_ds.digest, {domain: run_env}),
-        [_to_trial(student, 0, "dev_holdout")],
-    )
-
-    def envelope(content):
-        return {"content": content, "prompt_tokens": 50, "completion_tokens": 20}
-    one, = fresh_tape
-    tape = {"verbalizer": [envelope({"viable": True, "reason": "Grounded.",
-                                    "instructions": {one["task_id"]: one["instruction"]}})],
-            "blind_auditor": [envelope(verbalize.gateway_samples(loaded.spec_pack) | {"ordinary_value": "control"}), envelope(PASS)]}
-    fixture = directory / "offline.json"
-    fixture.write_text(json.dumps({"targeted": tape, "random": tape, "teacher_episodes": fresh_tape,
-                                   "student_episodes": [student]}))
-    common = ["--bundle", str(loaded.bundle_dir), "--dev-tasks", str(dev_ds.dataset_dir),
-              "--train-replay-tasks", str(replay_ds.dataset_dir),
-              "--train-replay-episodes", str(replay_run.run_dir), "--prescribe", prescribed,
-              "--quota", "1", "--max-candidates", "24", "--dry-run-offline", "--offline-fixture", str(fixture)]
-    return common, str(dev_run.run_dir), dev_tasks, replay_tasks, unit
-
-
-@pytest.mark.parametrize("evaluate", [False, True])
-def test_offline_rsi_cli_writes_disjoint_token_matched_sft(warehouse_gold, tmp_path, evaluate):
-    loaded = warehouse_gold[0]
-    common, dev_episodes, dev_tasks, replay, unit = offline_rsi_fixture(warehouse_gold, tmp_path)
-    out = tmp_path / "rsi"
-    dev_options = ["--student-model", "fixture-student"] if evaluate else ["--dev-episodes", dev_episodes]
-    run = subprocess.run([sys.executable, "-m", "foundry_v2.cli", "rsi", *common, *dev_options,
-                          "--out", str(out)], cwd=ROOT, capture_output=True, text=True, timeout=90)
-    assert run.returncode == 0, run.stdout + run.stderr
-    report = json.loads((out / "rsi_manifest.json").read_text())
-    assert report["dev_counts"] == {"verified_failure": 1}
-    assert report["dev_diagnosis"]["failure_counts"] == {"schema_or_output_error": 1}
-    assert report["budget_match"]["matched"] and not report["matched_budget_claim_eligible"]
-    assert report["replay_task_ids"] == sorted(task.task_id for task in replay)
-    for arm in ("targeted", "random"):
-        fresh_ds = load_task_dataset(out / arm / "taskset")
-        arm_run = load_run_bundle(out / arm / "teacher_run")
-        verify_disjoint([*dev_tasks, *replay], fresh_ds, arm)
-        regrade = regrade_run_bundle(arm_run.run_dir, env_packages={loaded.spec_pack.domain_id: loaded}, taskset_dir=fresh_ds.dataset_dir)
-        assert not regrade.diffs and regrade.matched_original == arm_run.meta.trial_count == 1
-        assert report["synthesis"][arm]["realized_by_split"] == {"train": 1}
-        assert report["replay_mix_loss_tokens"][arm] == {"fresh": 3 * unit, "normal_replay": unit, "boundary_replay": unit}
-        assert report["sft"][arm]["assistant_loss_tokens"] == 5 * unit
-        assert report["sft"][arm]["count"] == 4
-        records = read_jsonl(out / arm / "train.jsonl")
-        assert {task.task_id for task in replay} <= {data["task_id"] for data in records}
-        assert len(records) == 4 and all(row["total_tokens"] <= 4096 for row in records)

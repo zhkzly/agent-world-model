@@ -2,19 +2,16 @@
 
 **Plan Epoch**: `v2`  
 **Constraint Anchor**: [`CHARTER.md`](CHARTER.md)  
-**Active Milestone**: `M8a` *(Queued)*  
+**Active Milestone**: `M8b` *(Queued)*  
 **Active Detour**: *(none — if set, include `Return to: <milestone>`)*  
-**Hardware Note**: Remote RTX 5090 (`wsl5090`) is offline; `M5` executes on `desktop` (`RTX 3060 12GB`, satisfying `C-05` `<= 12,000 MB` VRAM budget).
+**Hardware Note**: Remote RTX 5090 (`wsl5090`) is offline; `M5`/`M8a` execute on `desktop` (`RTX 3060 12GB`, satisfying `C-05` `<= 12,000 MB` VRAM budget).
 
 ---
 
 ## Active Roadmap
 
-### M8a — Pre-Scale RL/DPO Bugfix Gate (7 M5 Root-Cause Fixes), `trl`/`transformers` Adoption & 3060 Ablation *(Queued)*
-- Probe `desktop` (3060) `trl`/`transformers` versions for Package 3 training-loop de-handrolling while fixing `grpo.py`, `dpo.py`/`rsi/dpo.py`/`publish.py`, and `scorecard.py`; verify on 2–3 domains on 3060.
-
-### M8b — Multi-Domain 3060 Full Training Loop (`--live` Teacher SFT + RL + Dual OOD Scorecard) *(Queued)*
-- Scale to 6–8 non-isomorphic domains (250–400 tasks), `--live` Teacher SFT -> fixed DPO/GRPO + `verl` export, evaluated on frozen `clinic_ops` (`>= 65%`, `RL > SFT`) + M7 frozen OOD domain with `regrade diff=0`.
+### M8b — Multi-Domain Full Training Loop (`--live` Teacher SFT + External TRL/veRL + Dual OOD Scorecard) *(Queued)*
+- Scale to 6–8 non-isomorphic domains (250–400 tasks), `--live` Teacher SFT -> `integrations/trl` (or `integrations/verl`) DPO/GRPO, evaluated on frozen `clinic_ops` + M7 frozen OOD domain with `regrade diff=0`.
 
 ---
 
@@ -28,6 +25,7 @@
 | 2026-12-07 | Adopt `mainline-workflow` in `foundry-v2-clean` (`AGENTS.md`, `CLAUDE.md`, folded `MILESTONES.md`) | None | Bound existing `CHARTER.md` + `MILESTONES.md` in place | Done |
 | 2026-12-07 | After M5 completes, evaluate localhost OpenAI-compatible `gpt-6.2-sol` on frozen `clinic_ops` as a reference ceiling arm in the unified `Scorecard` | None (eval-only reference ceiling; `C-02`/`C-08` honored) | Completed: 40/40 (100.00% Pass@1, regrade diff=0) merged into 5-arm Scorecard | Done |
 | 2026-12-08 | Full-repo de-handrolling & deduplication before GPU experiments (approved by user) | None (`C-02`/`C-03`/`C-04`/`C-10` intact) | Inserted as `M7.5` (Packages 1, 2, 4); Package 3 (`trl`/`transformers`) folded into `M8a` | Done |
+| 2026-12-08 | Route A decoupling, retire premature RSI loop & aggressive clean-break constraint (approved by user) | Updates §1/§2/§3.4-3.5/`C-04`/`C-06`/`C-08`/`C-09`/`C-10`/`NO-07` | Recorded `CHARTER.md` §6 Amendment + folded into `M8a` | Done |
 
 ---
 
@@ -59,6 +57,9 @@
 
 ### M7.5 — Full-Repo De-Handrolling, Deduplication & Typed CLI (`pydantic` + `tomli-w` + `typer`) *(CPU-only, done)*
 - `[x]` Replaced hand-rolled dataclass wire codecs/TOML renderers across `types`/`run_bundle`/`spec_pack`/`proxy`/`snapshot`/`task_spec`/`env_gen/loader`/`rsi/{checkpoint,diagnose}` with `@with_config(WIRE_CONFIG)` + `validate_wire` + `dump_toml` (`pydantic==2.13.4`, `tomli-w==1.2.0`), completed 5 clean-break deduplications (`sha256_file`/`reject_symlink`/`parse_sha256_manifest`/`{read,write}_jsonl`, `episode_rates`, `complete_chat_json`, `to_cuda_tensors`/`cuda_peak_vram_mb`), and migrated all 10 `argparse` CLI modules to `typer==0.27.2` via `rsi/cli_util.py`; `production` AST `11180->11020` (`entrypoints 325->242`, `train 1335->1261`, `trust_core 2990`, all 9 layers `<= 75%` caps), `ruff`/`mypy` 69 files clean, `456 passed, 4 skipped`, `C-02` `clinic_ops` untouched (`Plan Audit Verdict: PASS` 2026-12-08 Round-4; `Delivery Audit Verdict: PASS` 2026-12-08).
+
+### M8a — Route A Decoupling, `integrations/` & RTX 3060 TRL Verification *(done)*
+- `[x]` Deleted `src/foundry_v2/{train,rsi}/` (`0` shims), decoupled 5 core components + statically gated `integrations/{trl,verl,llamafactory}/`, shipped Bugfix #1 (`Fraction` `max_refusal_share=0.4`: `dpo_derived` `11` rows `4/11=0.3636`, `sft_derived` `37` rows) & Bugfix #2 (`scorecard.py` cross-stage `max_steps` + `CheckpointMeta.framework`, all `lineage_matched=true`), and fixed TRL 1.19/PEFT `.bias` + `.ref` dtype interop; verified `desktop` RTX 3060 `sft_trl_r0` (`24/24`, VRAM `6802.0/6912.2 MB`, `loss=0.179575`) -> `dpo_trl_r1` (`12/12`, `step0_ref_max_diff=0.0`, VRAM `7914.7/8476.7 MB`, tokens frozen) -> `grpo_trl_r1` (`8/8`, `32` eps, `step0_ref_max_diff=0.0`, VRAM `6727.1/6952.1 MB`, tokens frozen), dual `eval` (`dev` `base 0%->sft 30%->dpo 20%->grpo 30%`; `clinic_ops` `base 0%->sft 45%->dpo 45%->grpo 40%` w/ `m2_must_refuse 50%`), `regrade diff=0` (`6/6`), and exports (`verl` `37`, LLaMA-Factory SFT `37`/`DPO 1`); `make verify` clean (`ruff`/`mypy` 72 files, `429 passed, 2 skipped` local + `159 passed, 0 skipped` on `desktop`, `production` AST `9507`, `integrations` `733/1500`, `C-02` `clinic_ops` untouched; `Plan Audit Verdict: PASS` 2026-12-08 Round-3; `Delivery Audit Verdict: PASS` 2026-12-09).
 
 ---
 
