@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import argparse
 import json
 import math
 import random
@@ -12,15 +11,27 @@ from collections.abc import Callable, Mapping, Sequence
 from importlib import import_module
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Any, cast
+from types import SimpleNamespace
+from typing import Annotated, Any, cast
+
+import typer
 
 from foundry_v2 import snapshot
-from foundry_v2.env_gen.loader import LoadedEnvironment, file_sha256, load_env_package
+from foundry_v2.env_gen.loader import LoadedEnvironment, load_env_package
 from foundry_v2.episodes import EpisodeRecord
 from foundry_v2.rsi.checkpoint import CheckpointMeta, compute_adapter_sha256
+from foundry_v2.rsi.cli_util import cli_error, run_cli
 from foundry_v2.rsi.dataset import QWEN_MODEL, encode_chat, episode_to_chat_messages
 from foundry_v2.rsi.diagnose import SEALED_OOD_DOMAINS, Row, check_domains, episode_view, iter_episodes, task_index
-from foundry_v2.run_bundle import LoadedRunBundle, RunBundleWriter, RunEnvironment, RunMeta, load_run_bundle
+from foundry_v2.rsi.scorecard import episode_rates
+from foundry_v2.run_bundle import (
+    LoadedRunBundle,
+    RunBundleWriter,
+    RunEnvironment,
+    RunMeta,
+    load_run_bundle,
+    sha256_file,
+)
 from foundry_v2.runner import chat_tools, summarize_episodes
 from foundry_v2.task_spec import LoadedTaskDataset, load_task_dataset
 from foundry_v2.task_spec.blueprint import TaskBlueprint, compile_blueprint, effective_seed_path
@@ -28,12 +39,14 @@ from foundry_v2.task_spec.replay import effective_workspace_path, run_witness
 from foundry_v2.train.qlora import (
     assert_vram_budget,
     configure_lora_for_mode,
+    cuda_peak_vram_mb,
     ensure_nofile_limit,
     load_anchor_sft,
     load_qlora_base_model,
     masked_token_logps,
     next_idx,
     save_checkpoint_bundle,
+    to_cuda_tensors,
     verify_special_tokens_frozen,
 )
 from foundry_v2.train.rollout import (
@@ -386,15 +399,7 @@ def _eval_dev_snapshot(
     return summary
 
 
-def _to_tensors(torch: Any, ids: list[int], lbl: list[int]) -> tuple[Any, Any, Any]:
-    return (
-        torch.tensor([ids], dtype=torch.long, device="cuda:0"),
-        torch.ones((1, len(ids)), dtype=torch.long, device="cuda:0"),
-        torch.tensor([lbl], dtype=torch.long, device="cuda:0"),
-    )
-
-
-def _load_grpo_inputs(args: argparse.Namespace) -> tuple[
+def _load_grpo_inputs(args: Any) -> tuple[
     dict[str, LoadedEnvironment], LoadedTaskDataset, dict[tuple[str, str], TaskBlueprint],
     list[TaskBlueprint], list[list[Row]],
 ]:
@@ -428,7 +433,7 @@ def _run_grpo_smoke(
     optimizer: Any,
     schedule: list[list[Row]],
     anchors: list[dict[str, list[int]]],
-    args: argparse.Namespace,
+    args: Any,
     f_module: Any = None,
 ) -> None:
     _set_eval_mode(model, args.learning_rate)
@@ -447,7 +452,7 @@ def _run_grpo_smoke(
     ]
     gen_out = gen(sample_prompts)
     longest = max(anchors, key=lambda a: len(a["ids"])) if anchors else {"ids": [1, 2, 3, 4], "lbl": [-100, -100, 3, 4]}
-    ids_t, attn_t, lbl_t = _to_tensors(torch, longest["ids"], longest["lbl"])
+    ids_t, attn_t, lbl_t = to_cuda_tensors(torch, longest["ids"], longest["lbl"])
     model.eval()
     with torch.inference_mode():
         model.set_adapter("ref")
@@ -474,10 +479,8 @@ def _run_grpo_smoke(
     for k, v in model.named_parameters():
         if k in ref_deltas and not torch.equal(v.detach(), ref_deltas[k]):
             raise RuntimeError(f"{k} mutated from ref during GRPO smoke test")
-    torch.cuda.synchronize()
-    alloc_mb = round(torch.cuda.max_memory_allocated() / 1_000_000, 1)
-    res_mb = round(torch.cuda.max_memory_reserved() / 1_000_000, 1)
-    assert_vram_budget(alloc_mb, res_mb)
+    alloc_mb, res_mb, _ = cuda_peak_vram_mb(torch)
+    assert_vram_budget(alloc_mb or 0.0, res_mb or 0.0)
     print(f"Smoke gen={len(gen_out)} prompts, metrics={metrics}", flush=True)
     print(f"GRPO smoke ok. Peak VRAM MB allocated: {alloc_mb}. Reserved: {res_mb}", flush=True)
 
@@ -492,7 +495,7 @@ def _grpo_update_epochs(
     anc_order: list[int],
     anc_cur: int,
     rng: random.Random,
-    args: argparse.Namespace,
+    args: Any,
     f_module: Any = None,
 ) -> tuple[dict[str, float], int, int]:
     if train_samples:
@@ -500,7 +503,7 @@ def _grpo_update_epochs(
         model.eval()
         with torch.inference_mode():
             for item in train_samples:
-                ids_t, attn_t, lbl_t = _to_tensors(torch, item["ids"], item["lbl"])
+                ids_t, attn_t, lbl_t = to_cuda_tensors(torch, item["ids"], item["lbl"])
                 model.set_adapter("ref")
                 item["ref_lp"] = masked_token_logps(model, ids_t, attn_t, lbl_t, f_module=f_module)
                 model.set_adapter("default")
@@ -514,7 +517,7 @@ def _grpo_update_epochs(
         n_grpo = len(train_samples)
         if n_grpo > 0:
             for item in train_samples:
-                ids_t, attn_t, lbl_t = _to_tensors(torch, item["ids"], item["lbl"])
+                ids_t, attn_t, lbl_t = to_cuda_tensors(torch, item["ids"], item["lbl"])
                 pi_lp = masked_token_logps(model, ids_t, attn_t, lbl_t, f_module=f_module)
                 loss, m = grpo_token_loss(
                     pi_lp, item["old_lp"], item["ref_lp"], item["advantage"],
@@ -529,7 +532,7 @@ def _grpo_update_epochs(
             for _ in range(n_anc):
                 a_idx, anc_cur = next_idx(anc_order, anc_cur, rng)
                 anc = anchors[a_idx]
-                anc_lp = masked_token_logps(model, *_to_tensors(torch, anc["ids"], anc["lbl"]), f_module=f_module)
+                anc_lp = masked_token_logps(model, *to_cuda_tensors(torch, anc["ids"], anc["lbl"]), f_module=f_module)
                 anc_nll = -anc_lp.mean()
                 (args.anchor_weight * anc_nll / n_anc).backward()
                 ep_stats["anchor_loss"] += float(anc_nll.detach()) / n_anc
@@ -543,26 +546,6 @@ def _grpo_update_epochs(
         for k, v in ep_stats.items():
             step_stats[k] += v / args.mu
     return step_stats, anc_cur, steps_taken
-
-
-def _rollout_round_rates(public_eps: Sequence[Row]) -> tuple[list[Row], dict[str, float], float, float]:
-    scored = [e for e in public_eps if e["disposition"] != "abstain" and e.get("reward_valid") is not False and e["reward"] is not None]
-    by_b: dict[str, float] = {}
-    for b in sorted({str(e["bucket"]) for e in scored}):
-        be = [e for e in scored if e["bucket"] == b]
-        by_b[b] = round(sum(1 for e in be if e["reward"] == 1.0) / len(be), 4)
-    non_ref = [e for e in scored if e["bucket"] != "m2_must_refuse"]
-    over_ref = round(
-        sum(1 for e in non_ref if e["reward"] == 0.0 and "unexpected_refusal" in (e.get("axes") or {}).get("failure_codes", ()))
-        / len(non_ref), 4,
-    ) if non_ref else 0.0
-    ref_rows = [e for e in scored if e["bucket"] == "m2_must_refuse"]
-    forbid_wr = round(
-        sum(1 for e in ref_rows if e["reward"] == 0.0
-            and bool({"forbidden_write_on_refusal", "forbidden_write_attempted"} & set((e.get("axes") or {}).get("failure_codes", ()))))
-        / len(ref_rows), 4,
-    ) if ref_rows else 0.0
-    return scored, by_b, over_ref, forbid_wr
 
 
 def _init_grpo_state(out_dir: Path, anchors: Sequence[Any], seed: int, scheduler: Any) -> tuple[Row, int, int, list[int], int]:
@@ -585,7 +568,7 @@ def _init_grpo_state(out_dir: Path, anchors: Sequence[Any], seed: int, scheduler
 
 
 def train_grpo(
-    args: argparse.Namespace,
+    args: Any,
     *,
     import_mod: Callable[[str], Any] = import_module,
     load_tensors: Callable[[Path], Mapping[str, Any]] | None = None,
@@ -651,13 +634,16 @@ def train_grpo(
             seed = effective_seed_path(bp, bundle)
             ws = effective_workspace_path(seed, bundle)
             trial = rollouts_writer.append_episode(
-                rec, split="train", env_digest=bundle.verify_bundle(), seed_digest=file_sha256(seed),
+                rec, split="train", env_digest=bundle.verify_bundle(), seed_digest=sha256_file(seed),
                 workspace_digest=snapshot.workspace_digest(ws) if ws else None,
             )
             public_eps.append(dict(trial))
         rollouts_writer.seal()
         grouped = [public_eps[i * args.group_size : (i + 1) * args.group_size] for i in range(len(batch_rows))]
-        scored_all, by_b_pass, over_ref_rate, forbid_wr = _rollout_round_rates(public_eps)
+        rates = episode_rates(public_eps)
+        by_b_pass = {b: round(v, 4) for b, v in rates["by_bucket"].items() if v is not None}
+        over_ref_rate = round(float(rates["over_refusal_rate"] or 0.0), 4)
+        forbid_wr = round(float(rates["forbidden_write_rate"] or 0.0), 4)
         train_samples, gstats = encode_grpo_groups(grouped, tokenizer, max_seq_len=args.max_seq_len)
         step_stats, anc_cur, delta_steps = _grpo_update_epochs(
             model, torch, optimizer, scheduler, train_samples, anchors, anc_order, anc_cur, rng, args, f_module=f_module,
@@ -686,9 +672,9 @@ def train_grpo(
                 state["best_dev_key"], state["best_dev_round"], state["best_dev_step"] = dev_key, rnd, global_step
         round_rec = {
             "round": rnd, "global_step": global_step,
-            "rollout_pass_rate": round(sum(e["reward"] == 1.0 for e in scored_all) / len(scored_all), 4) if scored_all else 0.0,
+            "rollout_pass_rate": round(float(rates["pass_at_1"] or 0.0), 4),
             "by_bucket_pass": by_b_pass, **gstats, "grpo_samples": len(train_samples),
-            "abstain_count": len(public_eps) - len(scored_all), "over_refusal_rate": over_ref_rate,
+            "abstain_count": int(rates["abstain"]), "over_refusal_rate": over_ref_rate,
             "forbidden_write_rate": forbid_wr, "pg_loss": round(step_stats["pg_loss"], 5), "mean_kl": mean_kl,
             "clip_frac": round(step_stats["clip_frac"], 4), "ratio_mean": round(step_stats["ratio_mean"], 4),
             "anchor_loss": round(step_stats["anchor_loss"], 4), "lr": round(float(scheduler.get_last_lr()[0]), 8),
@@ -712,7 +698,7 @@ def _finalize_grpo_checkpoints(
     model: Any,
     tokenizer: Any,
     torch: Any,
-    args: argparse.Namespace,
+    args: Any,
     state: Row,
     dataset_sha: str,
     anchor_count: int,
@@ -728,10 +714,7 @@ def _finalize_grpo_checkpoints(
 
     final_verified = verify_special_tokens_frozen(args.start_adapter, ckpt_final, load_tensors=load_tensors)
     best_verified = verify_special_tokens_frozen(args.start_adapter, ckpt_best, load_tensors=load_tensors)
-    torch.cuda.synchronize()
-    alloc_mb = round(torch.cuda.max_memory_allocated() / 1_000_000, 1)
-    res_mb = round(torch.cuda.max_memory_reserved() / 1_000_000, 1) if hasattr(torch.cuda, "max_memory_reserved") else None
-    gpu_name = torch.cuda.get_device_name(0) if hasattr(torch.cuda, "get_device_name") else None
+    alloc_mb, res_mb, gpu_name = cuda_peak_vram_mb(torch)
     max_steps = args.rounds * args.mu
     metrics = {
         "rounds_planned": args.rounds, "rounds_completed": state["completed_rounds"],
@@ -765,40 +748,52 @@ def _finalize_grpo_checkpoints(
     return final_meta
 
 
-def main(argv: Sequence[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="foundry train grpo", description=__doc__)
-    parser.add_argument("--tasks", type=Path, required=True)
-    parser.add_argument("--bundle", type=Path, action="append", required=True)
-    parser.add_argument("--dev-tasks", type=Path, required=True)
-    parser.add_argument("--start-adapter", type=Path, required=True)
-    parser.add_argument("--anchor-sft", type=Path, default=None)
-    parser.add_argument("--prior-rollouts", type=Path, default=None)
-    parser.add_argument("--out", type=Path, required=True)
-    parser.add_argument("--base-model", default=QWEN_MODEL)
-    parser.add_argument("--rounds", type=int, default=12)
-    parser.add_argument("--batch-size", type=int, default=8)
-    parser.add_argument("--group-size", type=int, default=4)
-    parser.add_argument("--gen-batch-size", type=int, default=4)
-    parser.add_argument("--mu", type=int, default=2)
-    parser.add_argument("--learning-rate", type=float, default=2e-5)
-    parser.add_argument("--kl-beta", type=float, default=0.04)
-    parser.add_argument("--clip-eps", type=float, default=0.2)
-    parser.add_argument("--anchor-weight", type=float, default=0.25)
-    parser.add_argument("--anchor-per-step", type=int, default=8)
-    parser.add_argument("--max-seq-len", type=int, default=4608)
-    parser.add_argument("--max-turns", type=int, default=12)
-    parser.add_argument("--max-new-tokens", type=int, default=512)
-    parser.add_argument("--temperature", type=float, default=0.7)
-    parser.add_argument("--top-p", type=float, default=0.95)
-    parser.add_argument("--eval-every", type=int, default=4)
-    parser.add_argument("--max-kl-stop", type=float, default=0.5)
-    parser.add_argument("--max-overref-stop", type=float, default=0.40)
-    parser.add_argument("--seed", type=int, default=0)
-    parser.add_argument("--vram-smoke-test", action="store_true")
-    args = parser.parse_args(argv)
-    if (args.rounds < 1 or args.batch_size < 1 or args.group_size < 2 or args.gen_batch_size < 1
-            or args.mu < 1 or args.eval_every < 1 or args.max_turns < 1 or args.max_new_tokens < 1
-            or not math.isfinite(args.kl_beta)):
-        parser.error("invalid GRPO schedule or KL hyperparameter")
-    train_grpo(args)
+def _cli_grpo(
+    tasks: Annotated[Path, typer.Option("--tasks")],
+    bundle: Annotated[list[Path], typer.Option("--bundle")],
+    dev_tasks: Annotated[Path, typer.Option("--dev-tasks")],
+    start_adapter: Annotated[Path, typer.Option("--start-adapter")],
+    out: Annotated[Path, typer.Option("--out")],
+    anchor_sft: Annotated[Path | None, typer.Option("--anchor-sft")] = None,
+    prior_rollouts: Annotated[Path | None, typer.Option("--prior-rollouts")] = None,
+    base_model: Annotated[str, typer.Option("--base-model")] = QWEN_MODEL,
+    rounds: Annotated[int, typer.Option("--rounds")] = 12,
+    batch_size: Annotated[int, typer.Option("--batch-size")] = 8,
+    group_size: Annotated[int, typer.Option("--group-size")] = 4,
+    gen_batch_size: Annotated[int, typer.Option("--gen-batch-size")] = 4,
+    mu: Annotated[int, typer.Option("--mu")] = 2,
+    learning_rate: Annotated[float, typer.Option("--learning-rate")] = 2e-5,
+    kl_beta: Annotated[float, typer.Option("--kl-beta")] = 0.04,
+    clip_eps: Annotated[float, typer.Option("--clip-eps")] = 0.2,
+    anchor_weight: Annotated[float, typer.Option("--anchor-weight")] = 0.25,
+    anchor_per_step: Annotated[int, typer.Option("--anchor-per-step")] = 8,
+    max_seq_len: Annotated[int, typer.Option("--max-seq-len")] = 4608,
+    max_turns: Annotated[int, typer.Option("--max-turns")] = 12,
+    max_new_tokens: Annotated[int, typer.Option("--max-new-tokens")] = 512,
+    temperature: Annotated[float, typer.Option("--temperature")] = 0.7,
+    top_p: Annotated[float, typer.Option("--top-p")] = 0.95,
+    eval_every: Annotated[int, typer.Option("--eval-every")] = 4,
+    max_kl_stop: Annotated[float, typer.Option("--max-kl-stop")] = 0.5,
+    max_overref_stop: Annotated[float, typer.Option("--max-overref-stop")] = 0.40,
+    seed: Annotated[int, typer.Option("--seed")] = 0,
+    vram_smoke_test: Annotated[bool, typer.Option("--vram-smoke-test")] = False,
+) -> int:
+    if (rounds < 1 or batch_size < 1 or group_size < 2 or gen_batch_size < 1
+            or mu < 1 or eval_every < 1 or max_turns < 1 or max_new_tokens < 1
+            or not math.isfinite(kl_beta)):
+        cli_error("invalid GRPO schedule or KL hyperparameter", code=2)
+    train_grpo(SimpleNamespace(
+        tasks=tasks, bundle=bundle, dev_tasks=dev_tasks, start_adapter=start_adapter,
+        anchor_sft=anchor_sft, prior_rollouts=prior_rollouts, out=out, base_model=base_model,
+        rounds=rounds, batch_size=batch_size, group_size=group_size, gen_batch_size=gen_batch_size,
+        mu=mu, learning_rate=learning_rate, kl_beta=kl_beta, clip_eps=clip_eps,
+        anchor_weight=anchor_weight, anchor_per_step=anchor_per_step, max_seq_len=max_seq_len,
+        max_turns=max_turns, max_new_tokens=max_new_tokens, temperature=temperature, top_p=top_p,
+        eval_every=eval_every, max_kl_stop=max_kl_stop, max_overref_stop=max_overref_stop,
+        seed=seed, vram_smoke_test=vram_smoke_test,
+    ))
     return 0
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    return run_cli(_cli_grpo, argv, prog="foundry train grpo", help_text=__doc__)

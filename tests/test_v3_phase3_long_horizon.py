@@ -15,13 +15,13 @@ import pytest
 from foundry_v2.env_gen.loader import (
     LoadedEnvironment,
     episode_workspace,
-    file_sha256,
     load_env_package,
     write_env_manifest,
     write_env_toml,
 )
 from foundry_v2.episodes import EpisodeRecord, PolicySpec, PolicyTurn, TurnCall
 from foundry_v2.rsi.audit import automated_audit, blind_case, brief_system_prompt
+from foundry_v2.run_bundle import sha256_file
 from foundry_v2.runner import DriverDecision, ScriptedDriver, run_episode
 from foundry_v2.snapshot import (
     WorkspaceRule,
@@ -221,7 +221,7 @@ def test_fault_recovery_targets_explicit_writer_and_keeps_downstream_write(tmp_p
     member = CandidateMember(bp.task_id, loaded.spec_pack.clock_utc, (), groups, None,
                              BehaviorDescriptor((("reserve", 1), ("write_note", 1)), (), "update", None, len(groups), mode),
                              (), ())
-    family = CandidateFamily(bp.scenario_family, "explore", loaded.verify_bundle(), file_sha256(loaded.seed_db),
+    family = CandidateFamily(bp.scenario_family, "explore", loaded.verify_bundle(), sha256_file(loaded.seed_db),
                              bp.effective_workspace_digest, 0, (member,))
     record = CandidateTrusted(family.family_id, member.member_id, bp.fault_rules,
                               diff_sqlite(loaded.seed_db, final, loaded.primary_keys),
@@ -517,7 +517,7 @@ def test_premature_write_and_audit_fixes_regression(tmp_path: Path) -> None:
     (sampler_dir / "resume_manifest.json").write_text(json.dumps({
         "schema_version": SAMPLER_RESUME_SCHEMA, "live": False, "request_sha256": "fixture",
         "taskset_digest": strict_ds.digest,
-        "sha256": {name: file_sha256(sampler_dir / name) for name in SAMPLER_FILES},
+        "sha256": {name: sha256_file(sampler_dir / name) for name in SAMPLER_FILES},
     }))
     assert verify_snapshot(strict_dir, "fixture") == snapshot
     (sampler_dir / "summary.json").write_text(json.dumps(snapshot | {"tasks": 0}))

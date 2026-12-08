@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import argparse
 import json
 import os
 import re
@@ -11,7 +10,9 @@ from collections.abc import Callable, Iterator, Sequence
 from importlib import import_module
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Any, cast
+from typing import Annotated, Any, Literal, cast
+
+import typer
 
 from foundry_v2 import snapshot
 from foundry_v2.env_gen.clinic_adapter import (
@@ -20,13 +21,14 @@ from foundry_v2.env_gen.clinic_adapter import (
     load_clinic_env_package,
     load_clinic_suite,
 )
-from foundry_v2.env_gen.loader import LoadedEnvironment, file_sha256, load_env_package
+from foundry_v2.env_gen.loader import LoadedEnvironment, load_env_package
 from foundry_v2.episodes import EpisodeRecord, PolicySpec, TurnCall
 from foundry_v2.openai_driver import OpenAIChatDriver
 from foundry_v2.rsi.checkpoint import compute_adapter_sha256
+from foundry_v2.rsi.cli_util import cli_error, run_cli
 from foundry_v2.rsi.dataset import QWEN_MODEL, prepare_chat_messages
 from foundry_v2.rsi.diagnose import Row, check_domains
-from foundry_v2.run_bundle import RunBundleWriter, RunEnvironment, RunMeta, TrialSplit
+from foundry_v2.run_bundle import RunBundleWriter, RunEnvironment, RunMeta, TrialSplit, sha256_file
 from foundry_v2.runner import DriverCall, DriverDecision, PolicyDriver, chat_tools, run_episode, summarize_episodes
 from foundry_v2.task_spec import LoadedTaskDataset, check_static, load_task_dataset
 from foundry_v2.task_spec.blueprint import TaskBlueprint, compile_blueprint, effective_seed_path
@@ -492,7 +494,7 @@ def eval_clinic_run(
     records: list[EpisodeRecord] = []
     with TemporaryDirectory(prefix="foundry-clinic-eval-") as tmp:
         loaded = load_clinic_env_package(target_bench, seed_db=Path(tmp) / "seed.db")
-        env_digest, seed_digest = loaded.verify_bundle(), file_sha256(loaded.seed_db)
+        env_digest, seed_digest = loaded.verify_bundle(), sha256_file(loaded.seed_db)
         meta = RunMeta(
             run_kind="eval", model_id=model_id, driver_id=driver_id, max_turns=max_turns,
             split="sealed_ood", taskset_kind="clinic_ops_frozen", taskset_digest=freeze_digest,
@@ -532,7 +534,7 @@ def eval_local_run(
         if clinic:
             bench = default_clinic_bench_dir() if bench_dir is None else bench_dir
             loaded = load_clinic_env_package(bench, seed_db=tmp / "clinic_seed.db")
-            env_digest, seed_digest = loaded.verify_bundle(), file_sha256(loaded.seed_db)
+            env_digest, seed_digest = loaded.verify_bundle(), sha256_file(loaded.seed_db)
             meta = RunMeta(
                 "eval", base_model, "local-qwen", max_turns, "sealed_ood", "clinic_ops_frozen",
                 clinic_taskset_digest(bench),
@@ -564,7 +566,7 @@ def eval_local_run(
                 seed = effective_seed_path(bp, bundle)
                 ws = effective_workspace_path(seed, bundle)
                 writer.append_episode(
-                    rec, split=split, env_digest=bundle.verify_bundle(), seed_digest=file_sha256(seed),
+                    rec, split=split, env_digest=bundle.verify_bundle(), seed_digest=sha256_file(seed),
                     workspace_digest=snapshot.workspace_digest(ws) if ws else None,
                 )
                 records.append(rec)
@@ -575,53 +577,64 @@ def eval_local_run(
     return summary
 
 
-def main_eval_clinic(argv: Sequence[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="foundry eval clinic", description="Evaluate OpenAI/vLLM endpoint on frozen clinic_ops.")
-    parser.add_argument("--model", default=QWEN_MODEL)
-    parser.add_argument("--base-url", default=os.getenv("OPENAI_BASE_URL", "http://127.0.0.1:8000/v1"))
-    parser.add_argument("--api-key", default=os.getenv("OPENAI_API_KEY", "EMPTY"))
-    parser.add_argument("--max-turns", type=int, default=12)
-    parser.add_argument("--max-tokens", type=int, default=512)
-    parser.add_argument("--out", "--output-dir", dest="out", type=Path, required=True)
-    args = parser.parse_args(argv)
+def _cli_eval_clinic(
+    out: Annotated[Path, typer.Option("--out", "--output-dir")],
+    model: Annotated[str, typer.Option("--model")] = QWEN_MODEL,
+    base_url: Annotated[str | None, typer.Option("--base-url")] = None,
+    api_key: Annotated[str | None, typer.Option("--api-key")] = None,
+    max_turns: Annotated[int, typer.Option("--max-turns")] = 12,
+    max_tokens: Annotated[int, typer.Option("--max-tokens")] = 512,
+) -> int:
+    resolved_url = os.getenv("OPENAI_BASE_URL", "http://127.0.0.1:8000/v1") if base_url is None else base_url
+    resolved_key = os.getenv("OPENAI_API_KEY", "EMPTY") if api_key is None else api_key
     summary = eval_clinic_run(
-        args.out,
-        model_id=args.model,
+        out,
+        model_id=model,
         driver_factory=lambda: OpenAIChatDriver(
-            model_id=args.model, base_url=args.base_url, api_key=args.api_key,
-            max_turns=args.max_turns, max_tokens=args.max_tokens,
+            model_id=model, base_url=resolved_url, api_key=resolved_key,
+            max_turns=max_turns, max_tokens=max_tokens,
         ),
-        max_turns=args.max_turns,
-        max_tokens=args.max_tokens,
+        max_turns=max_turns,
+        max_tokens=max_tokens,
+    )
+    print(json.dumps(summary, indent=2))
+    return 0
+
+
+def main_eval_clinic(argv: Sequence[str] | None = None) -> int:
+    return run_cli(_cli_eval_clinic, argv, prog="foundry eval clinic",
+                   help_text="Evaluate OpenAI/vLLM endpoint on frozen clinic_ops.")
+
+
+def _cli_eval_local(
+    out: Annotated[Path, typer.Option("--out")],
+    clinic: Annotated[bool, typer.Option("--clinic")] = False,
+    tasks: Annotated[Path | None, typer.Option("--tasks")] = None,
+    bundle: Annotated[list[Path] | None, typer.Option("--bundle")] = None,
+    split: Annotated[Literal["train", "dev_holdout", "sealed_ood"], typer.Option("--split")] = "dev_holdout",
+    base_model: Annotated[str, typer.Option("--base-model", "--model")] = QWEN_MODEL,
+    adapter: Annotated[Path | None, typer.Option("--adapter")] = None,
+    max_turns: Annotated[int, typer.Option("--max-turns")] = 12,
+    max_tokens: Annotated[int, typer.Option("--max-tokens")] = 512,
+) -> int:
+    if bool(clinic) == bool(tasks):
+        cli_error("supply exactly one of --clinic or --tasks", code=2)
+    bundles = list(bundle or ())
+    if clinic and bundles:
+        cli_error("--bundle requires --tasks", code=2)
+    if tasks and not bundles:
+        cli_error("--tasks requires at least one --bundle", code=2)
+    if min(max_turns, max_tokens) < 1:
+        cli_error("--max-turns and --max-tokens must be positive", code=2)
+    driver = load_local_qwen_driver(base_model, adapter=adapter, max_turns=max_turns, max_tokens=max_tokens)
+    summary = eval_local_run(
+        out, driver=driver, base_model=base_model, clinic=clinic, tasks_dir=tasks,
+        bundles=bundles, split=split, adapter=adapter, max_turns=max_turns, max_tokens=max_tokens,
     )
     print(json.dumps(summary, indent=2))
     return 0
 
 
 def main_eval_local(argv: Sequence[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="foundry eval local", description="Evaluate local Qwen (+ adapter) on clinic_ops or TaskDataset.")
-    mode = parser.add_mutually_exclusive_group(required=True)
-    mode.add_argument("--clinic", action="store_true")
-    mode.add_argument("--tasks", type=Path)
-    parser.add_argument("--bundle", type=Path, action="append", default=[])
-    parser.add_argument("--split", choices=("train", "dev_holdout", "sealed_ood"), default="dev_holdout")
-    parser.add_argument("--base-model", "--model", default=QWEN_MODEL)
-    parser.add_argument("--adapter", type=Path)
-    parser.add_argument("--max-turns", type=int, default=12)
-    parser.add_argument("--max-tokens", type=int, default=512)
-    parser.add_argument("--out", type=Path, required=True)
-    args = parser.parse_args(argv)
-    if args.clinic and args.bundle:
-        parser.error("--bundle requires --tasks")
-    if args.tasks and not args.bundle:
-        parser.error("--tasks requires at least one --bundle")
-    if min(args.max_turns, args.max_tokens) < 1:
-        parser.error("--max-turns and --max-tokens must be positive")
-    driver = load_local_qwen_driver(args.base_model, adapter=args.adapter, max_turns=args.max_turns, max_tokens=args.max_tokens)
-    summary = eval_local_run(
-        args.out, driver=driver, base_model=args.base_model, clinic=args.clinic, tasks_dir=args.tasks,
-        bundles=args.bundle, split=cast(TrialSplit, args.split), adapter=args.adapter,
-        max_turns=args.max_turns, max_tokens=args.max_tokens,
-    )
-    print(json.dumps(summary, indent=2))
-    return 0
+    return run_cli(_cli_eval_local, argv, prog="foundry eval local",
+                   help_text="Evaluate local Qwen (+ adapter) on clinic_ops or TaskDataset.")

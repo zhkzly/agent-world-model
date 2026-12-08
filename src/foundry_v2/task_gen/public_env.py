@@ -7,7 +7,8 @@ from tempfile import TemporaryDirectory
 from typing import Literal
 
 from foundry_v2 import types
-from foundry_v2.env_gen.loader import LoadedEnvironment, file_sha256
+from foundry_v2.env_gen.loader import LoadedEnvironment
+from foundry_v2.run_bundle import sha256_file
 from foundry_v2.snapshot import workspace_digest
 from foundry_v2.task_spec.contracts import PublicEnvironmentFactory, sha256
 
@@ -66,5 +67,8 @@ def metered_mount(loaded: LoadedEnvironment, budget: InvocationBudget, phase: Ph
     return replace(loaded, env_factory=build)
 
 def environment_identity(loaded: LoadedEnvironment) -> tuple[str, str, str]:
-    ws = workspace_digest(loaded.seed_workspace) if loaded.seed_workspace else sha256(b"{}")
-    return loaded.verify_bundle(), file_sha256(loaded.seed_db), ws
+    return (
+        loaded.verify_bundle(),
+        sha256_file(loaded.seed_db),
+        workspace_digest(loaded.seed_workspace) if loaded.seed_workspace else sha256(b"{}"),
+    )

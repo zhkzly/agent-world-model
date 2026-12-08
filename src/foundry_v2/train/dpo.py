@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import argparse
 import json
 import random
 from collections import Counter, defaultdict
@@ -10,15 +9,20 @@ from collections.abc import Callable, Mapping, Sequence
 from importlib import import_module
 from math import ceil
 from pathlib import Path
-from typing import Any
+from types import SimpleNamespace
+from typing import Annotated, Any
 
-from foundry_v2.env_gen.loader import file_sha256
+import typer
+
 from foundry_v2.rsi.checkpoint import CheckpointMeta, compute_adapter_sha256
+from foundry_v2.rsi.cli_util import cli_error, run_cli
 from foundry_v2.rsi.dataset import QWEN_MODEL
 from foundry_v2.rsi.dpo import encode_post_prefix_chat
+from foundry_v2.run_bundle import sha256_file
 from foundry_v2.train.qlora import (
     assert_vram_budget,
     configure_lora_for_mode,
+    cuda_peak_vram_mb,
     ensure_nofile_limit,
     iter_train_rows,
     load_anchor_sft,
@@ -27,6 +31,7 @@ from foundry_v2.train.qlora import (
     next_idx,
     resolve_train_jsonl,
     save_checkpoint_bundle,
+    to_cuda_tensors,
     verify_special_tokens_frozen,
 )
 
@@ -87,14 +92,6 @@ def load_encoded_pairs(source: Path, tokenizer: Any, max_seq_len: int) -> list[d
     return rows
 
 
-def _to_tensors(torch: Any, ids: list[int], lbl: list[int]) -> tuple[Any, Any, Any]:
-    return (
-        torch.tensor([ids], dtype=torch.long, device="cuda:0"),
-        torch.ones((1, len(ids)), dtype=torch.long, device="cuda:0"),
-        torch.tensor([lbl], dtype=torch.long, device="cuda:0"),
-    )
-
-
 def _run_dpo_loop(
     model: Any,
     torch: Any,
@@ -103,7 +100,7 @@ def _run_dpo_loop(
     pairs: list[dict[str, list[int]]],
     ref_logps: list[tuple[float, float]],
     anchors: list[dict[str, list[int]]],
-    args: argparse.Namespace,
+    args: Any,
     steps: int,
     f_module: Any = None,
 ) -> dict[str, list[float]]:
@@ -121,11 +118,11 @@ def _run_dpo_loop(
             idx, cursor = next_idx(order, cursor, rng)
             pair, (ref_w, ref_l) = pairs[idx], ref_logps[idx]
             pi_w, nll_w = masked_sequence_logp(
-                model, *_to_tensors(torch, pair["c_ids"], pair["c_lbl"]),
+                model, *to_cuda_tensors(torch, pair["c_ids"], pair["c_lbl"]),
                 length_norm=args.length_norm, f_module=f_module,
             )
             pi_l, _ = masked_sequence_logp(
-                model, *_to_tensors(torch, pair["r_ids"], pair["r_lbl"]),
+                model, *to_cuda_tensors(torch, pair["r_ids"], pair["r_lbl"]),
                 length_norm=args.length_norm, f_module=f_module,
             )
             loss, m = dpo_pair_loss(
@@ -138,7 +135,7 @@ def _run_dpo_loop(
             if anchors:
                 a_idx, anc_cur = next_idx(anc_order, anc_cur, rng)
                 _, anc_nll = masked_sequence_logp(
-                    model, *_to_tensors(torch, anchors[a_idx]["ids"], anchors[a_idx]["lbl"]), f_module=f_module,
+                    model, *to_cuda_tensors(torch, anchors[a_idx]["ids"], anchors[a_idx]["lbl"]), f_module=f_module,
                 )
                 (anchor_weight * anc_nll / grad_accum).backward()
                 anc_v = float(anc_nll.detach())
@@ -155,7 +152,7 @@ def _run_dpo_loop(
 
 
 def train_dpo(
-    args: argparse.Namespace,
+    args: Any,
     *,
     import_mod: Callable[[str], Any] = import_module,
     load_tensors: Callable[[Path], Mapping[str, Any]] | None = None,
@@ -168,7 +165,7 @@ def train_dpo(
     anchor_sft, anchor_weight = getattr(args, "anchor_sft", None), float(getattr(args, "anchor_weight", 0.0))
     if anchor_sft is not None and anchor_weight > 0.0:
         iter_train_rows(anchor_sft, args.max_seq_len, expected_format="sft")
-    dataset_sha = file_sha256(resolved_jsonl)
+    dataset_sha = sha256_file(resolved_jsonl)
     model, tokenizer, torch, transformers, peft, bnb, _ = load_qlora_base_model(
         args.base_model, seed=args.seed, import_mod=import_mod,
     )
@@ -188,9 +185,9 @@ def train_dpo(
     with torch.inference_mode():
         ref_logps = [
             (
-                float(masked_sequence_logp(model, *_to_tensors(torch, p["c_ids"], p["c_lbl"]),
+                float(masked_sequence_logp(model, *to_cuda_tensors(torch, p["c_ids"], p["c_lbl"]),
                                            length_norm=args.length_norm, f_module=f_module)[0].item()),
-                float(masked_sequence_logp(model, *_to_tensors(torch, p["r_ids"], p["r_lbl"]),
+                float(masked_sequence_logp(model, *to_cuda_tensors(torch, p["r_ids"], p["r_lbl"]),
                                            length_norm=args.length_norm, f_module=f_module)[0].item()),
             )
             for p in pairs
@@ -199,11 +196,10 @@ def train_dpo(
     scheduler = transformers.get_cosine_schedule_with_warmup(optimizer, round(steps * args.warmup_ratio), steps)
     model.train()
     hist = _run_dpo_loop(model, torch, optimizer, scheduler, pairs, ref_logps, anchors, args, steps, f_module=f_module)
-    torch.cuda.synchronize()
-    alloc_mb = round(torch.cuda.max_memory_allocated() / 1_000_000, 1)
-    res_mb = round(torch.cuda.max_memory_reserved() / 1_000_000, 1) if hasattr(torch.cuda, "max_memory_reserved") else 0.0
+    alloc_mb, res_mb_opt, gpu_name = cuda_peak_vram_mb(torch)
+    res_mb = res_mb_opt or 0.0
     if args.vram_smoke_test:
-        assert_vram_budget(alloc_mb, res_mb)
+        assert_vram_budget(alloc_mb or 0.0, res_mb)
         print(f"DPO smoke step ok. Peak VRAM MB allocated: {alloc_mb}. Reserved: {res_mb}", flush=True)
         return None
 
@@ -226,7 +222,7 @@ def train_dpo(
         sample_count=len(pairs),
         peak_vram_allocated_mb=alloc_mb,
         peak_vram_reserved_mb=res_mb,
-        gpu_name=torch.cuda.get_device_name(0) if hasattr(torch.cuda, "get_device_name") else None,
+        gpu_name=gpu_name,
     )
     metrics = {
         "beta": args.beta,
@@ -244,27 +240,36 @@ def train_dpo(
     return meta
 
 
-def main(argv: Sequence[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="foundry train dpo", description=__doc__)
-    parser.add_argument("--pairs", type=Path, required=True, help="Contrastive DPO pairs JSONL or DerivedDataset dir.")
-    parser.add_argument("--out", type=Path, required=True)
-    parser.add_argument("--base-model", default=QWEN_MODEL)
-    parser.add_argument("--start-adapter", type=Path, required=True, help="Shared Round-0 LoRA adapter.")
-    parser.add_argument("--beta", type=float, default=0.1)
-    parser.add_argument("--nll-weight", type=float, default=0.1)
-    parser.add_argument("--anchor-sft", type=Path, default=None)
-    parser.add_argument("--anchor-weight", type=float, default=0.0)
-    parser.add_argument("--length-norm", action="store_true")
-    parser.add_argument("--learning-rate", type=float, default=5e-5)
-    parser.add_argument("--epochs", type=int, default=3)
-    parser.add_argument("--max-steps", type=int, default=None)
-    parser.add_argument("--grad-accum", type=int, default=8)
-    parser.add_argument("--max-seq-len", type=int, default=4608)
-    parser.add_argument("--warmup-ratio", type=float, default=0.1)
-    parser.add_argument("--seed", type=int, default=0)
-    parser.add_argument("--vram-smoke-test", action="store_true")
-    parsed = parser.parse_args(argv)
-    if parsed.epochs < 1 or parsed.grad_accum < 1 or (parsed.max_steps is not None and parsed.max_steps < 1):
-        parser.error("--epochs, --grad-accum, and --max-steps must be positive")
-    train_dpo(parsed)
+def _cli_dpo(
+    pairs: Annotated[Path, typer.Option("--pairs", help="Contrastive DPO pairs JSONL or DerivedDataset dir.")],
+    out: Annotated[Path, typer.Option("--out")],
+    start_adapter: Annotated[Path, typer.Option("--start-adapter", help="Shared Round-0 LoRA adapter.")],
+    base_model: Annotated[str, typer.Option("--base-model")] = QWEN_MODEL,
+    beta: Annotated[float, typer.Option("--beta")] = 0.1,
+    nll_weight: Annotated[float, typer.Option("--nll-weight")] = 0.1,
+    anchor_sft: Annotated[Path | None, typer.Option("--anchor-sft")] = None,
+    anchor_weight: Annotated[float, typer.Option("--anchor-weight")] = 0.0,
+    length_norm: Annotated[bool, typer.Option("--length-norm")] = False,
+    learning_rate: Annotated[float, typer.Option("--learning-rate")] = 5e-5,
+    epochs: Annotated[int, typer.Option("--epochs")] = 3,
+    max_steps: Annotated[int | None, typer.Option("--max-steps")] = None,
+    grad_accum: Annotated[int, typer.Option("--grad-accum")] = 8,
+    max_seq_len: Annotated[int, typer.Option("--max-seq-len")] = 4608,
+    warmup_ratio: Annotated[float, typer.Option("--warmup-ratio")] = 0.1,
+    seed: Annotated[int, typer.Option("--seed")] = 0,
+    vram_smoke_test: Annotated[bool, typer.Option("--vram-smoke-test")] = False,
+) -> int:
+    if epochs < 1 or grad_accum < 1 or (max_steps is not None and max_steps < 1):
+        cli_error("--epochs, --grad-accum, and --max-steps must be positive", code=2)
+    train_dpo(SimpleNamespace(
+        pairs=pairs, out=out, base_model=base_model, start_adapter=start_adapter,
+        beta=beta, nll_weight=nll_weight, anchor_sft=anchor_sft, anchor_weight=anchor_weight,
+        length_norm=length_norm, learning_rate=learning_rate, epochs=epochs, max_steps=max_steps,
+        grad_accum=grad_accum, max_seq_len=max_seq_len, warmup_ratio=warmup_ratio, seed=seed,
+        vram_smoke_test=vram_smoke_test,
+    ))
     return 0
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    return run_cli(_cli_dpo, argv, prog="foundry train dpo", help_text=__doc__)

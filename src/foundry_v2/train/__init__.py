@@ -20,6 +20,7 @@ from foundry_v2.train.qlora import (
     assert_vram_budget,
     build_fresh_sft_lora_config,
     configure_lora_for_mode,
+    cuda_peak_vram_mb,
     ensure_nofile_limit,
     iter_train_rows,
     load_anchor_sft,
@@ -29,6 +30,7 @@ from foundry_v2.train.qlora import (
     next_idx,
     resolve_train_jsonl,
     save_checkpoint_bundle,
+    to_cuda_tensors,
     verify_special_tokens_frozen,
 )
 from foundry_v2.train.rollout import (
@@ -57,6 +59,7 @@ __all__ = [
     "build_fresh_sft_lora_config",
     "build_round_schedule",
     "configure_lora_for_mode",
+    "cuda_peak_vram_mb",
     "dpo_pair_loss",
     "dr_grpo_advantages",
     "encode_grpo_groups",
@@ -86,6 +89,7 @@ __all__ = [
     "resolve_train_jsonl",
     "run_batched_episodes",
     "save_checkpoint_bundle",
+    "to_cuda_tensors",
     "train_dpo",
     "train_grpo",
     "train_sft",

@@ -12,7 +12,9 @@ from shutil import copytree
 from tempfile import TemporaryDirectory
 from typing import Any, Literal
 
-from foundry_v2.types import SHA256Digest, canonical_json_bytes
+from pydantic import with_config
+
+from foundry_v2.types import WIRE_CONFIG, SHA256Digest, canonical_json_bytes
 
 WriteOp = Literal["insert", "update", "delete"]
 
@@ -20,6 +22,7 @@ class SnapshotError(RuntimeError): ...
 
 def ident(name: str) -> str:
     return '"' + name.replace('"', '""') + '"'
+@with_config(WIRE_CONFIG)
 @dataclass(frozen=True, slots=True)
 class RowChange:
     table: str
@@ -29,6 +32,7 @@ class RowChange:
     before: dict[str, Any] | None
     after: dict[str, Any] | None
 
+@with_config(WIRE_CONFIG)
 @dataclass(frozen=True, slots=True)
 class WriteRule:
     table: str
@@ -94,6 +98,7 @@ def check_collateral(changes: Sequence[RowChange], allowlist: Sequence[WriteRule
                 for c in changes if not any(r.matches(c) for r in allowlist))
     return not bad, bad
 
+@with_config(WIRE_CONFIG)
 @dataclass(frozen=True, slots=True)
 class WorkspaceChange:
     path: str
@@ -103,6 +108,7 @@ class WorkspaceChange:
     before_text: str | None
     after_text: str | None
 
+@with_config(WIRE_CONFIG)
 @dataclass(frozen=True, slots=True)
 class WorkspaceRule:
     path_prefix: str

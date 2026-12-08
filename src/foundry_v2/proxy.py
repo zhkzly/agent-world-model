@@ -6,12 +6,15 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Literal
 
+from pydantic import with_config
+
 from foundry_v2 import types
 
 FaultMode = Literal["post_commit_drop", "pre_commit_drop"]
 
 class ProxyDefectError(RuntimeError): ...
 
+@with_config(types.WIRE_CONFIG)
 @dataclass(frozen=True, slots=True)
 class FaultRule:
     tool_name: str
@@ -32,6 +35,7 @@ class FaultRule:
                 or self.arguments is not None and not types.is_json_object(self.arguments)):
             raise ValueError("invalid FaultRule fields, mode or JSON arguments")
 
+@with_config(types.WIRE_CONFIG)
 @dataclass(frozen=True, slots=True)
 class LedgerEntry:
     seq: int

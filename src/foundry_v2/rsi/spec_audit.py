@@ -14,7 +14,7 @@ from typing import Any, cast
 
 from foundry_v2.env_gen.loader import LoadedEnvironment, load_env_package
 from foundry_v2.env_gen.mechanism_graph import build_static_mechanism_graph, distinct_roles, properties, tool_guards
-from foundry_v2.run_bundle import atomic_write_bytes, reject_symlink
+from foundry_v2.run_bundle import read_jsonl, reject_symlink, write_jsonl
 from foundry_v2.snapshot import ident, open_readonly_sqlite
 from foundry_v2.task_spec import BUCKETS, env_ref_from_loaded, load_task_dataset
 
@@ -78,7 +78,7 @@ def load_spec_archive(archive_path: Path | None) -> list[dict[str, Any]]:
     if archive_path is None:
         return []
     reject_symlink(archive_path, "archive")
-    return [json.loads(line) for line in archive_path.read_text(encoding="utf-8").splitlines() if line.strip()] if archive_path.is_file() else []
+    return cast(list[dict[str, Any]], read_jsonl(archive_path)) if archive_path.is_file() else []
 
 
 def append_spec_archive(archive_path: Path, entry: Mapping[str, Any]) -> None:
@@ -86,7 +86,7 @@ def append_spec_archive(archive_path: Path, entry: Mapping[str, Any]) -> None:
     rows = [r for r in load_spec_archive(archive_path)
             if (r.get("domain_id"), r.get("bundle_digest")) != (entry.get("domain_id"), entry.get("bundle_digest"))]
     rows.append({"schema_version": SPEC_ARCHIVE_SCHEMA, **dict(entry)})
-    atomic_write_bytes(archive_path, "".join(json.dumps(r, sort_keys=True, ensure_ascii=False) + "\n" for r in rows).encode("utf-8"))
+    write_jsonl(archive_path, rows, sort_keys=True, atomic=True)
 
 
 def _gate1(bundle_dir: Path, loaded: LoadedEnvironment, digest: str, prof: Mapping[str, Any]) -> dict[str, Any]:

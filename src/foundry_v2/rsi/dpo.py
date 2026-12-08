@@ -12,6 +12,7 @@ from typing import Any
 from foundry_v2.rsi import diagnose
 from foundry_v2.rsi.dataset import encode_chat, episode_to_chat_messages, estimate_chat_lengths
 from foundry_v2.rsi.diagnose import EpisodeStream, Row, TaskManifest, episode_view, iter_episodes
+from foundry_v2.run_bundle import write_jsonl
 from foundry_v2.runner import chat_tools
 from foundry_v2.task_spec.contracts import normalize_json
 from foundry_v2.types import canonical_json_bytes
@@ -207,8 +208,7 @@ def build_contrastive_dpo_pairs(
                 "chosen_loss_tokens": c_loss,
                 "rejected_loss_tokens": r_loss,
             })
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in pairs), encoding="utf-8")
+    write_jsonl(out_path, pairs)
     n_tr, n_p = len(train_tasks), len(pairs)
     return pairs, {
         "total_train_tasks": n_tr,

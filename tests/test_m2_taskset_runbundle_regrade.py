@@ -23,7 +23,6 @@ from foundry_v2.env_gen.loader import (
     EnvCapabilities,
     LoadedEnvironment,
     WorkspaceCapability,
-    file_sha256,
     load_env_package,
     write_env_manifest,
     write_env_package,
@@ -44,6 +43,7 @@ from foundry_v2.run_bundle import (
     RunEnvironment,
     RunMeta,
     load_run_bundle,
+    sha256_file,
     trial_from_episode,
     write_run_bundle,
 )
@@ -409,8 +409,8 @@ def test_regrade_task_dataset_with_seed_override_abstain_surrogates_and_cli(tmp_
     with closing(sqlite3.connect(override_db)) as conn, conn:
         conn.execute("UPDATE slots SET free_units = 99 WHERE slot_id = 'slot-1'")
     override_rel = seed_override_relpath(override_db, loaded.bundle_dir)
-    override_digest = file_sha256(override_db)
-    assert override_digest != file_sha256(loaded.seed_db)
+    override_digest = sha256_file(override_db)
+    assert override_digest != sha256_file(loaded.seed_db)
 
     bp_base = replace(blueprint(loaded, mode="normal_write"), task_id="task-base", scenario_family="fam-base")
     bp_override = replace(
@@ -432,7 +432,7 @@ def test_regrade_task_dataset_with_seed_override_abstain_surrogates_and_cli(tmp_
     )
 
     env_digest = loaded.verify_bundle()
-    base_seed_digest = file_sha256(loaded.seed_db)
+    base_seed_digest = sha256_file(loaded.seed_db)
     adapter_sha = sha256(b"fake-adapter")
     meta = RunMeta(
         run_kind="eval",
@@ -456,7 +456,7 @@ def test_regrade_task_dataset_with_seed_override_abstain_surrogates_and_cli(tmp_
         rec = run_witness(task, loaded, driver, seed_path, tmp_path / f"{tag}.db", policy_doc=loaded.spec_pack.policy_text())
         custom_policy = PolicySpec("qwen-test-model", "local-qwen", rec.policy.system_prompt_digest, 12)
         rec = replace(rec, policy=custom_policy)
-        writer.append_episode(rec, split="train", env_digest=env_digest, seed_digest=file_sha256(seed_path))
+        writer.append_episode(rec, split="train", env_digest=env_digest, seed_digest=sha256_file(seed_path))
 
     _exec_and_append(bp_base, loaded.seed_db, ScriptedDriver([call("list_slots", {}, 0), call("reserve", ARGS, 1), answer()]), "base")
     _exec_and_append(bp_override, override_db, ScriptedDriver([call("list_slots", {}, 0), call("reserve", ARGS, 1), answer()]), "ov")
@@ -647,7 +647,7 @@ def test_run_bundle_invariants_and_grpo_chunked_resume(tmp_path: Path) -> None:
     task = compile_blueprint(bp, loaded)
     rec = run_witness(task, loaded, ScriptedDriver([call("list_slots", {}, 0), call("reserve", ARGS, 1), answer()]),
                       loaded.seed_db, tmp_path / "ep.db", policy_doc="")
-    env_digest, seed_digest = loaded.verify_bundle(), file_sha256(loaded.seed_db)
+    env_digest, seed_digest = loaded.verify_bundle(), sha256_file(loaded.seed_db)
     env_ref = RunEnvironment(env_digest, seed_digest, loaded.policy_role)
 
     # 1. 0-trial RunBundle is valid
@@ -788,7 +788,7 @@ def test_sealed_ood_rejected_in_rsi_and_grpo(tmp_path: Path) -> None:
     assert ood_loaded.policy_role == "sealed_ood_eval"
 
     # 0. RunMeta rejects sealed_ood_eval on non-sealed_ood splits; RSI diagnosis/SFT/DPO reject sealed_ood RunBundles
-    ood_env_ref = RunEnvironment(ood_loaded.verify_bundle(), file_sha256(ood_loaded.seed_db), "sealed_ood_eval")
+    ood_env_ref = RunEnvironment(ood_loaded.verify_bundle(), sha256_file(ood_loaded.seed_db), "sealed_ood_eval")
     with pytest.raises(ValueError, match="sealed_ood_eval"):
         RunMeta("eval", "m", "scripted", 8, "train", "task_dataset", sha256(b"x"), {"secret_ood": ood_env_ref})
     ood_run = write_run_bundle(

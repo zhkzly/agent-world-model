@@ -2,22 +2,25 @@
 
 from __future__ import annotations
 
-import argparse
-import hashlib
 import json
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
-from typing import Any, Literal, cast
+from typing import Annotated, Any, Literal, cast
 
-from foundry_v2.env_gen.loader import file_sha256
+import typer
+
+from foundry_v2.rsi.cli_util import run_cli
 from foundry_v2.rsi.dataset import QWEN_MODEL, export_verified_sft
 from foundry_v2.rsi.diagnose import SEALED_OOD_DOMAINS, Row, check_domains, episode_view
 from foundry_v2.rsi.dpo import build_contrastive_dpo_pairs
 from foundry_v2.run_bundle import (
     LoadedRunBundle,
     load_run_bundle,
+    read_jsonl,
     reject_symlink,
+    sha256_file,
     verify_sha256_manifest,
+    write_jsonl,
     write_sha256_manifest,
 )
 from foundry_v2.task_spec import (
@@ -55,16 +58,6 @@ def _allowed_train_domains(taskset: LoadedTaskDataset) -> tuple[str, ...]:
         raise ValueError("TaskDataset contains no train split tasks")
     check_domains(domains, domains)
     return domains
-
-
-def _write_jsonl(path: Path, rows: Iterable[Row]) -> int:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    count = 0
-    with path.open("w", encoding="utf-8") as stream:
-        for row in rows:
-            stream.write(json.dumps(row, ensure_ascii=False) + "\n")
-            count += 1
-    return count
 
 
 def _public_eval_rows(tasks: Sequence[PublicTask], run: LoadedRunBundle | None, split: str) -> list[Row]:
@@ -180,19 +173,19 @@ def _emit_eval_splits(
             if sealed_run.meta.taskset_kind != "task_dataset" or sealed_run.meta.taskset_digest != taskset_digest:
                 raise ValueError(f"sealed_run taskset mismatch against sealed_ood TaskDataset {taskset_digest}")
             run_digests["sealed_ood"] = sealed_run.digest
-        counts["sealed_ood"] = _write_jsonl(out_dir / "splits" / "sealed_ood.jsonl", _public_eval_rows(sealed_tasks, sealed_run, "sealed_ood"))
+        counts["sealed_ood"] = write_jsonl(out_dir / "splits" / "sealed_ood.jsonl", _public_eval_rows(sealed_tasks, sealed_run, "sealed_ood"))
         domains.update(t.domain_id for t in sealed_tasks)
         return counts, domains, taskset_digest, run_digests
     if sealed_run is not None:
         rows = _sealed_run_rows(sealed_run)
-        counts["sealed_ood"] = _write_jsonl(out_dir / "splits" / "sealed_ood.jsonl", rows)
+        counts["sealed_ood"] = write_jsonl(out_dir / "splits" / "sealed_ood.jsonl", rows)
         domains.update(str(r["domain_id"]) for r in rows)
         run_digests["sealed_ood"] = sealed_run.digest
     if taskset_dir is not None:
         if dev_run is not None and dev_run.meta.taskset_digest != taskset_digest:
             raise ValueError(f"dev_run taskset_digest {dev_run.meta.taskset_digest} != TaskDataset {taskset_digest}")
         if dev_tasks:
-            counts["dev_holdout"] = _write_jsonl(out_dir / "splits" / "dev_holdout.jsonl", _public_eval_rows(dev_tasks, dev_run, "dev_holdout"))
+            counts["dev_holdout"] = write_jsonl(out_dir / "splits" / "dev_holdout.jsonl", _public_eval_rows(dev_tasks, dev_run, "dev_holdout"))
             domains.update(t.domain_id for t in dev_tasks)
             if dev_run is not None:
                 run_digests["dev_holdout"] = dev_run.digest
@@ -275,7 +268,7 @@ def publish_dataset(
         raise ValueError(f"{purpose} requires at least one non-empty split input")
 
     splits = [s for s in ("train", "dev_holdout", "sealed_ood") if s in row_counts]
-    files = {f"splits/{s}.jsonl": file_sha256(out_dir / "splits" / f"{s}.jsonl") for s in splits}
+    files = {f"splits/{s}.jsonl": sha256_file(out_dir / "splits" / f"{s}.jsonl") for s in splits}
     card: Row = {
         "schema_version": DERIVED_DATASET_SCHEMA,
         "purpose": purpose,
@@ -295,12 +288,8 @@ def publish_dataset(
 
 
 def _verify_split_rows(path: Path, split: str, train_format: str | None) -> int:
-    count = 0
-    for idx, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
-        if not line.strip():
-            continue
-        row = json.loads(line)
-        count += 1
+    rows = read_jsonl(path)
+    for idx, row in enumerate(rows, 1):
         if split == "train":
             if row.get("split") != "train" or row.get("domain_id") in SEALED_OOD_DOMAINS or row.get("eval_only") is True:
                 raise ValueError(f"{path}:{idx}: forbidden split/domain/eval_only row in train split")
@@ -313,7 +302,7 @@ def _verify_split_rows(path: Path, split: str, train_format: str | None) -> int:
                 raise ValueError(f"{path}:{idx}: eval split row must carry split={split!r} and eval_only=True")
             if split == "dev_holdout" and row.get("domain_id") in SEALED_OOD_DOMAINS:
                 raise ValueError(f"{path}:{idx}: sealed OOD domain forbidden in dev_holdout split")
-    return count
+    return len(rows)
 
 
 def _verify_card_contract(card: Row, card_path: Path) -> tuple[list[str], str | None, dict[str, str]]:
@@ -381,30 +370,39 @@ def verify_derived_dataset(out_dir: Path) -> Row:
         raise ValueError(f"unexpected or missing split files: disk={sorted(actual_splits)} card={sorted(files)}")
     verify_sha256_manifest(out_dir, ["dataset_card.json", *files])
     for rel, expected_sha in files.items():
-        if hashlib.sha256((out_dir / rel).read_bytes()).hexdigest() != expected_sha:
+        if sha256_file(out_dir / rel) != expected_sha:
             raise ValueError(f"{rel}: card/manifest digest mismatch")
         if _verify_split_rows(out_dir / rel, Path(rel).stem, train_fmt) != card["row_counts"][Path(rel).stem]:
             raise ValueError(f"{rel}: row count != declared {card['row_counts'][Path(rel).stem]}")
     return cast(Row, card)
 
 
-def main(argv: Sequence[str] | None = None, *, token_counter_loader: Callable[[str, bool], Any] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="foundry dataset publish", description=__doc__)
-    parser.add_argument("--purpose", choices=sorted(_PURPOSES), required=True)
-    parser.add_argument("--out", type=Path, required=True)
-    for flag in ("taskset", "train-run", "chosen-run", "rejected-run", "dev-run", "sealed-run"):
-        parser.add_argument(f"--{flag}", type=Path)
-    parser.add_argument("--tokenizer", help=f"Optional HF tokenizer path/ID (e.g. {QWEN_MODEL}).")
-    parser.add_argument("--local-files-only", action="store_true")
-    parser.add_argument("--max-seq-tokens", type=int, default=4096)
-    args = parser.parse_args(argv)
-    if args.tokenizer and token_counter_loader is None:
+def _cli_publish(
+    ctx: typer.Context,
+    purpose: Annotated[Literal["train_sft", "train_dpo", "eval_benchmark", "full_archive"], typer.Option("--purpose")],
+    out: Annotated[Path, typer.Option("--out")],
+    taskset: Annotated[Path | None, typer.Option("--taskset")] = None,
+    train_run: Annotated[Path | None, typer.Option("--train-run")] = None,
+    chosen_run: Annotated[Path | None, typer.Option("--chosen-run")] = None,
+    rejected_run: Annotated[Path | None, typer.Option("--rejected-run")] = None,
+    dev_run: Annotated[Path | None, typer.Option("--dev-run")] = None,
+    sealed_run: Annotated[Path | None, typer.Option("--sealed-run")] = None,
+    tokenizer: Annotated[str | None, typer.Option("--tokenizer", help=f"Optional HF tokenizer path/ID (e.g. {QWEN_MODEL}).")] = None,
+    local_files_only: Annotated[bool, typer.Option("--local-files-only")] = False,
+    max_seq_tokens: Annotated[int, typer.Option("--max-seq-tokens")] = 4096,
+) -> int:
+    loader = ctx.obj
+    if tokenizer and loader is None:
         raise ValueError("HF tokenizer requested without token_counter_loader (invoke via `foundry` CLI)")
-    token_counter = token_counter_loader(args.tokenizer, args.local_files_only) if args.tokenizer and token_counter_loader else None
+    token_counter = loader(tokenizer, local_files_only) if tokenizer and loader else None
     card = publish_dataset(
-        args.out, purpose=cast(PublishPurpose, args.purpose), taskset_dir=args.taskset, train_run=args.train_run,
-        chosen_run=args.chosen_run, rejected_run=args.rejected_run, dev_run=args.dev_run, sealed_run=args.sealed_run,
-        token_counter=token_counter, max_seq_tokens=args.max_seq_tokens,
+        out, purpose=purpose, taskset_dir=taskset, train_run=train_run,
+        chosen_run=chosen_run, rejected_run=rejected_run, dev_run=dev_run, sealed_run=sealed_run,
+        token_counter=token_counter, max_seq_tokens=max_seq_tokens,
     )
     print(json.dumps(card, indent=2, sort_keys=True))
     return 0
+
+
+def main(argv: Sequence[str] | None = None, *, token_counter_loader: Callable[[str, bool], Any] | None = None) -> int:
+    return run_cli(_cli_publish, argv, prog="foundry dataset publish", obj=token_counter_loader, help_text=__doc__)

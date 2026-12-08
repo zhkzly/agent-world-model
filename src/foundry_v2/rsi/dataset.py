@@ -22,6 +22,7 @@ from foundry_v2.rsi.diagnose import (
     require_task,
     task_index,
 )
+from foundry_v2.run_bundle import write_jsonl
 from foundry_v2.runner import chat_tools
 
 QWEN_MODEL = "Qwen/Qwen2.5-Coder-3B-Instruct"
@@ -184,17 +185,10 @@ def select_sft_groups(groups: list[SFTGroup], target: int, rng_seed: int, *, tol
     return chosen
 
 
-def _write_jsonl(out_path: Path, rows: Iterable[Row]) -> None:
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    with out_path.open("w", encoding="utf-8") as stream:
-        for row in rows:
-            stream.write(json.dumps(row, ensure_ascii=False) + "\n")
-
-
 def write_sft(groups: list[SFTGroup], out_path: Path, replay: set[str], dropped: int) -> Row:
     rows = [row for group in groups for row in group]
     replay_count = sum(row["task_id"] in replay for row in rows)
-    _write_jsonl(out_path, rows)
+    write_jsonl(out_path, rows)
     return dict(count=len(rows), total_tokens=sum(r["total_tokens"] for r in rows), assistant_loss_tokens=loss_tokens(rows),
                 dropped_overlength=dropped, dropped_abstain=0, replay_count=replay_count, fresh_count=len(rows) - replay_count)
 

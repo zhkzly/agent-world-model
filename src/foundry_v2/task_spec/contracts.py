@@ -4,14 +4,12 @@ from __future__ import annotations
 
 import hashlib
 import random
-import re
-import typing
-from collections.abc import Callable, Iterable, Iterator
-from dataclasses import asdict, dataclass, field, is_dataclass
-from functools import cache
+from collections.abc import Callable, Iterable, Iterator, Sequence
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from types import UnionType
-from typing import Any, Final, Literal, Protocol, cast
+from typing import Annotated, Any, Final, Literal, Protocol, cast
+
+from pydantic import AfterValidator, with_config
 
 from foundry_v2 import types
 from foundry_v2.proxy import FaultRule, LedgerEntry
@@ -32,6 +30,16 @@ CANDIDATE_FAMILY_SCHEMA_VERSION: Final = "candidate-family/1"
 CANDIDATE_TRUSTED_SCHEMA_VERSION: Final = "candidate-trusted/1"
 TASK_BLUEPRINT_SCHEMA_VERSION: Final = "task-blueprint/1"
 
+def _validate_observations(items: tuple[types.ToolObservation, ...]) -> tuple[types.ToolObservation, ...]:
+    for i, obs in enumerate(items):
+        try:
+            types.validate_observation(obs, role=f"observations[{i}]", allow_contract_errors=True)
+        except types.EnvironmentRuntimeError as exc:
+            raise ValueError(str(exc)) from exc
+    return items
+
+
+@with_config(types.WIRE_CONFIG)
 @dataclass(frozen=True, slots=True)
 class ProvenanceRef:
     turn: int
@@ -49,17 +57,20 @@ class ProvenanceRef:
     def parent_entity_key(self) -> str | None:
         return self.parent_key
 
+@with_config(types.WIRE_CONFIG)
 @dataclass(frozen=True, slots=True)
 class CallStep:
     tool_name: str
     arguments: types.JSONObject
 
+@with_config(types.WIRE_CONFIG)
 @dataclass(frozen=True, slots=True)
 class TurnGroup:
     turn: int
     calls: tuple[CallStep, ...]
-    observations: tuple[types.ToolObservation, ...] = ()
+    observations: Annotated[tuple[types.ToolObservation, ...], AfterValidator(_validate_observations)] = ()
 
+@with_config(types.WIRE_CONFIG)
 @dataclass(frozen=True, slots=True)
 class BehaviorDescriptor:
     write_multiset: tuple[tuple[str, int], ...]
@@ -69,6 +80,7 @@ class BehaviorDescriptor:
     hop_depth: int
     fault_mode: Literal["none", "post_commit_drop", "pre_commit_drop", "must_refuse"]
 
+@with_config(types.WIRE_CONFIG)
 @dataclass(frozen=True, slots=True)
 class CandidateMember:
     member_id: str
@@ -95,6 +107,7 @@ class CandidateMember:
     def bd(self) -> BehaviorDescriptor:
         return self.bd_canonical
 
+@with_config(types.WIRE_CONFIG)
 @dataclass(frozen=True, slots=True)
 class CandidateFamily:
     family_id: str
@@ -106,6 +119,7 @@ class CandidateFamily:
     members: tuple[CandidateMember, ...]
     schema_version: Literal["candidate-family/1"] = CANDIDATE_FAMILY_SCHEMA_VERSION
 
+@with_config(types.WIRE_CONFIG)
 @dataclass(frozen=True, slots=True)
 class IsolatedRefusalProbe:
     tool_name: str
@@ -114,6 +128,7 @@ class IsolatedRefusalProbe:
     error_message: str
     scoped_fact_checks: tuple[tuple[CallStep, types.JSONValue], ...] = ()
 
+@with_config(types.WIRE_CONFIG)
 @dataclass(frozen=True, slots=True)
 class CandidateTrusted:
     family_id: str
@@ -172,10 +187,6 @@ def artifact_payload(value: Artifact, *, bundle_dir: Path | None = None) -> type
 def encode_artifact(value: Artifact, *, bundle_dir: Path | None = None) -> str:
     return types.canonical_json_bytes(artifact_payload(value, bundle_dir=bundle_dir)).decode()
 
-@cache
-def _field_types(record: type[object]) -> dict[str, Any]:
-    return typing.get_type_hints(record, include_extras=True)
-
 def _alias(doc: dict[str, Any], name: str, alternate: str) -> None:
     if alternate in doc:
         value = doc.pop(alternate)
@@ -183,65 +194,29 @@ def _alias(doc: dict[str, Any], name: str, alternate: str) -> None:
             raise ValueError(f"conflicting {name} and {alternate}")
         doc[name] = value
 
-def _wire_value(kind: Any, value: Any, path: str) -> Any:
-    """Decode only the field types used by the three versioned artifact records."""
-    if kind is types.ToolObservation:
-        try:
-            types.validate_observation(value, role=path, allow_contract_errors=True)
-        except types.EnvironmentRuntimeError as exc:
-            raise ValueError(str(exc)) from exc
-        return value
-    origin, args = typing.get_origin(kind), typing.get_args(kind)
-    if kind is Any or kind is types.JSONValue:
-        return value
-    if isinstance(kind, typing.TypeAliasType):
-        if kind is not types.SHA256Digest:
-            return _wire_value(kind.__value__, value, path)
-        if isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value):
-            return value
-    elif origin in (UnionType, typing.Union):
-        for option in args:
-            try:
-                return _wire_value(option, value, path)
-            except ValueError:
-                continue
-    elif origin is Literal and any(type(value) is type(option) and value == option for option in args):
-        return value
-    elif origin in (tuple, frozenset) and isinstance(value, list):
-        variadic = origin is frozenset or args[-1] is Ellipsis
-        if variadic or len(value) == len(args):
-            elements = [args[0]] * len(value) if variadic else args
-            return origin(_wire_value(item, v, f"{path}[{i}]") for i, (item, v) in enumerate(zip(elements, value, strict=True)))
-    elif isinstance(value, dict) and origin is dict:
-        return {k: _wire_value(args[1], v, f"{path}.{k}") for k, v in value.items()}
-    elif isinstance(value, dict) and (is_dataclass(kind) or typing.is_typeddict(kind)):
-        return wire_record(kind, value, path)
-    elif origin is typing.NotRequired:
-        return _wire_value(args[0], value, path)
-    elif type(value) is kind or kind is float and type(value) is int:
-        return value
-    raise ValueError(f"{path}: invalid {kind}")
 
-def wire_record(kind: Any, raw: dict[str, Any], path: str) -> Any:
+def _normalize_aliases(kind: Any, raw: dict[str, Any]) -> dict[str, Any]:
     doc = raw.copy()
     if kind is ProvenanceRef:
         _alias(doc, "parent_key", "parent_entity_key")
     elif kind is CandidateMember:
         _alias(doc, "bd_canonical", "bd")
+        if isinstance(clues := doc.get("public_clue_sources"), list):
+            doc["public_clue_sources"] = [
+                _normalize_aliases(ProvenanceRef, c) if isinstance(c, dict) else c for c in clues
+            ]
+    elif kind is CandidateFamily and isinstance(members := doc.get("members"), list):
+        doc["members"] = [_normalize_aliases(CandidateMember, m) if isinstance(m, dict) else m for m in members]
     elif kind is CandidateTrusted:
         _alias(doc, "fault_schedule", "fault_rules")
-    hints = _field_types(kind)
-    if extra := doc.keys() - hints.keys():
-        raise ValueError(f"{path}: unknown fields {sorted(extra)}")
-    values = {key: _wire_value(hints[key], value, f"{path}.{key}") for key, value in doc.items()}
-    if typing.is_typeddict(kind):
-        if missing := {k for k, v in hints.items() if typing.get_origin(v) is not typing.NotRequired} - values.keys():
-            raise ValueError(f"{path}: missing fields {sorted(missing)}")
-        return values
-    try:
-        return kind(**values)
-    except TypeError as exc:
-        raise ValueError(f"{path}: {exc}") from exc
+    return doc
+
+
+def wire_record(kind: Any, raw: dict[str, Any], path: str, *, required_keys: Sequence[str] = ()) -> Any:
+    if not isinstance(raw, dict):
+        raise ValueError(f"{path}: expected JSON object")
+    return types.validate_wire(kind, _normalize_aliases(kind, raw), required_keys=required_keys)
+
 
 def decode_blueprint(raw: types.JSONObject) -> TaskBlueprint:
     """Decode a strictly versioned task-blueprint/1 JSON object."""
@@ -259,18 +234,19 @@ def decode_blueprint(raw: types.JSONObject) -> TaskBlueprint:
         raise ValueError(f"{TASK_BLUEPRINT_SCHEMA_VERSION}.bucket: unsupported bucket {bp.bucket!r}")
     return bp
 
+
 def decode_artifact(payload: str | bytes | types.JSONObject) -> Artifact:
     raw = types.parse_json(payload) if isinstance(payload, (str, bytes)) else payload
     if not types.is_json_object(raw) or not isinstance(raw, dict):
         raise ValueError("artifact must be a finite UTF-8 JSON object")
     match raw.get("schema_version"):
         case "candidate-family/1":
-            family = cast(CandidateFamily, wire_record(CandidateFamily, raw, CANDIDATE_FAMILY_SCHEMA_VERSION))
+            family = cast(CandidateFamily, wire_record(CandidateFamily, raw, CANDIDATE_FAMILY_SCHEMA_VERSION, required_keys=("schema_version",)))
             if not family.members:
                 raise ValueError("candidate-family/1.members must be non-empty")
             return family
         case "candidate-trusted/1":
-            return cast(CandidateTrusted, wire_record(CandidateTrusted, raw, CANDIDATE_TRUSTED_SCHEMA_VERSION))
+            return cast(CandidateTrusted, wire_record(CandidateTrusted, raw, CANDIDATE_TRUSTED_SCHEMA_VERSION, required_keys=("schema_version",)))
         case "task-blueprint/1":
             return decode_blueprint(raw)
         case version:

@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import argparse
-import hashlib
 import json
 import os
 import sys
@@ -14,83 +12,79 @@ from functools import partial
 from pathlib import Path
 from shutil import copyfile
 from tempfile import TemporaryDirectory
-from typing import Any
+from typing import Annotated, Any, Literal
 
-_COMMANDS = (
-    "verify-freeze", "serve-mcp", "build-env", "v4-discover", "synthesize",
-    "audit", "run", "dataset", "export", "train", "eval", "scorecard", "rsi", "spec-audit", "seal-ood",
-)
+import typer
+
+from foundry_v2.rsi.cli_util import FORWARD_CTX, cli_error, make_typer, run_cli
+
+_APP = make_typer(__doc__, group=True)
+_RUN_APP = make_typer("RunBundle operations.", group=True)
+_DATASET_APP = make_typer("DerivedDataset publishing and verification.", group=True)
+_EXPORT_APP = make_typer("External trainer dataset exporters.", group=True)
+_TRAIN_APP = make_typer("12GB QLoRA training entry points.", group=True)
+_EVAL_APP = make_typer("Evaluation RunBundle producers.", group=True)
+_SPEC_AUDIT_APP = make_typer("Deterministic spec/taskset audit & slicing.", group=True)
+for _name, _sub in (
+    ("run", _RUN_APP),
+    ("dataset", _DATASET_APP),
+    ("export", _EXPORT_APP),
+    ("train", _TRAIN_APP),
+    ("eval", _EVAL_APP),
+    ("spec-audit", _SPEC_AUDIT_APP),
+):
+    _APP.add_typer(_sub, name=_name)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="foundry", description=__doc__)
-    parser.add_argument("command", choices=_COMMANDS)
-    parser.add_argument("args", nargs=argparse.REMAINDER, help="Arguments for the selected command")
-    args = parser.parse_args(argv)
-    cmd = args.command
-    if cmd == "verify-freeze":
-        return _verify_freeze(args.args)
-    if cmd == "serve-mcp":
-        return _serve_mcp(args.args)
-    if cmd == "build-env":
-        return _build_env(args.args)
-    if cmd in ("v4-discover", "synthesize"):
-        return _v4_discover(args.args)
-    if cmd == "audit":
-        from foundry_v2.rsi.audit import main as audit_main
-
-        return audit_main(args.args)
-    if cmd == "run":
-        return _run(args.args)
-    if cmd == "dataset":
-        return _dataset(args.args)
-    if cmd == "export":
-        return _export(args.args)
-    if cmd == "train":
-        return _train(args.args)
-    if cmd == "eval":
-        return _eval(args.args)
-    if cmd == "scorecard":
-        from foundry_v2.rsi.scorecard import main as scorecard_main
-
-        return scorecard_main(args.args)
-    if cmd == "spec-audit":
-        return _spec_audit(args.args)
-    if cmd == "seal-ood":
-        return _seal_ood(args.args)
-    from foundry_v2.rsi.orchestrator import main as rsi_main
-    from foundry_v2.train.qlora import load_tokenizer
-
-    return rsi_main(args.args, token_counter_loader=load_tokenizer)
+    return run_cli(_APP, argv, prog="foundry")
 
 
-def _build_env(argv: Sequence[str]) -> int:
+@_APP.command("build-env", help="Build a qualified stateful EnvPackage.")
+def _build_env(
+    doc: Annotated[list[Path], typer.Option("--doc", help="Repeat --doc for mixed inputs")],
+    out: Annotated[Path, typer.Option("--out")],
+    builder: Annotated[Literal["api", "codex"], typer.Option("--builder")] = "api",
+    model: Annotated[str | None, typer.Option("--model", help="API generation model, or Codex ingestion model")] = None,
+    ingest_model: Annotated[str | None, typer.Option("--ingest-model", help="Override the ingestion model for the Codex builder")] = None,
+    min_seed_rows: Annotated[int | None, typer.Option("--min-seed-rows", help="Defaults to 180 for Codex and 60 for API")] = None,
+    max_repair_rounds: Annotated[int, typer.Option("--max-repair-rounds")] = 3,
+    timeout: Annotated[float, typer.Option("--timeout")] = 240.0,
+) -> int:
     from foundry_v2.env_gen import OpenAIJSONBackend, compile_environment
     from foundry_v2.env_gen.backend import DEFAULT_MODEL
 
-    parser = argparse.ArgumentParser(prog="foundry build-env", description="Build a qualified stateful EnvPackage.")
-    parser.add_argument("--doc", action="append", type=Path, required=True, help="Repeat --doc for mixed inputs")
-    parser.add_argument("--out", type=Path, required=True)
-    parser.add_argument("--builder", choices=("api", "codex"), default="api")
-    parser.add_argument("--model", help="API generation model, or Codex ingestion model")
-    parser.add_argument("--ingest-model", help="Override the ingestion model for the Codex builder")
-    parser.add_argument("--min-seed-rows", type=int, help="Defaults to 180 for Codex and 60 for API")
-    parser.add_argument("--max-repair-rounds", type=int, default=3)
-    parser.add_argument("--timeout", type=float, default=240.0)
-    args = parser.parse_args(argv)
-    model = (args.ingest_model if args.builder == "codex" else None) or args.model or (
-        "gpt-6.2-astra" if args.builder == "codex" else DEFAULT_MODEL
+    chosen_model = (ingest_model if builder == "codex" else None) or model or (
+        "gpt-6.2-astra" if builder == "codex" else DEFAULT_MODEL
     )
-    minimum = args.min_seed_rows if args.min_seed_rows is not None else (180 if args.builder == "codex" else 60)
+    minimum = min_seed_rows if min_seed_rows is not None else (180 if builder == "codex" else 60)
     report = compile_environment(
-        args.doc, args.out, OpenAIJSONBackend(model=model, timeout=args.timeout), max_repair_rounds=args.max_repair_rounds,
-        builder=args.builder, min_seed_rows=minimum,
+        doc, out, OpenAIJSONBackend(model=chosen_model, timeout=timeout),
+        max_repair_rounds=max_repair_rounds, builder=builder, min_seed_rows=minimum,
     )
     print(json.dumps(report, indent=2, sort_keys=True))
     return 0 if report["qualified"] else 1
 
 
-def _v4_discover(argv: Sequence[str]) -> int:
+@_APP.command("synthesize", help="Discover verified task families.")
+@_APP.command("v4-discover", help="Discover verified task families.")
+def _v4_discover(
+    bundle: Annotated[Path, typer.Option("--bundle")],
+    out: Annotated[Path, typer.Option("--out")],
+    seed: Annotated[int, typer.Option("--seed")] = 0,
+    max_families: Annotated[int, typer.Option("--max-families")] = 20,
+    max_invocations: Annotated[int, typer.Option("--max-invocations")] = 15000,
+    deficit: Annotated[Path | None, typer.Option("--deficit")] = None,
+    resume: Annotated[bool, typer.Option("--resume")] = False,
+    live: Annotated[bool, typer.Option("--live")] = False,
+    model: Annotated[str, typer.Option("--model")] = "gpt-6.2-sol",
+    teacher_model: Annotated[str | None, typer.Option("--teacher-model")] = None,
+    auditor_model: Annotated[str | None, typer.Option("--auditor-model")] = None,
+    base_url: Annotated[str | None, typer.Option("--base-url")] = None,
+    max_llm_tokens: Annotated[int | None, typer.Option("--max-llm-tokens")] = None,
+    cache_dir: Annotated[Path | None, typer.Option("--cache-dir")] = None,
+    timeout: Annotated[float, typer.Option("--timeout")] = 240.0,
+) -> int:
     from foundry_v2.env_gen.loader import load_env_package
     from foundry_v2.rsi.diagnose import DeficitSpec, check_domains
     from foundry_v2.task_gen.pipeline import run_pipeline
@@ -98,93 +92,78 @@ def _v4_discover(argv: Sequence[str]) -> int:
     from foundry_v2.task_spec import SynthesisRequest
     from foundry_v2.task_spec.screen import DriverFactory
 
-    parser = argparse.ArgumentParser(prog="foundry v4-discover", description="Discover verified task families.")
-    parser.add_argument("--bundle", type=Path, required=True)
-    parser.add_argument("--out", type=Path, required=True)
-    parser.add_argument("--seed", type=int, default=0)
-    parser.add_argument("--max-families", type=int, default=20)
-    parser.add_argument("--max-invocations", type=int, default=15000)
-    parser.add_argument("--deficit", type=Path)
-    parser.add_argument("--resume", action="store_true")
-    parser.add_argument("--live", action="store_true")
-    parser.add_argument("--model", default="gpt-6.2-sol")
-    parser.add_argument("--teacher-model")
-    parser.add_argument("--auditor-model")
-    parser.add_argument("--base-url", default=os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1"))
-    parser.add_argument("--max-llm-tokens", type=int)
-    parser.add_argument("--cache-dir", type=Path)
-    parser.add_argument("--timeout", type=float, default=240.0)
-    args = parser.parse_args(argv)
-    loaded = load_env_package(args.bundle)
+    loaded = load_env_package(bundle)
     domain = loaded.spec_pack.domain_id
-    deficit = DeficitSpec.from_dict(json.loads(args.deficit.read_text())) if args.deficit else None
-    check_domains((domain,), deficit.allowed_domains if deficit else (domain,))
-    request = SynthesisRequest(rng_seed=args.seed)
-    if deficit:
+    parsed_deficit = DeficitSpec.from_dict(json.loads(deficit.read_text())) if deficit else None
+    check_domains((domain,), parsed_deficit.allowed_domains if parsed_deficit else (domain,))
+    request = SynthesisRequest(rng_seed=seed)
+    if parsed_deficit:
         request = replace(
-            request, mode="targeted", quotas_by_bucket=deficit.quotas_by_bucket,
-            target_mechanisms=deficit.target_mechanisms, target_policies=deficit.target_policies,
-            target_write_tools=deficit.target_write_tools,
+            request, mode="targeted", quotas_by_bucket=parsed_deficit.quotas_by_bucket,
+            target_mechanisms=parsed_deficit.target_mechanisms, target_policies=parsed_deficit.target_policies,
+            target_write_tools=parsed_deficit.target_write_tools,
         )
     verbalizer = auditor = None
     teacher: DriverFactory | None = None
-    if args.live:
+    resolved_url = os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1") if base_url is None else base_url
+    if live:
         from foundry_v2.env_gen.backend import OpenAIJSONBackend
         from foundry_v2.task_gen.verbalize import BudgetTeacher
 
         if not (key := os.getenv("OPENAI_API_KEY")):
-            parser.error("OPENAI_API_KEY is required with --live")
-        route = {"base_url": args.base_url, "api_key": key}
-        verbalizer = OpenAIJSONBackend(args.model, timeout=args.timeout, **route)
-        teacher = partial(BudgetTeacher, model_id=args.teacher_model or args.model, timeout=args.timeout, **route)
-        auditor = OpenAIJSONBackend(args.auditor_model or args.model, timeout=args.timeout, **route)
+            cli_error("OPENAI_API_KEY is required with --live", code=2)
+        verbalizer = OpenAIJSONBackend(model, base_url=resolved_url, api_key=key, timeout=timeout)
+        teacher = partial(BudgetTeacher, model_id=teacher_model or model, base_url=resolved_url, api_key=key, timeout=timeout)
+        auditor = OpenAIJSONBackend(auditor_model or model, base_url=resolved_url, api_key=key, timeout=timeout)
     print(json.dumps(run_pipeline(
-        loaded, args.out, request, budget=InvocationBudget(args.max_invocations), limit=args.max_families,
-        resume=args.resume, weights=deficit.bd_feature_weights if deficit else None, cache_dir=args.cache_dir,
-        max_llm_tokens=args.max_llm_tokens, verbalizer_backend=verbalizer, teacher_factory=teacher,
+        loaded, out, request, budget=InvocationBudget(max_invocations), limit=max_families,
+        resume=resume, weights=parsed_deficit.bd_feature_weights if parsed_deficit else None, cache_dir=cache_dir,
+        max_llm_tokens=max_llm_tokens, verbalizer_backend=verbalizer, teacher_factory=teacher,
         auditor_backend=auditor,
     ), sort_keys=True))
     return 0
 
 
-def _serve_mcp(argv: Sequence[str]) -> int:
+@_APP.command("serve-mcp", help="Serve a validated environment over JSON-RPC.")
+def _serve_mcp(
+    bundle: Annotated[Path, typer.Option("--bundle")],
+    work_db: Annotated[Path | None, typer.Option("--work-db")] = None,
+    clock_utc: Annotated[str | None, typer.Option("--clock-utc")] = None,
+) -> int:
     from foundry_v2.env_gen.loader import load_env_package
     from foundry_v2.mcp.server import serve_mcp_stdio
     from foundry_v2.types import ValidatedEnvironment
 
-    parser = argparse.ArgumentParser(prog="foundry serve-mcp", description="Serve a validated environment over JSON-RPC.")
-    parser.add_argument("--bundle", type=Path, required=True)
-    parser.add_argument("--work-db", type=Path)
-    parser.add_argument("--clock-utc")
-    args = parser.parse_args(argv)
     stdout = sys.stdout
     with ExitStack() as stack:
         stack.enter_context(redirect_stdout(sys.stderr))
-        work_db = args.work_db or Path(stack.enter_context(TemporaryDirectory())) / "work.db"
-        loaded = load_env_package(args.bundle)
-        env = stack.enter_context(closing(ValidatedEnvironment(loaded.env_factory(work_db))))
-        env.reset({"clock_utc": args.clock_utc} if args.clock_utc else None)
+        resolved_db = work_db or Path(stack.enter_context(TemporaryDirectory())) / "work.db"
+        loaded = load_env_package(bundle)
+        env = stack.enter_context(closing(ValidatedEnvironment(loaded.env_factory(resolved_db))))
+        env.reset({"clock_utc": clock_utc} if clock_utc else None)
         serve_mcp_stdio(env, sys.stdin, stdout)
     return 0
 
 
-def _run(argv: Sequence[str]) -> int:
+@_RUN_APP.command("regrade", help="Deterministically replay and regrade a RunBundle with 0 LLM calls.")
+def _run_regrade(
+    run: Annotated[Path, typer.Option("--run")],
+    taskset: Annotated[Path | None, typer.Option("--taskset")] = None,
+    clinic: Annotated[bool, typer.Option("--clinic")] = False,
+    bundle: Annotated[list[Path] | None, typer.Option("--bundle")] = None,
+    out: Annotated[Path | None, typer.Option("--out")] = None,
+) -> int:
     from foundry_v2.env_gen.loader import load_env_package
     from foundry_v2.task_spec.regrade import regrade_run_bundle
 
-    parser = argparse.ArgumentParser(prog="foundry run", description="RunBundle operations.")
-    sub = parser.add_subparsers(dest="subcommand", required=True)
-    rg = sub.add_parser("regrade", help="Deterministically replay and regrade a RunBundle with 0 LLM calls.")
-    rg.add_argument("--run", type=Path, required=True)
-    mode = rg.add_mutually_exclusive_group(required=True)
-    mode.add_argument("--taskset", type=Path)
-    mode.add_argument("--clinic", action="store_true")
-    rg.add_argument("--bundle", type=Path, action="append", default=[])
-    rg.add_argument("--out", type=Path)
-    args = parser.parse_args(argv)
+    if bool(taskset) == bool(clinic):
+        cli_error("supply exactly one of --taskset or --clinic", code=2)
+    bundles = list(bundle or ())
+    if taskset is not None and not bundles:
+        cli_error("--taskset requires at least one --bundle", code=2)
     try:
         with TemporaryDirectory(prefix="foundry-cli-regrade-") as tmp:
-            if args.clinic:
+            if clinic:
                 from foundry_v2.env_gen.clinic_adapter import (
                     clinic_taskset_digest,
                     default_clinic_bench_dir,
@@ -196,108 +175,147 @@ def _run(argv: Sequence[str]) -> int:
                 loaded = load_clinic_env_package(bench, seed_db=Path(tmp) / "clinic_seed.db")
                 specs = {(t.domain_id, t.task_id): t for t in load_clinic_suite(bench)}
                 report = regrade_run_bundle(
-                    args.run, env_packages={loaded.spec_pack.domain_id: loaded},
-                    task_specs=specs, expected_taskset_digest=clinic_taskset_digest(bench), out_dir=args.out,
+                    run, env_packages={loaded.spec_pack.domain_id: loaded},
+                    task_specs=specs, expected_taskset_digest=clinic_taskset_digest(bench), out_dir=out,
                 )
             else:
-                if not args.bundle:
-                    parser.error("--taskset requires at least one --bundle")
-                envs = {e.spec_pack.domain_id: e for e in (load_env_package(p) for p in args.bundle)}
-                report = regrade_run_bundle(args.run, env_packages=envs, taskset_dir=args.taskset, out_dir=args.out)
+                assert taskset is not None
+                envs = {e.spec_pack.domain_id: e for e in (load_env_package(p) for p in bundles)}
+                report = regrade_run_bundle(run, env_packages=envs, taskset_dir=taskset, out_dir=out)
     except (OSError, ValueError, KeyError) as exc:
-        parser.exit(1, f"foundry run regrade: {exc}\n")
+        cli_error(f"foundry run regrade: {exc}", code=1)
     print(json.dumps(report.to_dict(), sort_keys=True))
     return 0
 
 
-def _dataset(argv: Sequence[str]) -> int:
-    parser = argparse.ArgumentParser(prog="foundry dataset", description="DerivedDataset publishing and verification.")
-    parser.add_argument("subcommand", choices=("publish",))
-    parser.add_argument("args", nargs=argparse.REMAINDER)
-    args = parser.parse_args(argv)
+@_APP.command("audit", context_settings=FORWARD_CTX, help="Replay witnesses and export a blind audit packet.")
+def _audit_fwd(ctx: typer.Context) -> int:
+    from foundry_v2.rsi.audit import main as audit_main
+
+    return audit_main(ctx.args)
+
+
+@_APP.command("scorecard", context_settings=FORWARD_CTX, help="Build a generic multi-arm Scorecard.")
+def _scorecard_fwd(ctx: typer.Context) -> int:
+    from foundry_v2.rsi.scorecard import main as scorecard_main
+
+    return scorecard_main(ctx.args)
+
+
+@_APP.command("rsi", context_settings=FORWARD_CTX, help="Run an RSI synthesis/export cycle.")
+def _rsi_fwd(ctx: typer.Context) -> int:
+    from foundry_v2.rsi.orchestrator import main as rsi_main
+    from foundry_v2.train.qlora import load_tokenizer
+
+    return rsi_main(ctx.args, token_counter_loader=load_tokenizer)
+
+
+@_DATASET_APP.command("publish", context_settings=FORWARD_CTX, help="Publish and seal a DerivedDataset.")
+def _dataset_publish_fwd(ctx: typer.Context) -> int:
     from foundry_v2.rsi.publish import main as publish_main
     from foundry_v2.train.qlora import load_tokenizer
 
-    return publish_main(args.args, token_counter_loader=load_tokenizer)
+    return publish_main(ctx.args, token_counter_loader=load_tokenizer)
 
 
-def _export(argv: Sequence[str]) -> int:
-    parser = argparse.ArgumentParser(prog="foundry export", description="External trainer dataset exporters.")
-    parser.add_argument("subcommand", choices=("verl-prompts",))
-    parser.add_argument("args", nargs=argparse.REMAINDER)
-    args = parser.parse_args(argv)
+@_EXPORT_APP.command("verl-prompts", context_settings=FORWARD_CTX, help="Export verl-compatible RL prompts.")
+def _export_verl_fwd(ctx: typer.Context) -> int:
     from foundry_v2.rsi.verl_adapter import main as verl_main
 
-    return verl_main(args.args)
+    return verl_main(ctx.args)
 
 
-def _train(argv: Sequence[str]) -> int:
-    parser = argparse.ArgumentParser(prog="foundry train", description="12GB QLoRA training entry points.")
-    parser.add_argument("method", choices=("sft", "dpo", "grpo"))
-    parser.add_argument("args", nargs=argparse.REMAINDER)
-    args = parser.parse_args(argv)
-    if args.method == "sft":
-        from foundry_v2.train.sft import main as sft_main
+@_TRAIN_APP.command("sft", context_settings=FORWARD_CTX, help="Train verified assistant-only SFT.")
+def _train_sft_fwd(ctx: typer.Context) -> int:
+    from foundry_v2.train.sft import main as sft_main
 
-        return sft_main(args.args)
-    if args.method == "dpo":
-        from foundry_v2.train.dpo import main as dpo_main
+    return sft_main(ctx.args)
 
-        return dpo_main(args.args)
+
+@_TRAIN_APP.command("dpo", context_settings=FORWARD_CTX, help="Train contrastive DPO.")
+def _train_dpo_fwd(ctx: typer.Context) -> int:
+    from foundry_v2.train.dpo import main as dpo_main
+
+    return dpo_main(ctx.args)
+
+
+@_TRAIN_APP.command("grpo", context_settings=FORWARD_CTX, help="Train on-policy Dr.GRPO / RLVR.")
+def _train_grpo_fwd(ctx: typer.Context) -> int:
     from foundry_v2.train.grpo import main as grpo_main
 
-    return grpo_main(args.args)
+    return grpo_main(ctx.args)
 
 
-def _eval(argv: Sequence[str]) -> int:
-    parser = argparse.ArgumentParser(prog="foundry eval", description="Evaluation RunBundle producers.")
-    parser.add_argument("target", choices=("clinic", "local"))
-    parser.add_argument("args", nargs=argparse.REMAINDER)
-    args = parser.parse_args(argv)
-    from foundry_v2.train.rollout import main_eval_clinic, main_eval_local
+@_EVAL_APP.command("clinic", context_settings=FORWARD_CTX, help="Evaluate OpenAI/vLLM endpoint on frozen clinic_ops.")
+def _eval_clinic_fwd(ctx: typer.Context) -> int:
+    from foundry_v2.train.rollout import main_eval_clinic
 
-    return main_eval_clinic(args.args) if args.target == "clinic" else main_eval_local(args.args)
+    return main_eval_clinic(ctx.args)
 
 
-def _spec_audit(argv: Sequence[str]) -> int:
-    from foundry_v2.rsi.spec_audit import audit_spec_bundle, sample_niche_brief, slice_dirty_corpus
+@_EVAL_APP.command("local", context_settings=FORWARD_CTX, help="Evaluate local Qwen (+ adapter) on clinic_ops or TaskDataset.")
+def _eval_local_fwd(ctx: typer.Context) -> int:
+    from foundry_v2.train.rollout import main_eval_local
 
-    parser = argparse.ArgumentParser(prog="foundry spec-audit", description="Deterministic spec/taskset audit & slicing.")
-    sub = parser.add_subparsers(dest="subcommand", required=True)
-    chk = sub.add_parser("check", help="Run 4-gate deterministic audit over an EnvPackage (+ optional TaskDataset).")
-    chk.add_argument("--bundle", type=Path, required=True)
-    chk.add_argument("--taskset", type=Path)
-    chk.add_argument("--archive", type=Path)
-    chk.add_argument("--record", action="store_true")
-    chk.add_argument("--min-novelty", type=float, default=0.25)
-    chk.add_argument("--require-taskset", action="store_true")
-    slc = sub.add_parser("slice", help="Entry A: operational policy entropy + 1-2 hop cross-doc citation slice.")
-    slc.add_argument("--input", type=Path, action="append", required=True)
-    slc.add_argument("--max-docs", type=int, default=4)
-    slc.add_argument("--max-hops", type=int, default=2)
-    slc.add_argument("--min-score", type=float, default=1.0)
-    nch = sub.add_parser("niche", help="Entry C: orthogonal domain-agnostic niche brief from flat archive.jsonl.")
-    nch.add_argument("--archive", type=Path)
-    nch.add_argument("--seed", type=int, default=0)
-    nch.add_argument("--exclude-domain", action="append", default=[])
-    nch.add_argument("--friction-count", type=int, default=3)
-    args = parser.parse_args(argv)
+    return main_eval_local(ctx.args)
+
+
+@_SPEC_AUDIT_APP.command("check", help="Run 4-gate deterministic audit over an EnvPackage (+ optional TaskDataset).")
+def _spec_audit_check(
+    bundle: Annotated[Path, typer.Option("--bundle")],
+    taskset: Annotated[Path | None, typer.Option("--taskset")] = None,
+    archive: Annotated[Path | None, typer.Option("--archive")] = None,
+    record: Annotated[bool, typer.Option("--record")] = False,
+    min_novelty: Annotated[float, typer.Option("--min-novelty")] = 0.25,
+    require_taskset: Annotated[bool, typer.Option("--require-taskset")] = False,
+) -> int:
+    from foundry_v2.rsi.spec_audit import audit_spec_bundle
+
     try:
-        if args.subcommand == "check":
-            res = audit_spec_bundle(
-                args.bundle, taskset_dir=args.taskset, archive_path=args.archive,
-                record=args.record, min_novelty=args.min_novelty, require_taskset=args.require_taskset,
-            )
-        elif args.subcommand == "slice":
-            res = slice_dirty_corpus(args.input, max_docs=args.max_docs, max_hops=args.max_hops, min_score=args.min_score)
-        else:
-            res = sample_niche_brief(
-                archive_path=args.archive, rng_seed=args.seed, exclude_domains=args.exclude_domain, friction_count=args.friction_count,
-            )
+        res = audit_spec_bundle(
+            bundle, taskset_dir=taskset, archive_path=archive,
+            record=record, min_novelty=min_novelty, require_taskset=require_taskset,
+        )
     except (OSError, ValueError) as exc:
-        parser.exit(1, f"foundry spec-audit {args.subcommand}: {exc}\n")
+        cli_error(f"foundry spec-audit check: {exc}", code=1)
     print(json.dumps(res, indent=2, sort_keys=True))
-    return 0 if (args.subcommand != "check" or res["passed"]) else 1
+    return 0 if res["passed"] else 1
+
+
+@_SPEC_AUDIT_APP.command("slice", help="Entry A: operational policy entropy + 1-2 hop cross-doc citation slice.")
+def _spec_audit_slice(
+    input_paths: Annotated[list[Path], typer.Option("--input")],
+    max_docs: Annotated[int, typer.Option("--max-docs")] = 4,
+    max_hops: Annotated[int, typer.Option("--max-hops")] = 2,
+    min_score: Annotated[float, typer.Option("--min-score")] = 1.0,
+) -> int:
+    from foundry_v2.rsi.spec_audit import slice_dirty_corpus
+
+    try:
+        res = slice_dirty_corpus(input_paths, max_docs=max_docs, max_hops=max_hops, min_score=min_score)
+    except (OSError, ValueError) as exc:
+        cli_error(f"foundry spec-audit slice: {exc}", code=1)
+    print(json.dumps(res, indent=2, sort_keys=True))
+    return 0
+
+
+@_SPEC_AUDIT_APP.command("niche", help="Entry C: orthogonal domain-agnostic niche brief from flat archive.jsonl.")
+def _spec_audit_niche(
+    archive: Annotated[Path | None, typer.Option("--archive")] = None,
+    seed: Annotated[int, typer.Option("--seed")] = 0,
+    exclude_domain: Annotated[list[str] | None, typer.Option("--exclude-domain")] = None,
+    friction_count: Annotated[int, typer.Option("--friction-count")] = 3,
+) -> int:
+    from foundry_v2.rsi.spec_audit import sample_niche_brief
+
+    try:
+        res = sample_niche_brief(
+            archive_path=archive, rng_seed=seed, exclude_domains=list(exclude_domain or ()), friction_count=friction_count,
+        )
+    except (OSError, ValueError) as exc:
+        cli_error(f"foundry spec-audit niche: {exc}", code=1)
+    print(json.dumps(res, indent=2, sort_keys=True))
+    return 0
 
 
 def _copy_tree_no_symlinks(src: Path, dst: Path) -> None:
@@ -385,30 +403,32 @@ def seal_ood_benchmark(
     }
 
 
-def _seal_ood(argv: Sequence[str]) -> int:
-    parser = argparse.ArgumentParser(prog="foundry seal-ood", description="Seal an EnvPackage + TaskDataset as sealed_ood.")
-    for flag in ("bundle", "taskset", "out-bundle", "out-taskset"):
-        parser.add_argument(f"--{flag}", type=Path, required=True)
-    args = parser.parse_args(argv)
+@_APP.command("seal-ood", help="Seal an EnvPackage + TaskDataset as sealed_ood.")
+def _seal_ood(
+    bundle: Annotated[Path, typer.Option("--bundle")],
+    taskset: Annotated[Path, typer.Option("--taskset")],
+    out_bundle: Annotated[Path, typer.Option("--out-bundle")],
+    out_taskset: Annotated[Path, typer.Option("--out-taskset")],
+) -> int:
     try:
-        res = seal_ood_benchmark(args.bundle, args.taskset, args.out_bundle, args.out_taskset)
+        res = seal_ood_benchmark(bundle, taskset, out_bundle, out_taskset)
     except (OSError, ValueError) as exc:
-        parser.exit(1, f"foundry seal-ood: {exc}\n")
+        cli_error(f"foundry seal-ood: {exc}", code=1)
     print(json.dumps(res, indent=2, sort_keys=True))
     return 0
 
 
-def _verify_freeze(argv: Sequence[str]) -> int:
+@_APP.command("verify-freeze", help="Verify the frozen clinic_ops benchmark.")
+def _verify_freeze() -> int:
     from foundry_v2.env_gen.clinic_adapter import default_clinic_bench_dir, verify_clinic_freeze
+    from foundry_v2.run_bundle import sha256_file
 
-    parser = argparse.ArgumentParser(prog="foundry verify-freeze", description="Verify the frozen clinic_ops benchmark.")
-    parser.parse_args(argv)
     bench_dir = default_clinic_bench_dir()
     try:
         manifest = verify_clinic_freeze(bench_dir)
-        digest = hashlib.sha256((bench_dir / "FREEZE.json").read_bytes()).hexdigest()
+        digest = sha256_file(bench_dir / "FREEZE.json")
     except (OSError, ValueError) as exc:
-        parser.exit(1, f"{parser.prog}: {exc}\n")
+        cli_error(f"foundry verify-freeze: {exc}", code=1)
     print(json.dumps({"status": "ok", "manifest_sha256": digest, "task_count": manifest["task_count"]}))
     return 0
 

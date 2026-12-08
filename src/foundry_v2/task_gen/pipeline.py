@@ -14,7 +14,7 @@ from shutil import copyfile
 from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, Any, cast
 
-from foundry_v2.env_gen.loader import LoadedEnvironment, file_sha256
+from foundry_v2.env_gen.loader import LoadedEnvironment
 from foundry_v2.env_gen.mechanism_graph import build_static_mechanism_graph, verify_static_rename_invariance
 from foundry_v2.episodes import episode_to_messages
 from foundry_v2.run_bundle import (
@@ -22,6 +22,7 @@ from foundry_v2.run_bundle import (
     RunMeta,
     RunSplit,
     load_run_bundle,
+    sha256_file,
     write_run_bundle,
 )
 from foundry_v2.task_spec import contracts
@@ -64,7 +65,7 @@ def verify_snapshot(out: Path, key: str | None = None) -> JSONObject:
     manifest = json.loads((sampler_dir / "resume_manifest.json").read_text(encoding="utf-8"))
     files = SAMPLER_FILES + (LIVE_SAMPLER_FILES if manifest.get("live") else ())
     if (manifest.get("schema_version") != SAMPLER_RESUME_SCHEMA or (key is not None and manifest.get("request_sha256") != key)
-            or manifest.get("sha256") != {n: file_sha256(sampler_dir / n) for n in files}
+            or manifest.get("sha256") != {n: sha256_file(sampler_dir / n) for n in files}
             or manifest.get("taskset_digest") != load_task_dataset(out).digest
             or (manifest.get("live") and manifest.get("teacher_run_digest") != load_run_bundle(out / "teacher_run").digest)):
         raise ValueError("resume snapshot metadata or SHA-256 mismatch")
@@ -164,7 +165,7 @@ def _publish_snapshot(
         files = SAMPLER_FILES + (LIVE_SAMPLER_FILES if live else ())
         _json(sampler / "resume_manifest.json", {
             "schema_version": SAMPLER_RESUME_SCHEMA, "live": live, "request_sha256": key,
-            "taskset_digest": ds.digest, "sha256": {name: file_sha256(sampler / name) for name in files},
+            "taskset_digest": ds.digest, "sha256": {name: sha256_file(sampler / name) for name in files},
             **({"teacher_run_digest": teacher_run_digest} if teacher_run_digest is not None else {}),
             **({"source_stream_sha256": stream_sha} if not built_in else {}),
         })
@@ -298,7 +299,7 @@ def run_pipeline(loaded: LoadedEnvironment, out: Path, request: SynthesisRequest
         stream, sorted((fid, [(asdict(a[0]), contracts.artifact_payload(a[1]), contracts.artifact_payload(a[2])) for a in b])
                        for fid, b in admitted.items()), budget.total, dict(budget.by_phase), dict(rejected)])))
     if snapshot is not None:
-        if (contracts.sha256("".join(contracts.encode_artifact(f) + "\n" for f in candidates).encode()) != file_sha256(out / "sampler" / SAMPLER_FILES[0])
+        if (contracts.sha256("".join(contracts.encode_artifact(f) + "\n" for f in candidates).encode()) != sha256_file(out / "sampler" / SAMPLER_FILES[0])
                 or json.loads((out / "sampler" / "resume_manifest.json").read_text(encoding="utf-8")).get("source_stream_sha256") != stream_sha):
             raise ValueError("resume snapshot candidate mismatch")
         return snapshot

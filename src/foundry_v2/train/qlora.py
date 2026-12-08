@@ -15,6 +15,7 @@ from foundry_v2.rsi.checkpoint import CheckpointMeta, write_checkpoint_toml
 from foundry_v2.rsi.dataset import encode_chat
 from foundry_v2.rsi.diagnose import SEALED_OOD_DOMAINS, Row
 from foundry_v2.rsi.publish import verify_derived_dataset
+from foundry_v2.run_bundle import read_jsonl
 
 MAX_VRAM_MB = 12000.0
 SPECIAL_TOOL_TOKENS = ("<tool_call>", "</tool_call>")
@@ -48,6 +49,31 @@ def assert_vram_budget(allocated_mb: float, reserved_mb: float, *, limit_mb: flo
             f"VRAM budget exceeded (limit {limit_mb:.1f} MB): "
             f"allocated={allocated_mb:.1f} MB, reserved={reserved_mb:.1f} MB"
         )
+
+
+def to_cuda_tensors(torch: Any, ids: list[int], lbl: list[int]) -> tuple[Any, Any, Any]:
+    """Build single-example LongTensor batch `(input_ids, attention_mask, labels)` on `cuda:0`."""
+    return (
+        torch.tensor([ids], dtype=torch.long, device="cuda:0"),
+        torch.ones((1, len(ids)), dtype=torch.long, device="cuda:0"),
+        torch.tensor([lbl], dtype=torch.long, device="cuda:0"),
+    )
+
+
+def cuda_peak_vram_mb(torch: Any) -> tuple[float | None, float | None, str | None]:
+    """Synchronize CUDA and return `(peak_allocated_mb, peak_reserved_mb, gpu_name)`."""
+    if hasattr(torch.cuda, "synchronize"):
+        torch.cuda.synchronize()
+    alloc_mb = (
+        round(torch.cuda.max_memory_allocated() / 1_000_000, 1)
+        if hasattr(torch.cuda, "max_memory_allocated") else None
+    )
+    res_mb = (
+        round(torch.cuda.max_memory_reserved() / 1_000_000, 1)
+        if hasattr(torch.cuda, "max_memory_reserved") else None
+    )
+    gpu_name = torch.cuda.get_device_name(0) if hasattr(torch.cuda, "get_device_name") else None
+    return alloc_mb, res_mb, gpu_name
 
 
 def load_tokenizer(model_id: str, local_files_only: bool = False) -> Any:
@@ -278,10 +304,7 @@ def iter_train_rows(source: Path, max_seq_len: int, *, expected_format: TrainFor
         raise ValueError("max_seq_len must be between 1 and 8192")
     jsonl_path = resolve_train_jsonl(source, expected_format=expected_format)
     rows: list[Row] = []
-    for line_no, line in enumerate(jsonl_path.read_text(encoding="utf-8").splitlines(), 1):
-        if not line.strip():
-            continue
-        row = json.loads(line)
+    for line_no, row in enumerate(read_jsonl(jsonl_path), 1):
         if row.get("domain_id") in SEALED_OOD_DOMAINS:
             raise ValueError(f"{jsonl_path}:{line_no}: sealed OOD domain {row.get('domain_id')!r}")
         if row.get("split") != "train":

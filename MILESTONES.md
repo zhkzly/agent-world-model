@@ -10,8 +10,8 @@
 
 ## Active Roadmap
 
-### M8a — Pre-Scale RL/DPO Bugfix Gate (7 M5 Root-Cause Fixes) & 3060 Small-Scale Ablation *(Queued)*
-- Fix `grpo.py` (bucket starvation, `over_ref` denominator, warmup step-0 `lr=0`, Round-0 dev baseline), `dpo.py`/`rsi/dpo.py`/`publish.py` (`--length-norm`, bucket/polarity caps, dev selection), and `scorecard.py` cross-stage `max_steps` false warning; verify on 2–3 domains on 3060.
+### M8a — Pre-Scale RL/DPO Bugfix Gate (7 M5 Root-Cause Fixes), `trl`/`transformers` Adoption & 3060 Ablation *(Queued)*
+- Probe `desktop` (3060) `trl`/`transformers` versions for Package 3 training-loop de-handrolling while fixing `grpo.py`, `dpo.py`/`rsi/dpo.py`/`publish.py`, and `scorecard.py`; verify on 2–3 domains on 3060.
 
 ### M8b — Multi-Domain 3060 Full Training Loop (`--live` Teacher SFT + RL + Dual OOD Scorecard) *(Queued)*
 - Scale to 6–8 non-isomorphic domains (250–400 tasks), `--live` Teacher SFT -> fixed DPO/GRPO + `verl` export, evaluated on frozen `clinic_ops` (`>= 65%`, `RL > SFT`) + M7 frozen OOD domain with `regrade diff=0`.
@@ -27,6 +27,7 @@
 | 2026-12-07 | CPU-only Pull-Mode `EpisodeSession` & thin zero-dep `verl` interop while 5090 is offline | None (`NO-06` honored) | Inserted as `M4`; GPU pilot renumbered to `M5` | Done |
 | 2026-12-07 | Adopt `mainline-workflow` in `foundry-v2-clean` (`AGENTS.md`, `CLAUDE.md`, folded `MILESTONES.md`) | None | Bound existing `CHARTER.md` + `MILESTONES.md` in place | Done |
 | 2026-12-07 | After M5 completes, evaluate localhost OpenAI-compatible `gpt-6.2-sol` on frozen `clinic_ops` as a reference ceiling arm in the unified `Scorecard` | None (eval-only reference ceiling; `C-02`/`C-08` honored) | Completed: 40/40 (100.00% Pass@1, regrade diff=0) merged into 5-arm Scorecard | Done |
+| 2026-12-08 | Full-repo de-handrolling & deduplication before GPU experiments (approved by user) | None (`C-02`/`C-03`/`C-04`/`C-10` intact) | Inserted as `M7.5` (Packages 1, 2, 4); Package 3 (`trl`/`transformers`) folded into `M8a` | Done |
 
 ---
 
@@ -55,6 +56,9 @@
 
 ### M7 — `foundry spec-audit` (`rsi/`), Entry A/C, Generic `sealed_ood` & M6 Follow-Ups *(done)*
 - `[x]` Added offline 0-LLM/0-GPU 4-gate `spec-audit` (`spec_audit.py`), flat `archive.jsonl`, Entry A (`slice`) & Entry C (`niche`), `foundry seal-ood` + generic fail-closed `sealed_ood`/`sealed_ood_eval` `C-08` isolation across `run_bundle`/`task_spec`/`rsi`/`train`, and M6 follow-ups (`discovery.py`, `loader.py`, `compiler.py`, `explore.py`, `boundaries.py`, `audit.py`); real rough probes `p1`/`p2` lifted to `3/3` write tools (`13`/`17` tasks, `1`/`3` boundary twins, `coverage 0.9145`/`0.8482`), `spec-audit` 4/4 PASS (`p2` novelty `0.789`), `seal-ood` + `regrade diff=0`, `452 passed, 4 skipped`, all 9 AST layers `<= 75%` caps, `C-02` `clinic_ops` untouched (`Plan Audit Verdict: PASS` 2026-12-08 Round-3; `Delivery Audit Verdict: PASS` 2026-12-08 Round-2).
+
+### M7.5 — Full-Repo De-Handrolling, Deduplication & Typed CLI (`pydantic` + `tomli-w` + `typer`) *(CPU-only, done)*
+- `[x]` Replaced hand-rolled dataclass wire codecs/TOML renderers across `types`/`run_bundle`/`spec_pack`/`proxy`/`snapshot`/`task_spec`/`env_gen/loader`/`rsi/{checkpoint,diagnose}` with `@with_config(WIRE_CONFIG)` + `validate_wire` + `dump_toml` (`pydantic==2.13.4`, `tomli-w==1.2.0`), completed 5 clean-break deduplications (`sha256_file`/`reject_symlink`/`parse_sha256_manifest`/`{read,write}_jsonl`, `episode_rates`, `complete_chat_json`, `to_cuda_tensors`/`cuda_peak_vram_mb`), and migrated all 10 `argparse` CLI modules to `typer==0.27.2` via `rsi/cli_util.py`; `production` AST `11180->11020` (`entrypoints 325->242`, `train 1335->1261`, `trust_core 2990`, all 9 layers `<= 75%` caps), `ruff`/`mypy` 69 files clean, `456 passed, 4 skipped`, `C-02` `clinic_ops` untouched (`Plan Audit Verdict: PASS` 2026-12-08 Round-4; `Delivery Audit Verdict: PASS` 2026-12-08).
 
 ---
 

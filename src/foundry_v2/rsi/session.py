@@ -10,7 +10,7 @@ from tempfile import TemporaryDirectory
 from typing import Literal, cast
 
 from foundry_v2 import snapshot
-from foundry_v2.env_gen.loader import LoadedEnvironment, episode_workspace, file_sha256, load_env_package
+from foundry_v2.env_gen.loader import LoadedEnvironment, episode_workspace, load_env_package
 from foundry_v2.episodes import DefectOwner, EpisodeRecord, FailureCode, RewardDisposition
 from foundry_v2.rsi.diagnose import SEALED_OOD_DOMAINS
 from foundry_v2.run_bundle import (
@@ -23,6 +23,7 @@ from foundry_v2.run_bundle import (
     TasksetKind,
     TrialSplit,
     reject_symlink,
+    sha256_file,
 )
 from foundry_v2.runner import DriverCall, EpisodeSession, SessionReset, StepResult
 from foundry_v2.task_spec.blueprint import TaskBlueprint, compile_blueprint
@@ -239,7 +240,7 @@ class TaskSessionPool:
                 with self._lock:
                     self._writer.append_episode(
                         rec, split=state.entry.split, env_digest=state.entry.loaded.verify_bundle(),
-                        seed_digest=file_sha256(state.eff_seed), workspace_digest=state.eff_ws_digest,
+                        seed_digest=sha256_file(state.eff_seed), workspace_digest=state.eff_ws_digest,
                     )
         pub_axes = cast(JSONObject | None, rec.to_public_view()["axes"])
         codes = rec.axes.failure_codes if rec.axes is not None else ()
@@ -378,7 +379,7 @@ def open_task_session_pool(
         loaded = mounted[dom]
         ref = dataset.meta.environments[dom]
         ws_digest = snapshot.workspace_digest(loaded.seed_workspace) if loaded.seed_workspace is not None else None
-        if loaded.verify_bundle() != ref.env_digest or file_sha256(loaded.seed_db) != ref.seed_digest or ws_digest != ref.workspace_digest:
+        if loaded.verify_bundle() != ref.env_digest or sha256_file(loaded.seed_db) != ref.seed_digest or ws_digest != ref.workspace_digest:
             raise ValueError(f"{dom}: mounted EnvPackage digests disagree with TaskDataset")
         run_envs[dom] = RunEnvironment(ref.env_digest, ref.seed_digest, loaded.policy_role, ref.workspace_digest)
 
@@ -440,7 +441,7 @@ def open_clinic_session_pool(
         digest = clinic_taskset_digest(target)
         writer: RunBundleWriter | None = None
         if out_run_dir is not None:
-            env_ref = RunEnvironment(loaded.verify_bundle(), file_sha256(loaded.seed_db), "sealed_ood_eval", None)
+            env_ref = RunEnvironment(loaded.verify_bundle(), sha256_file(loaded.seed_db), "sealed_ood_eval", None)
             meta = RunMeta(
                 run_kind, model_id, driver_id, max_turns, "sealed_ood", "clinic_ops_frozen", digest,
                 {loaded.spec_pack.domain_id: env_ref},

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import argparse
 import ast
 import json
 import math
@@ -13,13 +12,17 @@ from dataclasses import asdict, replace
 from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Any, cast, get_args
+from types import SimpleNamespace
+from typing import Annotated, Any, cast, get_args
+
+import typer
 
 from foundry_v2 import snapshot
 from foundry_v2.env_gen.backend import CodeGenResponse, FakeBackend, OpenAIJSONBackend
-from foundry_v2.env_gen.loader import file_sha256, load_env_package, parse_env_toml
+from foundry_v2.env_gen.loader import load_env_package, parse_env_toml
 from foundry_v2.episodes import TurnCall
 from foundry_v2.openai_driver import OpenAIChatDriver
+from foundry_v2.rsi.cli_util import cli_error, run_cli
 from foundry_v2.rsi.compile_req import compile_matched_requests
 from foundry_v2.rsi.dataset import GRAD_ACCUM, MICRO_BATCH, QWEN_MODEL, SFTGroup, prepare_sft, write_sft
 from foundry_v2.rsi.diagnose import Row, check_domains, diagnose_episodes, parse_prescription
@@ -32,6 +35,7 @@ from foundry_v2.run_bundle import (
     RunMeta,
     load_run_bundle,
     merge_run_bundles,
+    sha256_file,
 )
 from foundry_v2.runner import DriverDecision, PolicyDriver, ScriptedDriver
 from foundry_v2.spec_pack import load_spec_pack
@@ -84,7 +88,7 @@ def tape_backend(responses: Iterable[Row]) -> FakeBackend:
 def evaluate_dev(
     dev_dataset: LoadedTaskDataset,
     bundles: Mapping[str, str],
-    args: argparse.Namespace,
+    args: Any,
     fixture: Row,
 ) -> LoadedRunBundle:
     loaded = {}
@@ -122,14 +126,14 @@ def evaluate_dev(
             ws = effective_workspace_path(seed, bundle)
             writer.append_episode(
                 episode, split="dev_holdout", env_digest=bundle.verify_bundle(),
-                seed_digest=file_sha256(seed), workspace_digest=snapshot.workspace_digest(ws) if ws else None,
+                seed_digest=sha256_file(seed), workspace_digest=snapshot.workspace_digest(ws) if ws else None,
             )
     return writer.seal()
 
 
 def generate(
     request: SynthesisRequest,
-    args: argparse.Namespace,
+    args: Any,
     fixture: Row,
     *,
     weights: Mapping[str, float] | None = None,
@@ -229,7 +233,7 @@ def verify_disjoint(
         raise ValueError(f"{label}: entity or scenario-family overlap")
 
 
-def _load_rsi_inputs(args: argparse.Namespace) -> tuple[dict[str, str], LoadedTaskDataset, LoadedTaskDataset | None, LoadedRunBundle | None]:
+def _load_rsi_inputs(args: Any) -> tuple[dict[str, str], LoadedTaskDataset, LoadedTaskDataset | None, LoadedRunBundle | None]:
     paths = [path.resolve() for path in args.bundle]
     check_domains(names := {path.name for path in [*args.bundle, *paths]}, names)
     for path in paths:
@@ -256,18 +260,18 @@ def _load_rsi_inputs(args: argparse.Namespace) -> tuple[dict[str, str], LoadedTa
     return domains, dev_ds, replay_ds, replay_run
 
 
-def _record_inputs(args: argparse.Namespace, dev_ds: LoadedTaskDataset, dev_run: LoadedRunBundle,
+def _record_inputs(args: Any, dev_ds: LoadedTaskDataset, dev_run: LoadedRunBundle,
                    replay_ds: LoadedTaskDataset | None, replay_run: LoadedRunBundle | None) -> dict[str, dict[str, str]]:
     pairs = (("dev_tasks", args.dev_tasks, dev_ds.digest), ("dev_episodes", args.dev_episodes, dev_run.digest if dev_run else ""),
              ("train_replay_tasks", args.train_replay_tasks, replay_ds.digest if replay_ds else ""),
              ("train_replay_episodes", args.train_replay_episodes, replay_run.digest if replay_run else ""))
     inputs = {k: {"path": str(p.resolve()), "sha256": sha} for k, p, sha in pairs if p is not None}
     if args.offline_fixture is not None:
-        inputs["offline_fixture"] = {"path": str(args.offline_fixture.resolve()), "sha256": file_sha256(args.offline_fixture)}
+        inputs["offline_fixture"] = {"path": str(args.offline_fixture.resolve()), "sha256": sha256_file(args.offline_fixture)}
     return inputs
 
 
-def run_rsi_cycle(args: argparse.Namespace, *, token_counter: Any = None) -> Row:
+def run_rsi_cycle(args: Any, *, token_counter: Any = None) -> Row:
     domains, dev_ds, replay_ds, replay_run = _load_rsi_inputs(args)
     allowed = tuple(domains)
     dev_bps = [bp for bp in dev_ds.blueprints if bp.split == "dev_holdout"]
@@ -338,39 +342,63 @@ def run_rsi_cycle(args: argparse.Namespace, *, token_counter: Any = None) -> Row
     return manifest
 
 
+def _cli_rsi(
+    ctx: typer.Context,
+    bundle: Annotated[list[Path], typer.Option("--bundle")],
+    dev_tasks: Annotated[Path, typer.Option("--dev-tasks", help="Canonical TaskDataset directory")],
+    out: Annotated[Path, typer.Option("--out")],
+    dev_episodes: Annotated[Path | None, typer.Option("--dev-episodes", help="Canonical RunBundle directory")] = None,
+    student_model: Annotated[str | None, typer.Option("--student-model")] = None,
+    prescribe: Annotated[str | None, typer.Option("--prescribe")] = None,
+    target_policy: Annotated[list[str] | None, typer.Option("--target-policy")] = None,
+    target_write_tool: Annotated[list[str] | None, typer.Option("--target-write-tool")] = None,
+    seed_override: Annotated[list[str] | None, typer.Option("--seed-override")] = None,
+    train_replay_tasks: Annotated[Path | None, typer.Option("--train-replay-tasks")] = None,
+    train_replay_episodes: Annotated[Path | None, typer.Option("--train-replay-episodes")] = None,
+    offline_fixture: Annotated[Path | None, typer.Option("--offline-fixture")] = None,
+    quota: Annotated[int, typer.Option("--quota")] = 60,
+    rng_seed: Annotated[int, typer.Option("--rng-seed")] = 0,
+    max_llm_tokens: Annotated[int, typer.Option("--max-llm-tokens")] = 1_000_000,
+    max_candidates: Annotated[int, typer.Option("--max-candidates")] = 120,
+    base_checkpoint: Annotated[str, typer.Option("--base-checkpoint")] = QWEN_MODEL,
+    train_seed: Annotated[list[int] | None, typer.Option("--train-seed")] = None,
+    model: Annotated[str, typer.Option("--model")] = DEFAULT_MODEL,
+    auditor_model: Annotated[str | None, typer.Option("--auditor-model")] = None,
+    teacher_model: Annotated[str | None, typer.Option("--teacher-model")] = None,
+    teacher_base_url: Annotated[str | None, typer.Option("--teacher-base-url")] = None,
+    tokenizer: Annotated[str | None, typer.Option("--tokenizer")] = None,
+    base_url: Annotated[str | None, typer.Option("--base-url")] = None,
+    dry_run_offline: Annotated[bool, typer.Option("--dry-run-offline")] = False,
+) -> int:
+    if bool(dev_episodes) == bool(student_model):
+        cli_error("supply exactly one of --dev-episodes or --student-model", code=2)
+    if bool(train_replay_tasks) != bool(train_replay_episodes) or dry_run_offline != bool(offline_fixture):
+        cli_error("supply replay pair together and --dry-run-offline with --offline-fixture", code=2)
+    if quota < 1 or min(max_candidates, max_llm_tokens) < 0 or (not dry_run_offline and not os.getenv("OPENAI_API_KEY")):
+        cli_error("invalid quota/synthesis limits or missing OPENAI_API_KEY for live synthesis", code=2)
+    loader = ctx.obj
+    if (tokenizer or not dry_run_offline) and loader is None:
+        raise ValueError("HF tokenizer requested without token_counter_loader (invoke via `foundry` CLI)")
+    ns = SimpleNamespace(
+        bundle=bundle, dev_tasks=dev_tasks, dev_episodes=dev_episodes, student_model=student_model,
+        prescribe=prescribe, target_policy=list(target_policy or ()), target_write_tool=list(target_write_tool or ()),
+        seed_override=list(seed_override or ()), train_replay_tasks=train_replay_tasks,
+        train_replay_episodes=train_replay_episodes, out=out, offline_fixture=offline_fixture,
+        quota=quota, rng_seed=rng_seed, max_llm_tokens=max_llm_tokens, max_candidates=max_candidates,
+        base_checkpoint=base_checkpoint, train_seed=train_seed, model=model, auditor_model=auditor_model,
+        teacher_model=teacher_model, teacher_base_url=teacher_base_url, tokenizer=tokenizer,
+        base_url=os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1") if base_url is None else base_url,
+        dry_run_offline=dry_run_offline,
+    )
+    token_counter = loader(tokenizer or QWEN_MODEL, dry_run_offline) if (tokenizer or not dry_run_offline) and loader else None
+    result = run_rsi_cycle(ns, token_counter=token_counter)
+    print(json.dumps({"manifest": str(out / "rsi_manifest.json"), "budget_match": result["budget_match"]}))
+    return 0 if all(arm["count"] for arm in result["sft"].values()) else 1
+
+
 def main(
     argv: Sequence[str] | None = None,
     *,
     token_counter_loader: Callable[[str, bool], Any] | None = None,
 ) -> int:
-    parser = argparse.ArgumentParser(prog="foundry rsi", description=__doc__)
-    parser.add_argument("--bundle", type=Path, action="append", required=True)
-    parser.add_argument("--dev-tasks", type=Path, required=True, help="Canonical TaskDataset directory")
-    dev = parser.add_mutually_exclusive_group(required=True)
-    dev.add_argument("--dev-episodes", type=Path, help="Canonical RunBundle directory")
-    dev.add_argument("--student-model")
-    parser.add_argument("--prescribe")
-    for flag in ("target-policy", "target-write-tool", "seed-override"):
-        parser.add_argument(f"--{flag}", action="append", default=[])
-    for flag in ("train-replay-tasks", "train-replay-episodes", "out", "offline-fixture"):
-        parser.add_argument(f"--{flag}", type=Path, required=(flag == "out"))
-    for flag, dflt in (("quota", 60), ("rng-seed", 0), ("max-llm-tokens", 1_000_000), ("max-candidates", 120)):
-        parser.add_argument(f"--{flag}", type=int, default=dflt)
-    parser.add_argument("--base-checkpoint", default=QWEN_MODEL)
-    parser.add_argument("--train-seed", type=int, action="append")
-    parser.add_argument("--model", default=DEFAULT_MODEL)
-    for flag in ("auditor-model", "teacher-model", "teacher-base-url", "tokenizer"):
-        parser.add_argument(f"--{flag}")
-    parser.add_argument("--base-url", default=os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1"))
-    parser.add_argument("--dry-run-offline", action="store_true")
-    args = parser.parse_args(argv)
-    if bool(args.train_replay_tasks) != bool(args.train_replay_episodes) or args.dry_run_offline != bool(args.offline_fixture):
-        parser.error("supply replay pair together and --dry-run-offline with --offline-fixture")
-    if args.quota < 1 or min(args.max_candidates, args.max_llm_tokens) < 0 or (not args.dry_run_offline and not os.getenv("OPENAI_API_KEY")):
-        parser.error("invalid quota/synthesis limits or missing OPENAI_API_KEY for live synthesis")
-    if (args.tokenizer or not args.dry_run_offline) and token_counter_loader is None:
-        raise ValueError("HF tokenizer requested without token_counter_loader (invoke via `foundry` CLI)")
-    token_counter = token_counter_loader(args.tokenizer or QWEN_MODEL, args.dry_run_offline) if (args.tokenizer or not args.dry_run_offline) and token_counter_loader else None
-    result = run_rsi_cycle(args, token_counter=token_counter)
-    print(json.dumps({"manifest": str(args.out / "rsi_manifest.json"), "budget_match": result["budget_match"]}))
-    return 0 if all(arm["count"] for arm in result["sft"].values()) else 1
+    return run_cli(_cli_rsi, argv, prog="foundry rsi", obj=token_counter_loader, help_text=__doc__)

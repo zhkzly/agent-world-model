@@ -2,9 +2,9 @@
 
 from typing import Any
 
-from openai import OpenAI, omit
+from openai import OpenAI
 
-from foundry_v2.env_gen.backend import CodeGenResponse
+from foundry_v2.env_gen.backend import CodeGenResponse, complete_chat_json
 from foundry_v2.episodes import PolicySpec, TurnCall
 from foundry_v2.runner import DriverCall, DriverDecision, chat_tools
 from foundry_v2.types import JSONValue, ToolSpec, canonical_json_bytes
@@ -69,12 +69,12 @@ class OpenAIChatDriver:
 
     def complete_json(self, system: str, user: str, *, max_completion_tokens: int | None = None) -> CodeGenResponse:
         """Probe the same endpoint and model used for tool turns."""
-        result = self._client.chat.completions.create(
-            model=self.policy_spec.model_id, messages=[{"role": "system", "content": system}, {"role": "user", "content": user}],
-            response_format={"type": "json_object"}, max_tokens=max_completion_tokens if max_completion_tokens else omit,
+        return complete_chat_json(
+            self._client,
+            self.policy_spec.model_id,
+            system,
+            user,
+            as_json=True,
+            max_completion_tokens=max_completion_tokens or None,
+            disable_retries=False,
         )
-        prompt, completion = (result.usage.prompt_tokens, result.usage.completion_tokens) if result.usage else (None, None)
-        choice = next(iter(result.choices), None)
-        return CodeGenResponse((choice.message.content or "") if choice else "", prompt or 0, completion or 0,
-                               metered=prompt is not None and completion is not None,
-                               finish_reason=choice.finish_reason if choice else "empty_choices")

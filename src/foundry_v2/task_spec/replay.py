@@ -13,9 +13,10 @@ from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, Any, TypedDict
 
 from foundry_v2 import snapshot
-from foundry_v2.env_gen.loader import LoadedEnvironment, episode_workspace, file_sha256
+from foundry_v2.env_gen.loader import LoadedEnvironment, episode_workspace
 from foundry_v2.episodes import EpisodeRecord, TurnCall, restore_raw_text
 from foundry_v2.proxy import LedgerEntry
+from foundry_v2.run_bundle import sha256_file
 from foundry_v2.runner import DriverCall, DriverDecision, PolicyDriver, ScriptedDriver, run_episode
 from foundry_v2.snapshot import RowChange, WorkspaceChange
 from foundry_v2.task_spec.state import rows
@@ -67,7 +68,7 @@ def bundle_digest(loaded: LoadedEnvironment) -> str:
 
 def identity_matches(seed: Path, loaded: LoadedEnvironment, identity: tuple[str, str, str | None]) -> bool:
     bundle, db, workspace = identity
-    if bundle_digest(loaded) != bundle or file_sha256(seed) != db:
+    if bundle_digest(loaded) != bundle or sha256_file(seed) != db:
         return False
     ws = effective_workspace_path(seed, loaded)
     if workspace is None:

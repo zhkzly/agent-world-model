@@ -13,7 +13,6 @@ from typing import Any
 
 import pytest
 
-from foundry_v2.env_gen.loader import file_sha256
 from foundry_v2.episodes import EpisodeRecord, PolicySpec, VerificationAxes
 from foundry_v2.rsi import (
     ArmInput,
@@ -27,7 +26,14 @@ from foundry_v2.rsi import (
 )
 from foundry_v2.rsi import orchestrator as rsi_orchestrator
 from foundry_v2.rsi import publish as rsi_publish
-from foundry_v2.run_bundle import RunBundleWriter, RunEnvironment, RunMeta, trial_from_episode, write_run_bundle
+from foundry_v2.run_bundle import (
+    RunBundleWriter,
+    RunEnvironment,
+    RunMeta,
+    sha256_file,
+    trial_from_episode,
+    write_run_bundle,
+)
 from foundry_v2.task_spec import (
     OutputSpec,
     ProcessSpec,
@@ -202,7 +208,7 @@ def _make_fake_lm(model_type: str = "qwen2", **cfg_extras: Any) -> Any:
 def test_m3_ac1_single_taskset_runbundle_flows_to_all_5_consumers_and_scorecard(tmp_path: Path) -> None:
     loaded = library_bundle(tmp_path / "env")
     domain = loaded.spec_pack.domain_id
-    seed_sha = file_sha256(loaded.seed_db)
+    seed_sha = sha256_file(loaded.seed_db)
     env_sha = loaded.verify_bundle()
 
     # Build one mixed-split TaskDataset (train tasks + dev_holdout twin pair!)
@@ -796,7 +802,7 @@ def test_m3_derived_dataset_tamper_card_lies_and_eval_benchmark_never_reads_priv
 ) -> None:
     loaded = library_bundle(tmp_path / "env")
     domain = loaded.spec_pack.domain_id
-    seed_sha, env_sha = file_sha256(loaded.seed_db), loaded.verify_bundle()
+    seed_sha, env_sha = sha256_file(loaded.seed_db), loaded.verify_bundle()
     bps = [replace(bp, split="dev_holdout") for bp in library_tasks(loaded, library_plans()[3])]
     ts_dir = tmp_path / "ts"
     write_task_dataset(ts_dir, bps, environments={domain: env_ref_from_loaded(loaded)}, sampler_name="t")
@@ -816,10 +822,10 @@ def test_m3_derived_dataset_tamper_card_lies_and_eval_benchmark_never_reads_priv
         card = json.loads(card_p.read_text(encoding="utf-8"))
         mutator(card)
         card_p.write_text(json.dumps(card, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-        lines = [f"{file_sha256(card_p)}  dataset_card.json"]
+        lines = [f"{sha256_file(card_p)}  dataset_card.json"]
         for rel in sorted(card.get("files", {})):
             if (target / rel).is_file():
-                lines.append(f"{file_sha256(target / rel)}  {rel}")
+                lines.append(f"{sha256_file(target / rel)}  {rel}")
         (target / "MANIFEST.sha256").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
     # 1. Card omitting a split in `splits` while file remains in `files` fails closed!
@@ -833,7 +839,7 @@ def test_m3_derived_dataset_tamper_card_lies_and_eval_benchmark_never_reads_priv
     bad2 = tmp_path / "bad_lie"
     publish_dataset(bad2, purpose="eval_benchmark", taskset_dir=ts_dir)
     (bad2 / "splits" / "dev_holdout.jsonl").rename(bad2 / "splits" / "train.jsonl")
-    train_sha = file_sha256(bad2 / "splits" / "train.jsonl")
+    train_sha = sha256_file(bad2 / "splits" / "train.jsonl")
     _reseal_card(bad2, lambda c: c.update({
         "splits": ["train"], "trainable_splits": ["train"], "train_format": "sft",
         "files": {"splits/train.jsonl": train_sha}, "row_counts": {"train": 2},
@@ -848,7 +854,7 @@ def test_m3_derived_dataset_tamper_card_lies_and_eval_benchmark_never_reads_priv
     dev_file = bad3 / "splits" / "dev_holdout.jsonl"
     rows = [json.loads(ln) | {"domain_id": "clinic_ops"} for ln in dev_file.read_text().splitlines() if ln.strip()]
     dev_file.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
-    _reseal_card(bad3, lambda c: c.__setitem__("files", {"splits/dev_holdout.jsonl": file_sha256(dev_file)}))
+    _reseal_card(bad3, lambda c: c.__setitem__("files", {"splits/dev_holdout.jsonl": sha256_file(dev_file)}))
     with pytest.raises(ValueError, match="sealed OOD domain forbidden in dev_holdout"):
         verify_derived_dataset(bad3)
 
@@ -1077,7 +1083,7 @@ def test_m3_ac3_pure_cpu_continue_sft_freeze_and_grpo_two_round_checkpoints(
     from foundry_v2.run_bundle import load_run_bundle
 
     roll_run = load_run_bundle(grpo_out / "rollouts_run")
-    assert roll_run.meta.adapter_sha256 == file_sha256(grpo_start / "adapter_model.safetensors")
+    assert roll_run.meta.adapter_sha256 == sha256_file(grpo_start / "adapter_model.safetensors")
     best_meta = load_checkpoint_meta(grpo_out / "ckpt_best_dev")
     final_loaded = load_checkpoint_meta(grpo_out / "ckpt_final")
     assert best_meta.global_step == 2 and final_loaded.global_step == 4

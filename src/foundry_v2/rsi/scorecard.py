@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import argparse
 import json
 import re
 from collections import defaultdict
@@ -10,8 +9,12 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from statistics import fmean, stdev
+from typing import Annotated
+
+import typer
 
 from foundry_v2.rsi.checkpoint import CheckpointMeta, load_checkpoint_meta
+from foundry_v2.rsi.cli_util import cli_error, run_cli
 from foundry_v2.rsi.diagnose import TWIN_PAIRS, Row, TaskKey
 from foundry_v2.rsi.metrics import compare_arms
 from foundry_v2.run_bundle import RunMeta, load_run_bundle
@@ -107,9 +110,10 @@ def _twin_pair_stats(trials: Sequence[Row], families: Mapping[TaskKey, str] | No
     return (passed_pairs / scored_pairs, scored_pairs, passed_pairs) if scored_pairs else (None, 0, 0)
 
 
-def _overall_scores(trials: Sequence[Row], families: Mapping[TaskKey, str] | None) -> Row:
-    base = _bucket_scores(trials)
+def episode_rates(trials: Sequence[Row]) -> Row:
+    """Compute canonical outcome rates (pass@1, abstain, over-refusal, forbidden-write, and per-bucket pass@1)."""
     scored = [r for r in trials if r["disposition"] != "abstain" and r.get("reward_valid") is not False]
+    abstained = len(trials) - len(scored)
     non_ref = [r for r in scored if r.get("bucket") != "m2_must_refuse"]
     over_ref = (
         sum(1 for r in non_ref if r["reward"] == 0.0 and "unexpected_refusal" in (r.get("axes") or {}).get("failure_codes", ()))
@@ -123,11 +127,28 @@ def _overall_scores(trials: Sequence[Row], families: Mapping[TaskKey, str] | Non
             and bool({"forbidden_write_on_refusal", "forbidden_write_attempted"} & set((r.get("axes") or {}).get("failure_codes", ())))
         ) / len(ref_rows)
     ) if ref_rows else None
-    twin_rate, twin_scored, twin_passed = _twin_pair_stats(trials, families)
+    by_bucket: dict[str, float | None] = {}
+    for bucket in sorted({str(r["bucket"]) for r in scored if r.get("bucket") is not None}):
+        b_rows = [r for r in scored if r.get("bucket") == bucket]
+        by_bucket[bucket] = sum(1 for r in b_rows if r["reward"] == 1.0) / len(b_rows) if b_rows else None
     return {
-        **base,
+        "count": len(trials),
+        "scored": len(scored),
+        "abstain": abstained,
+        "abstain_rate": abstained / len(trials) if trials else None,
+        "pass_at_1": sum(1 for r in scored if r["reward"] == 1.0) / len(scored) if scored else None,
+        "tool_parse_errors": sum(int(r.get("tool_parse_errors", 0)) for r in trials),
         "over_refusal_rate": over_ref,
         "forbidden_write_rate": forbid_wr,
+        "by_bucket": by_bucket,
+    }
+
+
+def _overall_scores(trials: Sequence[Row], families: Mapping[TaskKey, str] | None) -> Row:
+    rates = {k: v for k, v in episode_rates(trials).items() if k != "by_bucket"}
+    twin_rate, twin_scored, twin_passed = _twin_pair_stats(trials, families)
+    return {
+        **rates,
         "twin_pair_pass_rate": twin_rate,
         "twin_pairs_scored": twin_scored,
         "twin_pairs_passed": twin_passed,
@@ -434,37 +455,44 @@ def _parse_compare_spec(spec: str) -> tuple[str, tuple[str, str]]:
     raise ValueError(f"invalid --compare spec {spec!r}; expected [DATASET:]ARM_A:ARM_B")
 
 
-def main(argv: Sequence[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="foundry scorecard", description=__doc__)
-    for flag, kw in (("--arm", {"action": "append", "required": True}), ("--ckpt", {"action": "append", "default": []}),
-                     ("--compare", {"action": "append", "default": []}), ("--group", {"action": "append", "default": []}),
-                     ("--taskset", {"action": "append", "default": []}), ("--rsi-manifest", {"type": Path}),
-                     ("--allow-pending", {"action": "store_true"}), ("--json-out", {"type": Path}), ("--md-out", {"type": Path})):
-        parser.add_argument(flag, **kw)
-    args = parser.parse_args(argv)
-    if args.json_out and args.md_out and args.json_out.resolve() == args.md_out.resolve():
-        parser.error("--json-out and --md-out require different paths")
+def _cli_scorecard(
+    arm: Annotated[list[str], typer.Option("--arm")],
+    ckpt: Annotated[list[str] | None, typer.Option("--ckpt")] = None,
+    compare: Annotated[list[str] | None, typer.Option("--compare")] = None,
+    group: Annotated[list[str] | None, typer.Option("--group")] = None,
+    taskset: Annotated[list[str] | None, typer.Option("--taskset")] = None,
+    rsi_manifest: Annotated[Path | None, typer.Option("--rsi-manifest")] = None,
+    allow_pending: Annotated[bool, typer.Option("--allow-pending")] = False,
+    json_out: Annotated[Path | None, typer.Option("--json-out")] = None,
+    md_out: Annotated[Path | None, typer.Option("--md-out")] = None,
+) -> int:
+    if json_out and md_out and json_out.resolve() == md_out.resolve():
+        cli_error("--json-out and --md-out require different paths", code=2)
     try:
         comps, grps = defaultdict[str, list[tuple[str, str]]](list), defaultdict[str, dict[str, list[str]]](dict)
-        for s in args.compare:
+        for s in compare or ():
             ds, pair = _parse_compare_spec(s)
             comps[ds].append(pair)
-        for s in args.group:
+        for s in group or ():
             ds, gname, members = _split_spec(s, "group")
             grps[ds][gname] = [m.strip() for m in members.split(",") if m.strip()]
         report = build_scorecard(
-            [ArmInput(ds, arm, Path(p), optional=args.allow_pending) for ds, arm, p in (_split_spec(s, "arm") for s in args.arm)],
-            checkpoints={k: Path(v) for k, v in (s.split("=", 1) for s in args.ckpt)}, comparisons=comps, groups=grps,
-            tasksets={ds if sep else "default": Path(p if sep else ds) for s in args.taskset for ds, sep, p in (s.partition("="),)},
-            rsi_manifest=args.rsi_manifest,
+            [ArmInput(ds, name, Path(p), optional=allow_pending) for ds, name, p in (_split_spec(s, "arm") for s in arm)],
+            checkpoints={k: Path(v) for k, v in (s.split("=", 1) for s in (ckpt or ()))}, comparisons=comps, groups=grps,
+            tasksets={ds if sep else "default": Path(p if sep else ds) for s in (taskset or ()) for ds, sep, p in (s.partition("="),)},
+            rsi_manifest=rsi_manifest,
         )
         markdown = render_scorecard_markdown(report)
-        for out_p, text in ((args.json_out, json.dumps(report, indent=2, ensure_ascii=False) + "\n"), (args.md_out, markdown)):
+        for out_p, text in ((json_out, json.dumps(report, indent=2, ensure_ascii=False) + "\n"), (md_out, markdown)):
             if out_p is not None:
                 out_p.parent.mkdir(parents=True, exist_ok=True)
                 out_p.write_text(text, encoding="utf-8")
-        if args.md_out is None:
+        if md_out is None:
             print(markdown, end="")
     except (OSError, ValueError, KeyError) as exc:
-        parser.exit(1, f"{parser.prog}: {exc}\n")
+        cli_error(f"foundry scorecard: {exc}", code=1)
     return 0
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    return run_cli(_cli_scorecard, argv, prog="foundry scorecard", help_text=__doc__)

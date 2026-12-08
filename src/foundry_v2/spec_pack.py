@@ -8,7 +8,9 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, cast
 
-from foundry_v2.types import JSONObject, canonical_json_bytes, validate_schema
+from pydantic import ValidationError, with_config
+
+from foundry_v2.types import WIRE_CONFIG, JSONObject, canonical_json_bytes, validate_schema, validate_wire
 
 SPEC_PACK_SCHEMA_VERSION = "spec-pack/1"
 
@@ -16,6 +18,7 @@ SPEC_PACK_SCHEMA_VERSION = "spec-pack/1"
 class SpecPackError(ValueError): ...
 
 
+@with_config(WIRE_CONFIG)
 @dataclass(frozen=True, slots=True)
 class PolicyClause:
     policy_id: str
@@ -26,6 +29,7 @@ class PolicyClause:
     source_quotes: tuple[str, ...] = ()
 
 
+@with_config(WIRE_CONFIG)
 @dataclass(frozen=True, slots=True)
 class EntitySpec:
     req_id: str
@@ -38,6 +42,7 @@ class EntitySpec:
     natural_keys: tuple[str, ...] = ()
 
 
+@with_config(WIRE_CONFIG)
 @dataclass(frozen=True, slots=True)
 class ToolContract:
     name: str
@@ -50,6 +55,7 @@ class ToolContract:
     mutates_workspace_paths: tuple[str, ...] = ()
 
 
+@with_config(WIRE_CONFIG)
 @dataclass(frozen=True, slots=True)
 class SpecPack:
     schema_version: str
@@ -120,39 +126,10 @@ def load_spec_pack(path: Path) -> SpecPack:
 
 
 def parse_spec_pack(raw: dict[str, Any]) -> SpecPack:
-    def strings(item: dict[str, Any], field: str) -> tuple[str, ...]:
-        values = item.get(field, ())
-        if not isinstance(values, (tuple, list)) or any(not isinstance(value, str) for value in values):
-            raise SpecPackError(f"{field} must be an array of strings")
-        return tuple(values)
-
-    return SpecPack(
-        schema_version=raw["schema_version"],
-        domain_id=raw["domain_id"],
-        version=raw["version"],
-        summary=raw["summary"],
-        clock_utc=raw["clock_utc"],
-        units=cast(JSONObject, raw["units"]),
-        entities=tuple(
-            EntitySpec(
-                e["req_id"], e["table"], tuple(e["primary_key"]), e["description"], e.get("source_ref"),
-                strings(e, "columns"), strings(e, "source_quotes"), strings(e, "natural_keys"),
-            )
-            for e in raw["entities"]
-        ),
-        policies=tuple(PolicyClause(**{**p, "source_quotes": strings(p, "source_quotes")}) for p in raw["policies"]),
-        tools=tuple(
-            ToolContract(
-                t["name"], t["description"], cast(JSONObject, t["input_schema"]),
-                cast(JSONObject, t["output_schema"]), bool(t["is_write"]),
-                tuple(t.get("policy_ids", ())), tuple(t.get("mutates_tables", ())),
-                strings(t, "mutates_workspace_paths"),
-            )
-            for t in raw["tools"]
-        ),
-        timeout_error_code=raw.get("timeout_error_code"),
-        timeout_error_message=raw.get("timeout_error_message"),
-    )
+    try:
+        return validate_wire(SpecPack, raw, required_keys=("schema_version",), allow_tuples=True)
+    except (ValidationError, ValueError) as exc:
+        raise SpecPackError(str(exc)) from exc
 
 
 def save_spec_pack(pack: SpecPack, path: Path) -> None:

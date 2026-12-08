@@ -11,7 +11,8 @@ from importlib.util import find_spec
 from pathlib import Path
 from typing import Any, cast
 
-from foundry_v2.env_gen.loader import EntitySearchCapability, EnvCapabilities, LoadedEnvironment, file_sha256
+from foundry_v2.env_gen.loader import EntitySearchCapability, EnvCapabilities, LoadedEnvironment
+from foundry_v2.run_bundle import reject_symlink, sha256_file
 from foundry_v2.spec_pack import load_spec_pack
 from foundry_v2.types import Environment, JSONObject, JSONValue, ToolObservation, ToolSpec, canonical_json_bytes
 from foundry_v2.verifier import TaskSpec
@@ -107,8 +108,7 @@ def _ensure_benchmarks_importable(bench_dir: Path) -> None:
 
 def verify_clinic_freeze(bench_dir: Path) -> dict[str, object]:
     """Verify frozen clinic_ops file digests, spec_pack digest, and task count without writing inside bench_dir."""
-    if bench_dir.is_symlink():
-        raise ValueError(f"frozen benchmark directory is a symlink: {bench_dir}")
+    reject_symlink(bench_dir, "frozen benchmark directory")
     _ensure_benchmarks_importable(bench_dir)
     from benchmarks.clinic_ops.service import build_clinic_spec_pack
     from benchmarks.clinic_ops.suite import build_clinic_suite
@@ -120,9 +120,10 @@ def verify_clinic_freeze(bench_dir: Path) -> dict[str, object]:
     manifest = json.loads(freeze_path.read_text(encoding="utf-8"))
     for fname in _FROZEN_FILES:
         fpath = root / fname
-        if fpath.is_symlink() or not fpath.is_file():
-            raise ValueError(f"frozen benchmark file is missing or a symlink: {fname}")
-        actual = file_sha256(fpath)
+        reject_symlink(fpath, fname)
+        if not fpath.is_file():
+            raise ValueError(f"frozen benchmark file is missing: {fname}")
+        actual = sha256_file(fpath)
         expected = manifest["file_sha256"].get(fname)
         if actual != expected:
             raise ValueError(f"frozen benchmark drift in {fname}: expected {expected}, got {actual}")
@@ -140,7 +141,7 @@ def verify_clinic_freeze(bench_dir: Path) -> dict[str, object]:
 def clinic_taskset_digest(bench_dir: Path) -> str:
     """Return the verified SHA-256 digest of benchmarks/clinic_ops/FREEZE.json."""
     verify_clinic_freeze(bench_dir)
-    return file_sha256(bench_dir.resolve() / "FREEZE.json")
+    return sha256_file(bench_dir.resolve() / "FREEZE.json")
 
 
 def load_clinic_suite(bench_dir: Path | None = None) -> tuple[TaskSpec, ...]:
@@ -155,8 +156,7 @@ def load_clinic_suite(bench_dir: Path | None = None) -> tuple[TaskSpec, ...]:
 
 def load_clinic_env_package(bench_dir: Path, *, seed_db: Path) -> LoadedEnvironment:
     """Mount frozen benchmarks/clinic_ops externally under LoadedEnvironment (policy_role='sealed_ood_eval')."""
-    if bench_dir.is_symlink():
-        raise ValueError(f"frozen benchmark directory is a symlink: {bench_dir}")
+    reject_symlink(bench_dir, "frozen benchmark directory")
     _ensure_benchmarks_importable(bench_dir)
     from benchmarks.clinic_ops.service import (
         CLOCK_UTC,
@@ -169,8 +169,7 @@ def load_clinic_env_package(bench_dir: Path, *, seed_db: Path) -> LoadedEnvironm
     )
 
     root = bench_dir.resolve()
-    if seed_db.is_symlink():
-        raise ValueError(f"seed_db cannot be a symlink: {seed_db}")
+    reject_symlink(seed_db, "seed_db")
     seed = seed_db.resolve()
     if seed.is_relative_to(root):
         raise ValueError("external clinic_ops seed_db must be stored outside benchmarks/clinic_ops/")
@@ -182,9 +181,9 @@ def load_clinic_env_package(bench_dir: Path, *, seed_db: Path) -> LoadedEnvironm
     def _compute_digest() -> str:
         verified = verify_clinic_freeze(root)
         return hashlib.sha256(canonical_json_bytes({
-            "freeze_sha256": file_sha256(root / "FREEZE.json"),
+            "freeze_sha256": sha256_file(root / "FREEZE.json"),
             "file_sha256": cast(Any, verified["file_sha256"]),
-            "seed_db_sha256": file_sha256(seed),
+            "seed_db_sha256": sha256_file(seed),
         })).hexdigest()
 
     digest = _compute_digest()
@@ -203,8 +202,8 @@ def load_clinic_env_package(bench_dir: Path, *, seed_db: Path) -> LoadedEnvironm
         work = work_db.resolve()
         if work.is_relative_to(root):
             raise ValueError("work_db must be stored outside benchmarks/clinic_ops/")
-        if seed_override is not None and seed_override.is_symlink():
-            raise ValueError(f"seed_override cannot be a symlink: {seed_override}")
+        if seed_override is not None:
+            reject_symlink(seed_override, "seed_override")
         source = (seed_override if seed_override is not None else seed).resolve()
         if not source.is_file():
             raise FileNotFoundError(source)

@@ -4,15 +4,28 @@ from __future__ import annotations
 
 import json
 import math
-from collections.abc import Mapping
-from typing import Any, Never, NotRequired, Protocol, TypedDict, cast, runtime_checkable
+from collections.abc import Mapping, Sequence
+from functools import cache
+from typing import Annotated, Any, Never, NotRequired, Protocol, TypedDict, cast, runtime_checkable
 
+import tomli_w
 from jsonschema.exceptions import SchemaError as MetaschemaError
 from jsonschema.validators import Draft202012Validator
+from pydantic import AfterValidator, ConfigDict, Field, TypeAdapter, ValidationError, with_config
 
 type JSONValue = None | bool | int | float | str | list[JSONValue] | dict[str, JSONValue]
 type JSONObject = dict[str, JSONValue]
-type SHA256Digest = str
+type SHA256Digest = Annotated[str, Field(min_length=64, max_length=64, pattern=r"^[0-9a-f]{64}$")]
+WIRE_CONFIG = ConfigDict(extra="forbid", allow_inf_nan=False, strict=True)
+
+
+def _require_nonempty(value: str) -> str:
+    if not value.strip():
+        raise ValueError("must be a non-empty string")
+    return value
+
+
+type NonEmptyStr = Annotated[str, AfterValidator(_require_nonempty)]
 
 CONTRACT_ERROR_PREFIX = "contract."
 CONTRACT_UNKNOWN_TOOL = "contract.unknown_tool"
@@ -29,11 +42,13 @@ class ToolSpec(TypedDict):
     input_schema: JSONObject
     output_schema: JSONObject
 
+@with_config(WIRE_CONFIG)
 class ToolError(TypedDict):
     code: str
     message: str
     details: NotRequired[JSONValue]
 
+@with_config(WIRE_CONFIG)
 class ToolObservation(TypedDict):
     ok: bool
     data: JSONValue | None
@@ -196,3 +211,54 @@ class ValidatedEnvironment:
             self._inner.close()
         except Exception as exc:
             raise EnvironmentRuntimeError(f"close failed: {exc}") from exc
+
+
+def _strip_tuples(value: Any) -> Any:
+    if isinstance(value, (tuple, list)):
+        return [_strip_tuples(item) for item in value]
+    if isinstance(value, Mapping):
+        return {k: _strip_tuples(v) for k, v in value.items()}
+    return value
+
+
+@cache
+def wire_adapter(cls: type[Any]) -> TypeAdapter[Any]:
+    return TypeAdapter(cls)
+
+
+def validate_wire[T](
+    cls: type[T],
+    raw: str | bytes | Mapping[str, Any],
+    *,
+    required_keys: Sequence[str] = (),
+    allow_tuples: bool = False,
+) -> T:
+    data: Any = parse_json(raw) if isinstance(raw, (str, bytes)) else (_strip_tuples(raw) if allow_tuples else raw)
+    if not isinstance(data, Mapping) or not is_json_object(data):
+        raise ValueError(f"{cls.__name__} must be a finite UTF-8 JSON object")
+    if missing := [k for k in required_keys if k not in data]:
+        raise ValueError(f"{cls.__name__}: missing required key(s) {missing}")
+    try:
+        return cast(T, wire_adapter(cast(Any, cls)).validate_json(canonical_json_bytes(data)))
+    except ValidationError as exc:
+        if extras := [str(e.get("loc", ())) for e in exc.errors()
+                      if e.get("type") in ("extra_forbidden", "unexpected_keyword_argument")]:
+            raise ValueError(f"{cls.__name__}: unknown key(s) / unknown fields {extras}: {exc}") from exc
+        raise
+
+
+def _toml_ready(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        return {str(k): _toml_ready(v) for k, v in sorted(value.items(), key=lambda kv: str(kv[0])) if v is not None}
+    if isinstance(value, (list, tuple)):
+        if any(item is None for item in value):
+            raise ValueError("TOML arrays cannot contain None")
+        return [_toml_ready(item) for item in value]
+    if isinstance(value, float) and not math.isfinite(value):
+        raise ValueError("TOML floats must be finite")
+    return value
+
+
+def dump_toml(data: Mapping[str, Any]) -> str:
+    text = tomli_w.dumps(_toml_ready(data))
+    return text if not text or text.endswith("\n") else text + "\n"

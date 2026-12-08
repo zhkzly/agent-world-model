@@ -2,15 +2,17 @@
 
 from __future__ import annotations
 
-import argparse
 import json
 from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Any, Final, Literal, cast
+from typing import Annotated, Any, Final, Literal, cast
+
+import typer
 
 from foundry_v2.episodes import DefectOwner
+from foundry_v2.rsi.cli_util import cli_error, run_cli
 from foundry_v2.rsi.session import SessionPurpose, TaskSessionPool, open_task_session_pool
-from foundry_v2.run_bundle import LoadedRunBundle, atomic_write_bytes, reject_symlink
+from foundry_v2.run_bundle import LoadedRunBundle, reject_symlink, write_jsonl
 from foundry_v2.runner import DriverCall, SessionReset, StepResult
 from foundry_v2.types import JSONObject, canonical_json_bytes
 
@@ -75,8 +77,7 @@ def export_verl_prompts(
                 },
             }))
 
-    payload = b"".join(canonical_json_bytes(row) + b"\n" for row in rows)
-    atomic_write_bytes(out_path, payload)
+    write_jsonl(out_path, rows, canonical=True, atomic=True)
     return cast(JSONObject, {
         "schema_version": VERL_PROMPT_SCHEMA_VERSION,
         "out_path": str(out_path),
@@ -257,17 +258,21 @@ class FoundryVerlAdapter:
         self.pool.close()
 
 
-def main(argv: Sequence[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="foundry export verl-prompts", description="Export verl-compatible RL prompts.")
-    for flag, kw in (("--taskset", {"type": Path, "required": True}), ("--bundle", {"type": Path, "action": "append", "required": True}),
-                     ("--out", {"type": Path, "required": True}), ("--split", {"choices": ("train", "dev_holdout"), "default": "train"}),
-                     ("--max-turns", {"type": int, "default": 12})):
-        parser.add_argument(flag, **kw)
-    args = parser.parse_args(argv)
-    if args.max_turns < 1:
-        parser.error("--max-turns must be >= 1")
-    print(json.dumps(export_verl_prompts(args.taskset, args.bundle, args.out, split=args.split, max_turns=args.max_turns), sort_keys=True))
+def _cli_verl_prompts(
+    taskset: Annotated[Path, typer.Option("--taskset")],
+    bundle: Annotated[list[Path], typer.Option("--bundle")],
+    out: Annotated[Path, typer.Option("--out")],
+    split: Annotated[Literal["train", "dev_holdout"], typer.Option("--split")] = "train",
+    max_turns: Annotated[int, typer.Option("--max-turns")] = 12,
+) -> int:
+    if max_turns < 1:
+        cli_error("--max-turns must be >= 1", code=2)
+    print(json.dumps(export_verl_prompts(taskset, bundle, out, split=split, max_turns=max_turns), sort_keys=True))
     return 0
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    return run_cli(_cli_verl_prompts, argv, prog="foundry export verl-prompts", help_text="Export verl-compatible RL prompts.")
 
 
 __all__ = [

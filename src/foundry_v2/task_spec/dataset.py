@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import tomllib
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
@@ -12,8 +11,10 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any, Final, Literal, cast
 
+from pydantic import with_config
+
 from foundry_v2 import snapshot
-from foundry_v2.env_gen.loader import LoadedEnvironment, file_sha256
+from foundry_v2.env_gen.loader import LoadedEnvironment
 from foundry_v2.episodes import EpisodeRecord, archive_raw_text, episode_json
 from foundry_v2.proxy import FaultRule
 from foundry_v2.run_bundle import (
@@ -26,7 +27,9 @@ from foundry_v2.run_bundle import (
     RunSplit,
     atomic_write_bytes,
     ledger_to_dicts,
+    read_jsonl,
     reject_symlink,
+    sha256_file,
     verify_sha256_manifest,
     write_sha256_manifest,
 )
@@ -52,7 +55,15 @@ from foundry_v2.task_spec.replay import (
     validate_seed_relpath,
 )
 from foundry_v2.task_spec.screen import DriverFactory, check_static
-from foundry_v2.types import JSONObject, SHA256Digest, canonical_json_bytes, is_json_object
+from foundry_v2.types import (
+    WIRE_CONFIG,
+    JSONObject,
+    SHA256Digest,
+    canonical_json_bytes,
+    dump_toml,
+    is_json_object,
+    validate_wire,
+)
 from foundry_v2.verifier import ComplexityTier
 
 __all__ = [
@@ -78,6 +89,7 @@ _PRIVATE_SOLUTIONS: Final = "private/solutions.jsonl"
 _MANIFEST_FILES: Final = (_DATASET_TOML, _PUBLIC_TASKS, _PRIVATE_SETUP, _PRIVATE_VERIFIERS, _PRIVATE_SOLUTIONS)
 
 
+@with_config(WIRE_CONFIG)
 @dataclass(frozen=True, slots=True)
 class TaskEnvironmentRef:
     env_digest: SHA256Digest
@@ -90,6 +102,7 @@ class TaskEnvironmentRef:
             raise ValueError("TaskEnvironmentRef digests must be 64-hex SHA-256")
 
 
+@with_config(WIRE_CONFIG)
 @dataclass(frozen=True, slots=True)
 class TaskDatasetMeta:
     sampler_name: str
@@ -109,6 +122,7 @@ class TaskDatasetMeta:
             raise ValueError("invalid TaskDatasetMeta fields or counts")
 
 
+@with_config(WIRE_CONFIG)
 @dataclass(frozen=True, slots=True)
 class PublicTask:
     task_id: str
@@ -123,6 +137,7 @@ class PublicTask:
     schema_version: Literal["foundry-task-public/1"] = PUBLIC_TASK_SCHEMA_VERSION
 
 
+@with_config(WIRE_CONFIG)
 @dataclass(frozen=True, slots=True)
 class TaskSetup:
     task_id: str
@@ -139,6 +154,7 @@ class TaskSetup:
     schema_version: Literal["foundry-task-setup/1"] = TASK_SETUP_SCHEMA_VERSION
 
 
+@with_config(WIRE_CONFIG)
 @dataclass(frozen=True, slots=True)
 class TaskVerifierSpec:
     task_id: str
@@ -171,7 +187,7 @@ type TaskSampler = Callable[[LoadedEnvironment, Path, SynthesisRequest], LoadedT
 
 def env_ref_from_loaded(loaded: LoadedEnvironment) -> TaskEnvironmentRef:
     ws_digest = snapshot.workspace_digest(loaded.seed_workspace) if loaded.seed_workspace is not None else None
-    return TaskEnvironmentRef(loaded.verify_bundle(), file_sha256(loaded.seed_db), ws_digest)
+    return TaskEnvironmentRef(loaded.verify_bundle(), sha256_file(loaded.seed_db), ws_digest)
 
 
 def _split_blueprint(bp: TaskBlueprint, *, bundle_dir: Path | None = None) -> tuple[PublicTask, TaskSetup, TaskVerifierSpec]:
@@ -221,38 +237,13 @@ def solution_from_episode(record: EpisodeRecord) -> JSONObject:
     return solution_from_trial({**record.to_public_view(), "ledger": ledger_to_dicts(record.ledger)})
 
 
-def _render_dataset_toml(meta: TaskDatasetMeta) -> str:
-    lines = [
-        f"schema_version = {json.dumps(meta.schema_version)}",
-        f"sampler_name = {json.dumps(meta.sampler_name)}",
-        f"task_count = {meta.task_count}",
-        "", "[splits]", *(f"{json.dumps(k)} = {meta.splits[k]}" for k in sorted(meta.splits)),
-        "", "[buckets]", *(f"{json.dumps(k)} = {meta.buckets[k]}" for k in sorted(meta.buckets)),
-    ]
-    for domain in sorted(meta.environments):
-        env = meta.environments[domain]
-        lines.extend(["", f"[environments.{json.dumps(domain)}]",
-                      f"env_digest = {json.dumps(env.env_digest)}", f"seed_digest = {json.dumps(env.seed_digest)}"])
-        if env.workspace_digest is not None:
-            lines.append(f"workspace_digest = {json.dumps(env.workspace_digest)}")
-    return "\n".join(lines) + "\n"
-
-
 def parse_dataset_toml(path: Path) -> TaskDatasetMeta:
     reject_symlink(path, _DATASET_TOML)
     if not path.is_file():
         raise FileNotFoundError(path)
-    raw = tomllib.loads(path.read_text(encoding="utf-8"))
-    if raw.get("schema_version") != TASK_DATASET_SCHEMA_VERSION:
-        raise ValueError(f"unsupported dataset.toml schema_version: {raw.get('schema_version')!r}")
-    envs_raw = raw.get("environments")
-    if not isinstance(envs_raw, dict) or not envs_raw:
-        raise ValueError("dataset.toml requires non-empty [environments]")
-    envs = {str(d): TaskEnvironmentRef(str(e["env_digest"]), str(e["seed_digest"]), e.get("workspace_digest"))
-            for d, e in envs_raw.items()}
-    return TaskDatasetMeta(str(raw["sampler_name"]), int(raw["task_count"]),
-                           {str(k): int(v) for k, v in (raw.get("splits") or {}).items()},
-                           {str(k): int(v) for k, v in (raw.get("buckets") or {}).items()}, envs)
+    return validate_wire(
+        TaskDatasetMeta, tomllib.loads(path.read_text(encoding="utf-8")), required_keys=("schema_version",),
+    )
 
 
 def _encode_dataclass(record: Any) -> bytes:
@@ -260,13 +251,6 @@ def _encode_dataclass(record: Any) -> bytes:
     if not is_json_object(payload):
         raise ValueError("TaskDataset record must serialize to a finite JSON object")
     return canonical_json_bytes(payload) + b"\n"
-
-
-def _parse_jsonl(path: Path) -> list[dict[str, Any]]:
-    rows = [json.loads(line) for line in path.read_bytes().splitlines() if line.strip()]
-    if any(not isinstance(row, dict) for row in rows):
-        raise ValueError(f"{path.name}: expected JSON object per line")
-    return rows
 
 
 def verify_task_dataset(dataset_dir: Path) -> SHA256Digest:
@@ -285,10 +269,10 @@ def verify_task_dataset(dataset_dir: Path) -> SHA256Digest:
 def _decode_public_tasks(root: Path, meta: TaskDatasetMeta) -> tuple[PublicTask, ...]:
     tasks: list[PublicTask] = []
     seen: set[tuple[str, str]] = set()
-    for idx, raw in enumerate(_parse_jsonl(root / _PUBLIC_TASKS)):
+    for idx, raw in enumerate(read_jsonl(root / _PUBLIC_TASKS)):
         if raw.get("schema_version") != PUBLIC_TASK_SCHEMA_VERSION:
             raise ValueError(f"public/tasks.jsonl line {idx + 1}: invalid schema_version")
-        task = cast(PublicTask, contracts.wire_record(PublicTask, raw, f"public/tasks.jsonl[{idx}]"))
+        task = cast(PublicTask, contracts.wire_record(PublicTask, raw, f"public/tasks.jsonl[{idx}]", required_keys=("schema_version",)))
         key = (task.domain_id, task.task_id)
         if key in seen or task.domain_id not in meta.environments:
             raise ValueError(f"duplicate task key or undeclared domain in public/tasks.jsonl: {key}")
@@ -312,15 +296,15 @@ def load_task_dataset(dataset_dir: Path) -> LoadedTaskDataset:
     root = dataset_dir.resolve()
     meta = parse_dataset_toml(root / _DATASET_TOML)
     public_tasks = _decode_public_tasks(root, meta)
-    setup_raw, ver_raw = _parse_jsonl(root / _PRIVATE_SETUP), _parse_jsonl(root / _PRIVATE_VERIFIERS)
+    setup_raw, ver_raw = read_jsonl(root / _PRIVATE_SETUP), read_jsonl(root / _PRIVATE_VERIFIERS)
     if not (len(public_tasks) == len(setup_raw) == len(ver_raw)):
         raise ValueError("public/tasks.jsonl, private/setup.jsonl, and private/verifiers.jsonl lengths differ")
     blueprints: list[TaskBlueprint] = []
     for idx, (pub, s_row, v_row) in enumerate(zip(public_tasks, setup_raw, ver_raw, strict=True)):
         if s_row.get("schema_version") != TASK_SETUP_SCHEMA_VERSION or v_row.get("schema_version") != TASK_VERIFIER_SCHEMA_VERSION:
             raise ValueError(f"invalid private schema_version at line {idx + 1}")
-        setup = cast(TaskSetup, contracts.wire_record(TaskSetup, s_row, f"private/setup.jsonl[{idx}]"))
-        ver = cast(TaskVerifierSpec, contracts.wire_record(TaskVerifierSpec, v_row, f"private/verifiers.jsonl[{idx}]"))
+        setup = cast(TaskSetup, contracts.wire_record(TaskSetup, s_row, f"private/setup.jsonl[{idx}]", required_keys=("schema_version",)))
+        ver = cast(TaskVerifierSpec, contracts.wire_record(TaskVerifierSpec, v_row, f"private/verifiers.jsonl[{idx}]", required_keys=("schema_version",)))
         env = meta.environments[pub.domain_id]
         if setup.bundle_digest != env.env_digest or (setup.seed_override_relpath is None and (
             setup.seed_digest != env.seed_digest or setup.effective_workspace_digest != env.workspace_digest
@@ -331,12 +315,12 @@ def load_task_dataset(dataset_dir: Path) -> LoadedTaskDataset:
         raise ValueError("private/verifiers.jsonl bucket counts disagree with dataset.toml")
     known_keys = {(bp.domain_id, bp.task_id) for bp in blueprints}
     solutions: dict[tuple[str, str], JSONObject] = {}
-    for idx, sol in enumerate(_parse_jsonl(root / _PRIVATE_SOLUTIONS)):
+    for idx, sol in enumerate(read_jsonl(root / _PRIVATE_SOLUTIONS)):
         skey = (str(sol.get("domain_id", "")), str(sol.get("task_id", "")))
         if (sol.get("schema_version") != TASK_SOLUTION_SCHEMA_VERSION or skey not in known_keys
                 or skey in solutions or not isinstance(sol.get("turns"), list) or not isinstance(sol.get("ledger"), list)):
             raise ValueError(f"private/solutions.jsonl line {idx + 1}: invalid, unknown, or duplicate solution")
-        solutions[skey] = cast(JSONObject, sol)
+        solutions[skey] = sol
     return LoadedTaskDataset(root, meta, digest, public_tasks, tuple(blueprints), solutions)
 
 
@@ -372,7 +356,7 @@ def write_task_dataset(
     atomic_write_bytes(out_dir / _PRIVATE_SETUP, b"".join(setup_bytes))
     atomic_write_bytes(out_dir / _PRIVATE_VERIFIERS, b"".join(ver_bytes))
     atomic_write_bytes(out_dir / _PRIVATE_SOLUTIONS, b"".join(episode_json(sol, canonical=True) + b"\n" for sol in solutions))
-    atomic_write_bytes(out_dir / _DATASET_TOML, _render_dataset_toml(meta).encode("utf-8"))
+    atomic_write_bytes(out_dir / _DATASET_TOML, dump_toml(asdict(meta)).encode("utf-8"))
     write_sha256_manifest(out_dir, _MANIFEST_FILES)
     return load_task_dataset(out_dir)
 
@@ -437,5 +421,5 @@ def run_task_dataset(
             rec = replay.run_witness(task, loaded, driver_factory(), seed, Path(temp) / f"{idx}.db",
                                      policy_doc=loaded.spec_pack.policy_text(clock), include_outcomes=task.allow_extended_output)
             writer.append_episode(rec, split=bp.split, env_digest=loaded.verify_bundle(),
-                                  seed_digest=file_sha256(seed), workspace_digest=snapshot.workspace_digest(ws) if ws else None)
+                                  seed_digest=sha256_file(seed), workspace_digest=snapshot.workspace_digest(ws) if ws else None)
     return writer.seal()

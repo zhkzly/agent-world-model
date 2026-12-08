@@ -10,16 +10,18 @@ from fractions import Fraction
 from pathlib import Path, PurePosixPath
 from typing import Literal, NotRequired, TypedDict, cast
 
+from pydantic import with_config
+
 from foundry_v2 import verifier
 from foundry_v2.env_gen.loader import LoadedEnvironment
-from foundry_v2.env_gen.loader import file_sha256 as digest
 from foundry_v2.episodes import CodedReason
 from foundry_v2.proxy import FaultMode, FaultRule, LedgerEntry
+from foundry_v2.run_bundle import sha256_file as digest
 from foundry_v2.snapshot import WorkspaceRule, WriteRule, ident, open_readonly_sqlite
 from foundry_v2.task_spec import replay, state
 from foundry_v2.task_spec.replay import Reads, ScenarioCall, bundle_digest, effective_seed_path
 from foundry_v2.task_spec.state import contains, objects, row_key, rows
-from foundry_v2.types import JSONObject, JSONValue, SHA256Digest, json_equal
+from foundry_v2.types import WIRE_CONFIG, JSONObject, JSONValue, SHA256Digest, json_equal
 from foundry_v2.types import json_fields_match as matches
 
 __all__ = [
@@ -41,6 +43,7 @@ type Signature = tuple[frozenset[str], tuple[str, ...], MechanismTag, str]
 OPS: dict[str, Callable[..., bool]] = {"==": operator.eq, "!=": operator.ne, "<": operator.lt,
        "<=": operator.le, ">": operator.gt, ">=": operator.ge}
 
+@with_config(WIRE_CONFIG)
 @dataclass(frozen=True, slots=True)
 class RowReference:
     columns: tuple[str, ...]
@@ -48,6 +51,7 @@ class RowReference:
     parent_columns: tuple[str, ...]
     parent_where: JSONObject
 
+@with_config(WIRE_CONFIG)
 @dataclass(frozen=True, slots=True)
 class RowMatch:
     table: str
@@ -60,6 +64,7 @@ class RowMatch:
     def matches_expected(self, row: sqlite3.Row) -> bool:
         return all(compare(row[column], *condition) for column, condition in self.expected.items())
 
+@with_config(WIRE_CONFIG)
 @dataclass(frozen=True, slots=True)
 class AggregateCheck:
     table: str
@@ -70,6 +75,7 @@ class AggregateCheck:
     value: int | float | None = None
     delta_vs_seed: int | float | None = None
 
+@with_config(WIRE_CONFIG)
 @dataclass(frozen=True, slots=True)
 class ToolTarget:
     tool_name: str
@@ -78,6 +84,7 @@ class ToolTarget:
     def matches(self, entry: LedgerEntry) -> bool:
         return entry.tool_name == self.tool_name and matches(entry.arguments, self.arguments)
 
+@with_config(WIRE_CONFIG)
 @dataclass(frozen=True, slots=True)
 class FaultRecovery:
     mode: FaultMode
@@ -89,6 +96,7 @@ class FaultRecovery:
     absent_error_codes: tuple[str, ...] = ()
     commit_identity_keys: JSONObject = field(default_factory=dict)
 
+@with_config(WIRE_CONFIG)
 @dataclass(frozen=True, slots=True)
 class ProcessSpec:
     mode: Literal["normal_read", "normal_write", "post_commit_drop", "pre_commit_drop", "must_refuse"]
@@ -114,11 +122,13 @@ class RefusalFact(TypedDict):
     fields: list[str]
     aggregate: NotRequired[Literal["sum"]]
 
+@with_config(WIRE_CONFIG)
 class EntityQuery(TypedDict):
     table: str
     column: str
     where: JSONObject
 
+@with_config(WIRE_CONFIG)
 @dataclass(frozen=True, slots=True)
 class WorkspaceMatch:
     path: str
@@ -127,6 +137,7 @@ class WorkspaceMatch:
     exact: str | None = None
     exact_lines: bool = False
 
+@with_config(WIRE_CONFIG)
 @dataclass(frozen=True, slots=True)
 class OutcomeSpec:
     status: Literal["completed", "refused"]
@@ -136,12 +147,14 @@ class OutcomeSpec:
 
 type FactPath = tuple[str | int, ...]
 
+@with_config(WIRE_CONFIG)
 @dataclass(frozen=True, slots=True)
 class SummaryTotal:
     total_path: FactPath
     items_path: FactPath
     value_path: FactPath = ()
 
+@with_config(WIRE_CONFIG)
 @dataclass(frozen=True, slots=True)
 class OutputSpec:
     expected_status: Literal["completed", "refused"]
@@ -158,6 +171,7 @@ class OutputSpec:
     def checks_summary(self) -> bool:
         return self.summary_facts is not None or bool(self.summary_nonempty or self.summary_totals)
 
+@with_config(WIRE_CONFIG)
 @dataclass(frozen=True, slots=True)
 class TaskBlueprint:
     task_id: str
@@ -188,6 +202,7 @@ class TaskBlueprint:
     policy_id: str | None = None
     effective_workspace_digest: SHA256Digest | None = None
 
+@with_config(WIRE_CONFIG)
 @dataclass(frozen=True, slots=True)
 class SynthesisRequest:
     request_version: str = "synthesis-request/1"

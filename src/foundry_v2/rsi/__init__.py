@@ -29,7 +29,7 @@ from foundry_v2.rsi.diagnose import (
 from foundry_v2.rsi.dpo import build_contrastive_dpo_pairs, encode_post_prefix_chat
 from foundry_v2.rsi.metrics import check_budget_match, compare_arms, mcnemar_exact_pvalue, paired_bootstrap_ci
 from foundry_v2.rsi.publish import publish_dataset, verify_derived_dataset
-from foundry_v2.rsi.scorecard import ArmInput, build_scorecard, render_scorecard_markdown
+from foundry_v2.rsi.scorecard import ArmInput, build_scorecard, episode_rates, render_scorecard_markdown
 from foundry_v2.rsi.session import (
     SessionPurpose,
     SessionVerdict,
@@ -64,6 +64,7 @@ __all__ = [
     "diagnose_episodes",
     "encode_chat",
     "encode_post_prefix_chat",
+    "episode_rates",
     "episode_to_chat_messages",
     "estimate_chat_lengths",
     "export_verified_sft",

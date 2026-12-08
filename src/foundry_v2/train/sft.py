@@ -2,21 +2,25 @@
 
 from __future__ import annotations
 
-import argparse
 from collections.abc import Callable, Mapping, Sequence
 from importlib import import_module
 from math import ceil
 from pathlib import Path
-from typing import Any
+from types import SimpleNamespace
+from typing import Annotated, Any
 
-from foundry_v2.env_gen.loader import file_sha256
+import typer
+
 from foundry_v2.rsi.checkpoint import CheckpointMeta, LoraMode, compute_adapter_sha256
+from foundry_v2.rsi.cli_util import cli_error, run_cli
 from foundry_v2.rsi.dataset import GRAD_ACCUM, MAX_SEQUENCE, MICRO_BATCH, QWEN_MODEL, encode_chat
+from foundry_v2.run_bundle import sha256_file
 from foundry_v2.train.qlora import (
     UnsupportedMaskedLogpError,
     assert_vram_budget,
     build_fresh_sft_lora_config,
     configure_lora_for_mode,
+    cuda_peak_vram_mb,
     ensure_nofile_limit,
     iter_train_rows,
     load_qlora_base_model,
@@ -62,7 +66,7 @@ def masked_causal_lm_loss(
     return nll.mean()
 
 
-def _make_training_args(transformers: Any, args: argparse.Namespace, steps: int, bf16: bool) -> Any:
+def _make_training_args(transformers: Any, args: Any, steps: int, bf16: bool) -> Any:
     warmup_ratio = getattr(args, "warmup_ratio", 0.05)
     lr_scheduler = getattr(args, "lr_scheduler", "cosine")
     train_kwargs = dict(
@@ -126,7 +130,7 @@ def _build_trainer(transformers: Any, bnb: Any, model: Any, options: Any, sample
 
 
 def train_sft(
-    args: argparse.Namespace,
+    args: Any,
     *,
     import_mod: Callable[[str], Any] = import_module,
     load_tensors: Callable[[Path], Mapping[str, Any]] | None = None,
@@ -136,7 +140,7 @@ def train_sft(
     max_seq_len = getattr(args, "max_seq_len", MAX_SEQUENCE)
     resolved_jsonl = resolve_train_jsonl(args.train, expected_format="sft")
     iter_train_rows(args.train, max_seq_len, expected_format="sft")
-    dataset_sha = file_sha256(resolved_jsonl)
+    dataset_sha = sha256_file(resolved_jsonl)
     model, tokenizer, torch, transformers, peft, bnb, bf16 = load_qlora_base_model(
         args.base_model, seed=args.seed, import_mod=import_mod,
     )
@@ -161,9 +165,7 @@ def train_sft(
     options = _make_training_args(transformers, args, steps, bf16)
     trainer = _build_trainer(transformers, bnb, model, options, samples, param_groups)
     trainer.train()
-    torch.cuda.synchronize()
-    alloc_mb = round(torch.cuda.max_memory_allocated() / 1_000_000, 1) if hasattr(torch.cuda, "max_memory_allocated") else None
-    res_mb = round(torch.cuda.max_memory_reserved() / 1_000_000, 1) if hasattr(torch.cuda, "max_memory_reserved") else None
+    alloc_mb, res_mb, gpu_name = cuda_peak_vram_mb(torch)
     if args.vram_smoke_test:
         assert_vram_budget(alloc_mb or 0.0, res_mb or 0.0)
         print(
@@ -196,29 +198,37 @@ def train_sft(
         assistant_loss_tokens=sum(label != -100 for sample in samples for label in sample["labels"]),
         peak_vram_allocated_mb=alloc_mb,
         peak_vram_reserved_mb=res_mb,
-        gpu_name=torch.cuda.get_device_name(0) if hasattr(torch.cuda, "get_device_name") else None,
+        gpu_name=gpu_name,
     )
     save_checkpoint_bundle(args.out, meta)
     return meta
 
 
-def main(argv: Sequence[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="foundry train sft", description=__doc__)
-    parser.add_argument("--train", "--train-file", type=Path, required=True, help="SFT train.jsonl or DerivedDataset dir")
-    parser.add_argument("--out", type=Path, required=True)
-    parser.add_argument("--base-model", default=QWEN_MODEL)
-    parser.add_argument("--start-adapter", type=Path, help="Optional Round-0 LoRA adapter.")
-    parser.add_argument("--learning-rate", type=float, default=2e-4)
-    parser.add_argument("--token-lr", type=float, default=None, help="Optional LR for <tool_call> embeddings.")
-    parser.add_argument("--epochs", type=int, default=1)
-    parser.add_argument("--max-steps", type=int, default=None)
-    parser.add_argument("--max-seq-len", type=int, default=MAX_SEQUENCE)
-    parser.add_argument("--warmup-ratio", type=float, default=0.05)
-    parser.add_argument("--lr-scheduler", default="cosine")
-    parser.add_argument("--seed", type=int, default=0)
-    parser.add_argument("--vram-smoke-test", action="store_true")
-    parsed = parser.parse_args(argv)
-    if parsed.epochs < 1 or (parsed.max_steps is not None and parsed.max_steps < 1):
-        parser.error("--epochs and --max-steps must be positive")
-    train_sft(parsed)
+def _cli_sft(
+    train: Annotated[Path, typer.Option("--train", "--train-file", help="SFT train.jsonl or DerivedDataset dir")],
+    out: Annotated[Path, typer.Option("--out")],
+    base_model: Annotated[str, typer.Option("--base-model")] = QWEN_MODEL,
+    start_adapter: Annotated[Path | None, typer.Option("--start-adapter", help="Optional Round-0 LoRA adapter.")] = None,
+    learning_rate: Annotated[float, typer.Option("--learning-rate")] = 2e-4,
+    token_lr: Annotated[float | None, typer.Option("--token-lr", help="Optional LR for <tool_call> embeddings.")] = None,
+    epochs: Annotated[int, typer.Option("--epochs")] = 1,
+    max_steps: Annotated[int | None, typer.Option("--max-steps")] = None,
+    max_seq_len: Annotated[int, typer.Option("--max-seq-len")] = MAX_SEQUENCE,
+    warmup_ratio: Annotated[float, typer.Option("--warmup-ratio")] = 0.05,
+    lr_scheduler: Annotated[str, typer.Option("--lr-scheduler")] = "cosine",
+    seed: Annotated[int, typer.Option("--seed")] = 0,
+    vram_smoke_test: Annotated[bool, typer.Option("--vram-smoke-test")] = False,
+) -> int:
+    if epochs < 1 or (max_steps is not None and max_steps < 1):
+        cli_error("--epochs and --max-steps must be positive", code=2)
+    train_sft(SimpleNamespace(
+        train=train, out=out, base_model=base_model, start_adapter=start_adapter,
+        learning_rate=learning_rate, token_lr=token_lr, epochs=epochs, max_steps=max_steps,
+        max_seq_len=max_seq_len, warmup_ratio=warmup_ratio, lr_scheduler=lr_scheduler,
+        seed=seed, vram_smoke_test=vram_smoke_test,
+    ))
     return 0
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    return run_cli(_cli_sft, argv, prog="foundry train sft", help_text=__doc__)

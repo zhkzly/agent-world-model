@@ -70,6 +70,41 @@ def unwrap_fence(content: str, language: str) -> str:
     return block[1].strip() if block else text
 
 
+def complete_chat_json(
+    client: Any,
+    model: str,
+    system: str,
+    user: str,
+    *,
+    as_json: bool = True,
+    max_completion_tokens: int | None = None,
+    disable_retries: bool = False,
+) -> CodeGenResponse:
+    from openai import omit
+
+    start = perf_counter()
+    active = client.with_options(max_retries=0) if disable_retries else client
+    response = active.chat.completions.create(
+        model=model,
+        messages=[{"role": "system", "content": system}, {"role": "user", "content": user}],
+        response_format={"type": "json_object"} if as_json else {"type": "text"},
+        max_tokens=max_completion_tokens if max_completion_tokens is not None else omit,
+    )
+    choice = response.choices[0] if response.choices else None
+    content = (choice.message.content or "") if choice else ""
+    usage = response.usage
+    prompt, completion = (None, None) if usage is None else (usage.prompt_tokens, usage.completion_tokens)
+    return CodeGenResponse(
+        content if as_json else unwrap_fence(content, "python|py"),
+        prompt or 0,
+        completion or 0,
+        perf_counter() - start,
+        getattr(response, "model", None) or model,
+        metered=prompt is not None and completion is not None,
+        finish_reason=getattr(choice, "finish_reason", None) if choice else "empty_choices",
+    )
+
+
 class OpenAIJSONBackend:
     def __init__(
         self, model: str = DEFAULT_MODEL, *, base_url: str | None = None, api_key: str | None = None, timeout: float = 240.0,
@@ -85,24 +120,14 @@ class OpenAIJSONBackend:
         return str(self._client.base_url)
 
     def _complete(self, system: str, user: str, *, as_json: bool, max_completion_tokens: int | None = None) -> CodeGenResponse:
-        from openai import omit
-
-        start = perf_counter()
-        client = self._client if max_completion_tokens is None else self._client.with_options(max_retries=0)
-        response = client.chat.completions.create(
-            model=self.model,
-            messages=[{"role": "system", "content": system}, {"role": "user", "content": user}],
-            response_format={"type": "json_object"} if as_json else {"type": "text"},
-            max_tokens=max_completion_tokens if max_completion_tokens is not None else omit,
-        )
-        content = (response.choices[0].message.content or "") if response.choices else ""
-        usage = response.usage
-        prompt, completion = (None, None) if usage is None else (usage.prompt_tokens, usage.completion_tokens)
-        return self.usage.add(CodeGenResponse(
-            content if as_json else unwrap_fence(content, "python|py"),
-            prompt or 0, completion or 0, perf_counter() - start, response.model or self.model,
-            metered=prompt is not None and completion is not None,
-            finish_reason=getattr(response.choices[0], "finish_reason", None) if response.choices else "empty_choices",
+        return self.usage.add(complete_chat_json(
+            self._client,
+            self.model,
+            system,
+            user,
+            as_json=as_json,
+            max_completion_tokens=max_completion_tokens,
+            disable_retries=(max_completion_tokens is not None),
         ))
 
     def complete_json(self, system: str, user: str, *, max_completion_tokens: int | None = None) -> CodeGenResponse:

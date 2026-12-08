@@ -7,11 +7,13 @@ import json
 import os
 import re
 import tomllib
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Any, Final, Literal, cast
+
+from pydantic import with_config
 
 from foundry_v2.episodes import (
     TRIAL_SCHEMA_VERSION,
@@ -21,7 +23,7 @@ from foundry_v2.episodes import (
     episode_to_messages,
 )
 from foundry_v2.proxy import LedgerEntry
-from foundry_v2.types import JSONObject, SHA256Digest
+from foundry_v2.types import WIRE_CONFIG, JSONObject, SHA256Digest, canonical_json_bytes, dump_toml, validate_wire
 
 RUN_SCHEMA_VERSION: Final = "foundry-run/1"
 HEX64_RE: Final = re.compile(r"[0-9a-f]{64}")
@@ -37,6 +39,7 @@ TasksetKind = Literal["task_dataset", "clinic_ops_frozen"]
 PolicyRole = Literal["train_eval", "sealed_ood_eval"]
 
 
+@with_config(WIRE_CONFIG)
 @dataclass(frozen=True, slots=True)
 class RunEnvironment:
     env_digest: SHA256Digest
@@ -51,6 +54,7 @@ class RunEnvironment:
             raise ValueError("invalid RunEnvironment digests or policy_role")
 
 
+@with_config(WIRE_CONFIG)
 @dataclass(frozen=True, slots=True)
 class RunMeta:
     run_kind: RunKind
@@ -99,11 +103,8 @@ class LoadedRunBundle:
 
 
 def sha256_file(path: Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(65536), b""):
-            h.update(chunk)
-    return h.hexdigest()
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
 def reject_symlink(path: Path, label: str) -> None:
@@ -119,19 +120,58 @@ def atomic_write_bytes(path: Path, data: bytes) -> None:
     os.replace(tmp_path, path)
 
 
-def verify_sha256_manifest(root: Path, expected_files: Sequence[str]) -> SHA256Digest:
-    manifest_path = root / _MANIFEST_NAME
+def read_jsonl(path: Path) -> list[JSONObject]:
+    rows: list[JSONObject] = []
+    with path.open("r", encoding="utf-8") as stream:
+        for line in stream:
+            if line.strip():
+                obj = json.loads(line)
+                if not isinstance(obj, dict):
+                    raise ValueError(f"{path.name}: expected JSON object per line")
+                rows.append(cast(JSONObject, obj))
+    return rows
+
+
+def write_jsonl(
+    path: Path,
+    rows: Iterable[Mapping[str, Any]],
+    *,
+    sort_keys: bool = False,
+    canonical: bool = False,
+    atomic: bool = False,
+) -> int:
+    lines = [
+        (canonical_json_bytes(dict(row)).decode("utf-8") if canonical
+         else json.dumps(dict(row), ensure_ascii=False, sort_keys=sort_keys)) + "\n"
+        for row in rows
+    ]
+    text = "".join(lines)
+    if atomic:
+        atomic_write_bytes(path, text.encode("utf-8"))
+    else:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+    return len(lines)
+
+
+def parse_sha256_manifest(manifest_path: Path, *, allow_blank: bool = True) -> dict[str, str]:
     reject_symlink(manifest_path, _MANIFEST_NAME)
     if not manifest_path.is_file():
-        raise FileNotFoundError(manifest_path)
+        raise FileNotFoundError(f"missing {_MANIFEST_NAME}: {manifest_path}")
     entries: dict[str, str] = {}
-    for line in manifest_path.read_text(encoding="utf-8").splitlines():
-        if not line.strip():
+    for line_no, line in enumerate(manifest_path.read_text(encoding="utf-8").splitlines(), 1):
+        if allow_blank and not line.strip():
             continue
         parts = line.split("  ", 1)
         if len(parts) != 2 or not HEX64_RE.fullmatch(parts[0]) or parts[1] in entries:
-            raise ValueError(f"invalid MANIFEST.sha256 entry: {line!r}")
+            raise ValueError(f"invalid {_MANIFEST_NAME} line {line_no}: {line!r}")
         entries[parts[1]] = parts[0]
+    return entries
+
+
+def verify_sha256_manifest(root: Path, expected_files: Sequence[str]) -> SHA256Digest:
+    manifest_path = root / _MANIFEST_NAME
+    entries = parse_sha256_manifest(manifest_path, allow_blank=True)
     if set(entries) != set(expected_files):
         raise ValueError(f"MANIFEST.sha256 must list exactly {list(expected_files)}, got {sorted(entries)}")
     for rel in expected_files:
@@ -191,55 +231,16 @@ def trial_from_episode(
 
 
 def render_run_toml(meta: RunMeta) -> str:
-    lines = [
-        f"schema_version = {json.dumps(meta.schema_version)}",
-        f"run_kind = {json.dumps(meta.run_kind)}",
-        f"model_id = {json.dumps(meta.model_id)}",
-        f"driver_id = {json.dumps(meta.driver_id)}",
-        f"max_turns = {meta.max_turns}",
-        f"split = {json.dumps(meta.split)}",
-        f"taskset_kind = {json.dumps(meta.taskset_kind)}",
-        f"taskset_digest = {json.dumps(meta.taskset_digest)}",
-        f"trial_count = {meta.trial_count}",
-        f"scored_count = {meta.scored_count}",
-        f"abstain_count = {meta.abstain_count}",
-    ]
-    for name in ("adapter", "adapter_sha256", "do_sample", "max_tokens", "source_run_digest"):
-        if (value := getattr(meta, name)) is not None:
-            lines.append(f"{name} = {'true' if value is True else 'false' if value is False else json.dumps(value)}")
-    for domain in sorted(meta.environments):
-        env = meta.environments[domain]
-        lines.extend([
-            "", f"[environments.{json.dumps(domain)}]",
-            f"env_digest = {json.dumps(env.env_digest)}",
-            f"seed_digest = {json.dumps(env.seed_digest)}",
-            f"policy_role = {json.dumps(env.policy_role)}",
-        ])
-        if env.workspace_digest is not None:
-            lines.append(f"workspace_digest = {json.dumps(env.workspace_digest)}")
-    return "\n".join(lines) + "\n"
+    return dump_toml(asdict(meta))
 
 
 def parse_run_toml(path: Path) -> RunMeta:
     reject_symlink(path, _RUN_TOML)
     if not path.is_file():
         raise FileNotFoundError(path)
-    raw = tomllib.loads(path.read_text(encoding="utf-8"))
-    if raw.get("schema_version") != RUN_SCHEMA_VERSION:
-        raise ValueError(f"unsupported run.toml schema_version: {raw.get('schema_version')!r}")
-    envs_raw = raw.get("environments")
-    if not isinstance(envs_raw, dict) or not envs_raw:
-        raise ValueError("run.toml requires non-empty [environments] table")
-    envs = {
-        str(dom): RunEnvironment(str(e["env_digest"]), str(e["seed_digest"]),
-                                 cast(PolicyRole, e.get("policy_role", "train_eval")), e.get("workspace_digest"))
-        for dom, e in envs_raw.items()
-    }
-    return RunMeta(
-        cast(RunKind, raw["run_kind"]), str(raw["model_id"]), str(raw["driver_id"]), int(raw["max_turns"]),
-        cast(RunSplit, raw["split"]), cast(TasksetKind, raw["taskset_kind"]), str(raw["taskset_digest"]), envs,
-        int(raw["trial_count"]), int(raw["scored_count"]), int(raw["abstain_count"]),
-        raw.get("adapter"), raw.get("adapter_sha256"), raw.get("do_sample"), raw.get("max_tokens"), raw.get("source_run_digest"),
+    return validate_wire(
+        RunMeta, tomllib.loads(path.read_text(encoding="utf-8")),
+        required_keys=("schema_version", "trial_count", "scored_count", "abstain_count"),
     )
 
 

@@ -2,26 +2,25 @@
 
 from __future__ import annotations
 
-import hashlib
-import json
 import re
 import tomllib
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any, Final, Literal, cast
+from typing import Annotated, Any, Final, Literal
+
+from pydantic import Field, with_config
+
+from foundry_v2.run_bundle import reject_symlink, sha256_file
+from foundry_v2.types import WIRE_CONFIG, dump_toml, validate_wire
 
 CHECKPOINT_SCHEMA_VERSION: Final = "foundry-checkpoint/1"
 type TrainMethod = Literal["sft", "dpo", "grpo"]
 type LoraMode = Literal["fresh_sft", "continue_sft", "dpo", "grpo"]
 _SHA256_RE = re.compile(r"^[a-fA-F0-9]{64}$")
-_ALLOWED_KEYS = frozenset({
-    "schema_version", "method", "lora_mode", "base_model", "start_adapter", "adapter_sha256",
-    "special_tokens_frozen", "special_tokens_verified_equal", "dataset_sha256", "seed",
-    "global_step", "max_steps", "sample_count", "assistant_loss_tokens",
-    "peak_vram_allocated_mb", "peak_vram_reserved_mb", "gpu_name",
-})
+type _Hex64CI = Annotated[str, Field(min_length=64, max_length=64, pattern=r"^[0-9a-fA-F]{64}$")]
 
 
+@with_config(WIRE_CONFIG)
 @dataclass(frozen=True, slots=True)
 class CheckpointMeta:
     """Flat, self-describing checkpoint metadata enforcing C-06 special-token invariants."""
@@ -30,10 +29,10 @@ class CheckpointMeta:
     lora_mode: LoraMode
     base_model: str
     start_adapter: str | None = None
-    adapter_sha256: str | None = None
+    adapter_sha256: _Hex64CI | None = None
     special_tokens_frozen: bool = True
     special_tokens_verified_equal: bool = False
-    dataset_sha256: str | None = None
+    dataset_sha256: _Hex64CI | None = None
     seed: int = 0
     global_step: int = 0
     max_steps: int = 0
@@ -88,34 +87,17 @@ def compute_adapter_sha256(ckpt_dir: Path | None) -> str | None:
         return None
     for name in ("adapter_model.safetensors", "adapter_model.bin"):
         candidate = ckpt_dir / name
-        if candidate.is_symlink():
-            raise ValueError(f"adapter weights cannot be a symlink: {candidate}")
+        reject_symlink(candidate, name)
         if candidate.is_file():
-            with candidate.open("rb") as stream:
-                return hashlib.file_digest(stream, "sha256").hexdigest()
+            return sha256_file(candidate)
     return None
-
-
-def _toml_value(value: Any) -> str:
-    if isinstance(value, bool):
-        return "true" if value else "false"
-    if isinstance(value, (int, float)):
-        return str(value)
-    if isinstance(value, str):
-        return json.dumps(value, ensure_ascii=False)
-    raise TypeError(f"unsupported TOML value: {value!r}")
 
 
 def write_checkpoint_toml(ckpt_dir: Path, meta: CheckpointMeta) -> Path:
     """Write canonical checkpoint.toml inside ckpt_dir."""
     ckpt_dir.mkdir(parents=True, exist_ok=True)
-    lines = [
-        f"{key} = {_toml_value(value)}"
-        for key, value in meta.to_dict().items()
-        if value is not None
-    ]
     out_path = ckpt_dir / "checkpoint.toml"
-    out_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    out_path.write_text(dump_toml(meta.to_dict()), encoding="utf-8")
     return out_path
 
 
@@ -124,25 +106,6 @@ def load_checkpoint_meta(ckpt_dir: Path) -> CheckpointMeta:
     path = ckpt_dir / "checkpoint.toml" if ckpt_dir.is_dir() else ckpt_dir
     if path.is_symlink() or not path.is_file():
         raise FileNotFoundError(f"missing regular checkpoint.toml: {path}")
-    raw = tomllib.loads(path.read_text(encoding="utf-8"))
-    if unknown := set(raw) - _ALLOWED_KEYS:
-        raise ValueError(f"{path}: unexpected checkpoint.toml keys: {sorted(unknown)}")
-    return CheckpointMeta(
-        schema_version=cast(Literal["foundry-checkpoint/1"], raw.get("schema_version")),
-        method=cast(TrainMethod, raw.get("method")),
-        lora_mode=cast(LoraMode, raw.get("lora_mode")),
-        base_model=str(raw.get("base_model", "")),
-        start_adapter=cast(str | None, raw.get("start_adapter")),
-        adapter_sha256=cast(str | None, raw.get("adapter_sha256")),
-        special_tokens_frozen=bool(raw.get("special_tokens_frozen", True)),
-        special_tokens_verified_equal=bool(raw.get("special_tokens_verified_equal", False)),
-        dataset_sha256=cast(str | None, raw.get("dataset_sha256")),
-        seed=int(raw.get("seed", 0)),
-        global_step=int(raw.get("global_step", 0)),
-        max_steps=int(raw.get("max_steps", 0)),
-        sample_count=int(raw.get("sample_count", 0)),
-        assistant_loss_tokens=cast(int | None, raw.get("assistant_loss_tokens")),
-        peak_vram_allocated_mb=cast(float | None, raw.get("peak_vram_allocated_mb")),
-        peak_vram_reserved_mb=cast(float | None, raw.get("peak_vram_reserved_mb")),
-        gpu_name=cast(str | None, raw.get("gpu_name")),
+    return validate_wire(
+        CheckpointMeta, tomllib.loads(path.read_text(encoding="utf-8")), required_keys=("schema_version",),
     )

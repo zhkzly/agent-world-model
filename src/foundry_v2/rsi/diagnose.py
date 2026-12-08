@@ -7,9 +7,12 @@ from dataclasses import asdict, dataclass, field
 from math import isclose, sqrt
 from typing import Any, Literal, cast, get_args
 
+from pydantic import with_config
+
 from foundry_v2.episodes import EpisodeRecord
 from foundry_v2.run_bundle import LoadedRunBundle
 from foundry_v2.task_spec import BUCKETS, LoadedTaskDataset, MechanismTag, TaskBlueprint
+from foundry_v2.types import WIRE_CONFIG, validate_wire
 
 SEALED_OOD_DOMAINS = frozenset({"clinic_ops"})
 FailureMode = Literal["blind_retry_after_drop", "missing_state_verification", "forbidden_write_on_refusal",
@@ -23,6 +26,7 @@ TWIN_PAIRS = (BUCKETS[1:3], BUCKETS[3:])
 NORMAL_TAGS = ("l1_direct", "l2_chain", "l4_composite")
 REPLAY_MIX = (0.6, 0.2, 0.2)
 
+@with_config(WIRE_CONFIG)
 @dataclass(frozen=True, slots=True)
 class DeficitSpec:
     source: Literal["auto_eval", "human_prescription"]
@@ -53,9 +57,7 @@ class DeficitSpec:
 
     @classmethod
     def from_dict(cls, raw: Row) -> "DeficitSpec":
-        names = ("allowed_domains", "target_mechanisms", "target_policies", "target_write_tools",
-                 "steering_directives", "replay_mix", "notes")
-        return cls(**(raw | {name: tuple(raw[name]) for name in names if name in raw}))
+        return validate_wire(cls, raw, allow_tuples=True)
 
 def check_domains(domains: Iterable[str], allowed: Iterable[str]) -> None:
     actual, allowlist = set(domains), set(allowed)

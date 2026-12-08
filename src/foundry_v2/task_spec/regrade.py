@@ -10,7 +10,7 @@ from tempfile import TemporaryDirectory
 from typing import Any, cast
 
 from foundry_v2 import snapshot
-from foundry_v2.env_gen.loader import LoadedEnvironment, file_sha256
+from foundry_v2.env_gen.loader import LoadedEnvironment
 from foundry_v2.episodes import EpisodeRecord, PolicySpec, restore_raw_text
 from foundry_v2.run_bundle import (
     LoadedRunBundle,
@@ -18,6 +18,7 @@ from foundry_v2.run_bundle import (
     TrialSplit,
     ledger_to_dicts,
     load_run_bundle,
+    sha256_file,
     trial_from_episode,
     write_run_bundle,
 )
@@ -86,7 +87,7 @@ def _verify_base_environments(meta: RunMeta, env_packages: Mapping[str, LoadedEn
         loaded = env_packages[domain]
         if loaded.verify_bundle() != expected.env_digest:
             raise ValueError(f"{domain}: env_digest mismatch (expected {expected.env_digest})")
-        if file_sha256(loaded.seed_db) != expected.seed_digest:
+        if sha256_file(loaded.seed_db) != expected.seed_digest:
             raise ValueError(f"{domain}: base seed_digest mismatch (expected {expected.seed_digest})")
         ws_digest = snapshot.workspace_digest(loaded.seed_workspace) if loaded.seed_workspace is not None else None
         if ws_digest != expected.workspace_digest:
@@ -114,7 +115,7 @@ def _check_trial_identity(
         raise ValueError(f"trial {trial['trial_id']}: system_prompt_digest mismatch")
     if prov["env_digest"] != loaded.verify_bundle():
         raise ValueError(f"trial {trial['trial_id']}: provenance env_digest mismatch")
-    seed_digest = file_sha256(effective_seed)
+    seed_digest = sha256_file(effective_seed)
     if prov["seed_digest"] != seed_digest or (bp is not None and bp.seed_digest != seed_digest):
         raise ValueError(f"trial {trial['trial_id']}: effective seed_digest mismatch")
     if prov["workspace_digest"] != effective_ws_digest or (bp is not None and bp.effective_workspace_digest != effective_ws_digest):
@@ -220,7 +221,7 @@ def regrade_run_bundle(
                 trial_index=idx,
                 split=cast(TrialSplit, trial["split"]),
                 env_digest=loaded.verify_bundle(),
-                seed_digest=file_sha256(eff_seed),
+                seed_digest=sha256_file(eff_seed),
                 workspace_digest=eff_ws_digest,
             )
             regraded_count += 1

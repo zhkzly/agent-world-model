@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import argparse
 import json
 import math
 import random
@@ -10,10 +9,13 @@ from collections import Counter, defaultdict
 from collections.abc import Mapping, Sequence
 from functools import partial
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any
+
+import typer
 
 from foundry_v2.env_gen.loader import LoadedEnvironment, load_env_package
-from foundry_v2.run_bundle import load_run_bundle
+from foundry_v2.rsi.cli_util import cli_error, run_cli
+from foundry_v2.run_bundle import load_run_bundle, write_jsonl
 from foundry_v2.task_gen.verbalize import blind_case as public_blind_case
 from foundry_v2.task_spec import BUCKETS, TaskBlueprint, load_task_dataset, replay_driver, screen_task
 from foundry_v2.task_spec.screen import COMPACT_CONTEXT_PROMPT
@@ -110,31 +112,35 @@ def clopper_pearson(successes: int, trials: int, confidence: float = 0.95) -> tu
     )
 
 
-def main(argv: Sequence[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="foundry audit", description=__doc__)
-    for flag, kw in (("--input", {"required": True, "type": Path}), ("--run", {"type": Path}),
-                     ("--out", {"required": True, "type": Path}), ("--bundle", {"action": "append", "type": Path, "required": True}),
-                     ("--rng-seed", {"type": int, "default": 0}), ("--automated-only", {"action": "store_true"})):
-        parser.add_argument(flag, **kw)
-    args = parser.parse_args(argv)
-    dataset = load_task_dataset(args.input)
-    bundles = {(b := load_env_package(p)).spec_pack.domain_id: b for p in args.bundle}
+def _cli_audit(
+    input_dir: Annotated[Path, typer.Option("--input")],
+    out: Annotated[Path, typer.Option("--out")],
+    bundle: Annotated[list[Path], typer.Option("--bundle")],
+    run: Annotated[Path | None, typer.Option("--run")] = None,
+    rng_seed: Annotated[int, typer.Option("--rng-seed")] = 0,
+    automated_only: Annotated[bool, typer.Option("--automated-only")] = False,
+) -> int:
+    _ = rng_seed
+    dataset = load_task_dataset(input_dir)
+    bundles = {(b := load_env_package(p)).spec_pack.domain_id: b for p in bundle}
     if missing := set(dataset.meta.environments) - bundles.keys():
-        parser.exit(2, f"missing --bundle for domain(s): {sorted(missing)}\n")
-    run_path = args.run or ((args.input / "teacher_run") if (args.input / "teacher_run" / "run.toml").is_file() else None)
+        cli_error(f"missing --bundle for domain(s): {sorted(missing)}", code=2)
+    run_path = run or ((input_dir / "teacher_run") if (input_dir / "teacher_run" / "run.toml").is_file() else None)
     witnesses: Mapping[tuple[str, str], Mapping[str, Any]] = (
         {(str(t["domain_id"]), str(t["task_id"])): t for t in load_run_bundle(run_path).trials}
         if run_path is not None else dict(dataset.solutions)
     )
-    args.out.mkdir(parents=True, exist_ok=True)
+    out.mkdir(parents=True, exist_ok=True)
     automated = automated_audit(tasks := list(dataset.blueprints), witnesses, bundles)
-    (args.out / "automated_summary.json").write_text(json.dumps(automated, indent=2) + "\n", encoding="utf-8")
-    if not args.automated_only:
-        (args.out / "blind_packet.jsonl").write_text(
-            "".join(json.dumps(blind_case(t, bundles[t.domain_id]), ensure_ascii=False) + "\n" for t in tasks), encoding="utf-8",
-        )
-        (args.out / "audit_index.json").write_text(json.dumps({
+    (out / "automated_summary.json").write_text(json.dumps(automated, indent=2) + "\n", encoding="utf-8")
+    if not automated_only:
+        write_jsonl(out / "blind_packet.jsonl", (blind_case(t, bundles[t.domain_id]) for t in tasks))
+        (out / "audit_index.json").write_text(json.dumps({
             "private_answer_key": [{"line": i, "task_id": t.task_id, "bucket": t.bucket} for i, t in enumerate(tasks, 1)],
             **({"95_percent_interval_if_0_failures": clopper_pearson(0, len(tasks))} if tasks else {}),
         }, indent=2) + "\n", encoding="utf-8")
     return 0 if tasks and automated["passed"] == len(tasks) else 1
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    return run_cli(_cli_audit, argv, prog="foundry audit", help_text=__doc__)
